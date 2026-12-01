@@ -398,31 +398,25 @@
             </button>
           {/if}
         </nav>
-
-        <div class="border-t border-slate-200 p-3 text-xs dark:border-slate-800">
-          {#if !sidebarCollapsed}
-            <div class="font-semibold">{user.username} ({user.role})</div>
-            <div class="mt-2 flex flex-wrap gap-2">
-              <button type="button" onclick={open2faSetup} class="text-sky-600 hover:underline dark:text-sky-400">2FA</button>
-              <button type="button" onclick={() => (dark = !dark)} class="text-slate-600 hover:underline dark:text-slate-300">
-                {dark ? 'Light' : 'Dark'}
-              </button>
-              <button type="button" onclick={handleLogout} class="text-rose-600 hover:underline">Logout</button>
-            </div>
-          {:else}
-            <button type="button" onclick={handleLogout} class="text-rose-600">Out</button>
-          {/if}
-        </div>
       </aside>
 
       <!-- Main content -->
       <div class="flex-1 overflow-x-hidden">
-        <header class="flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900 md:hidden">
-          <button type="button" onclick={() => (mobileMenuOpen = true)} class="rounded border border-slate-300 px-2.5 py-1 text-xs dark:border-slate-700">
-            Menu
-          </button>
-          <span class="font-bold">NUVRA</span>
-          <button type="button" onclick={() => (dark = !dark)} class="text-xs">{dark ? 'Light' : 'Dark'}</button>
+        <header class="flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900 md:px-6">
+          <div class="flex items-center gap-3">
+            <button type="button" onclick={() => (mobileMenuOpen = true)} class="rounded border border-slate-300 px-2.5 py-1 text-xs dark:border-slate-700 md:hidden">
+              Menu
+            </button>
+            <span class="font-bold md:hidden">NUVRA</span>
+          </div>
+          <div class="flex items-center gap-3 text-xs">
+            <span class="font-semibold text-slate-700 dark:text-slate-200">{user.username} ({user.role})</span>
+            <button type="button" onclick={open2faSetup} class="text-sky-600 hover:underline dark:text-sky-400">2FA</button>
+            <button type="button" onclick={() => (dark = !dark)} class="text-slate-600 hover:underline dark:text-slate-300">
+              {dark ? 'Light' : 'Dark'}
+            </button>
+            <button type="button" onclick={handleLogout} class="font-medium text-rose-600 hover:underline">Logout</button>
+          </div>
         </header>
 
         <main class="mx-auto max-w-7xl p-4 md:p-6">
