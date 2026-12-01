@@ -1,4 +1,4 @@
-<script lang="ts">
+﻿<script lang="ts">
   import { api } from '../api';
   import PasswordInput from './PasswordInput.svelte';
 
@@ -371,21 +371,26 @@
   );
 </script>
 
-<div class="space-y-4">
-  <div>
-    <h1 class="text-2xl font-bold text-slate-900 dark:text-white">Admin Area</h1>
-    <p class="text-sm text-slate-500 dark:text-slate-400">Global server configuration, RBAC users, firewall, backups, and cloud integrations.</p>
+<div class="space-y-6">
+  <!-- Admin Hero Header -->
+  <div class="rounded-2xl bg-gradient-to-br from-[#0B1F24] via-[#0F2D33] to-[#114247] p-6 text-white shadow-lg shadow-slate-900/10">
+    <div class="space-y-1.5">
+      <div class="text-xs font-semibold uppercase tracking-widest text-teal-300">System Administration</div>
+      <h1 class="text-2xl font-bold tracking-tight text-white lg:text-3xl">Admin Area</h1>
+      <p class="text-sm text-slate-300">Global server configuration, RBAC users, firewall, backups, and cloud integrations.</p>
+    </div>
   </div>
 
-  <div class="flex flex-wrap gap-1 border-b border-slate-200 pb-2 dark:border-slate-800" role="tablist">
+  <!-- Sleek Pill Tab Bar -->
+  <div class="flex flex-wrap gap-1.5 rounded-2xl border border-slate-200/80 bg-white p-1.5 shadow-xs dark:border-slate-800 dark:bg-[#11191D]" role="tablist">
     {#each sections as s}
       <button
         type="button"
         role="tab"
         aria-selected={active === s.id}
         onclick={() => (active = s.id)}
-        class="rounded-md px-3 py-1.5 text-sm font-medium transition {active === s.id
-          ? 'bg-teal-700 text-white'
+        class="rounded-xl px-4 py-2 text-sm font-semibold transition {active === s.id
+          ? 'bg-teal-700 text-white shadow-xs'
           : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"
       >
         {s.label}
@@ -396,25 +401,25 @@
   <!-- Users RBAC -->
   {#if active === 'users'}
     <div class="space-y-4">
-      <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Add Panel User</h2>
         <div class="mt-3 grid gap-2 md:grid-cols-4">
-          <input type="text" placeholder="Username" bind:value={uUsername} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="email" placeholder="email@example.com" bind:value={uEmail} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="text" placeholder="First Name" bind:value={uFirst} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="text" placeholder="Last Name" bind:value={uLast} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <PasswordInput bind:value={uPassword} ariaLabel="User Password" class="rounded border border-slate-300 px-3 py-2 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
-          <select bind:value={uRole} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+          <input type="text" placeholder="Username" bind:value={uUsername} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="email" placeholder="email@example.com" bind:value={uEmail} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="First Name" bind:value={uFirst} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="Last Name" bind:value={uLast} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={uPassword} ariaLabel="User Password" class="rounded-xl border border-slate-200 px-3 py-2 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
+          <select bind:value={uRole} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
             <option value="admin">Admin</option>
             <option value="site_manager">Site Manager</option>
             <option value="user">User</option>
           </select>
-          <input type="text" placeholder="Timezone (UTC)" bind:value={uTimezone} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={createUser} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Create User</button>
+          <input type="text" placeholder="Timezone (UTC)" bind:value={uTimezone} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={createUser} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Create User</button>
         </div>
       </div>
 
-      <div class="overflow-x-auto rounded-lg border border-[#E2E8E9] bg-white dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <table class="w-full text-left text-sm">
           <thead>
             <tr class="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800">
@@ -455,23 +460,23 @@
               <div class="grid gap-3 md:grid-cols-2">
                 <div>
                   <label for="edit-u-username" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Username</label>
-                  <input id="edit-u-username" type="text" required bind:value={editUsername} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  <input id="edit-u-username" type="text" required bind:value={editUsername} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
                 <div>
                   <label for="edit-u-email" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Email</label>
-                  <input id="edit-u-email" type="email" required bind:value={editEmail} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  <input id="edit-u-email" type="email" required bind:value={editEmail} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
                 <div>
                   <label for="edit-u-first" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">First Name</label>
-                  <input id="edit-u-first" type="text" bind:value={editFirst} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  <input id="edit-u-first" type="text" bind:value={editFirst} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
                 <div>
                   <label for="edit-u-last" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Last Name</label>
-                  <input id="edit-u-last" type="text" bind:value={editLast} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  <input id="edit-u-last" type="text" bind:value={editLast} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
                 <div>
                   <label for="edit-u-role" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Role</label>
-                  <select id="edit-u-role" bind:value={editRole} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                  <select id="edit-u-role" bind:value={editRole} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
                     <option value="admin">Admin</option>
                     <option value="site_manager">Site Manager</option>
                     <option value="user">User</option>
@@ -479,7 +484,7 @@
                 </div>
                 <div>
                   <label for="edit-u-tz" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Timezone</label>
-                  <input id="edit-u-tz" type="text" bind:value={editTimezone} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  <input id="edit-u-tz" type="text" bind:value={editTimezone} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
               </div>
               <div>
@@ -488,7 +493,7 @@
                   id="edit-u-pw"
                   bind:value={editPassword}
                   ariaLabel="New Password"
-                  class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                  class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
                 />
               </div>
               <label class="flex items-center gap-2 text-sm">
@@ -496,8 +501,8 @@
                 <span>Active</span>
               </label>
               <div class="flex justify-end gap-2 pt-2">
-                <button type="button" onclick={() => (editingUser = null)} class="rounded border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">Cancel</button>
-                <button type="submit" disabled={savingUser} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50">
+                <button type="button" onclick={() => (editingUser = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm dark:border-slate-700">Cancel</button>
+                <button type="submit" disabled={savingUser} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50">
                   {savingUser ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
@@ -509,10 +514,10 @@
 
   <!-- Events -->
   {:else if active === 'events'}
-    <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+    <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
       <div class="flex items-center justify-between gap-2">
         <h2 class="text-base font-semibold">Audit Events</h2>
-        <input type="text" placeholder="Filter by action, user, target..." bind:value={eventFilter} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <input type="text" placeholder="Filter by action, user, target..." bind:value={eventFilter} class="rounded-xl border border-slate-200 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
@@ -543,7 +548,7 @@
   <!-- Instance -->
   {:else if active === 'instance'}
     <div class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <div>
           <h2 class="text-base font-semibold">{serverInfo?.hostname || 'Server'}</h2>
           <p class="text-xs text-slate-500">
@@ -555,12 +560,12 @@
 
       <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
         {#each services as svc}
-          <div class="flex items-center justify-between rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
             <div>
               <div class="font-semibold text-sm">{svc.display_name}</div>
               <div class="text-xs text-slate-500">v{svc.version} — {svc.status}</div>
             </div>
-            <button type="button" onclick={() => restartService(svc.name)} class="rounded border border-slate-300 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Restart</button>
+            <button type="button" onclick={() => restartService(svc.name)} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Restart</button>
           </div>
         {/each}
       </div>
@@ -569,7 +574,7 @@
   <!-- Backups -->
   {:else if active === 'backups'}
     <div class="space-y-4">
-      <div class="space-y-4 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex items-center justify-between">
           <h2 class="text-base font-semibold">Remote Automated Backups (rclone)</h2>
           <button type="button" onclick={runBackupNow} class="rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700">Run Backup Now</button>
@@ -580,7 +585,7 @@
           </label>
           <div>
             <label for="bprov" class="block text-xs font-medium">Destination Provider</label>
-            <select id="bprov" bind:value={backupCfg.provider} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+            <select id="bprov" bind:value={backupCfg.provider} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
               <option value="amazon_s3">Amazon S3</option>
               <option value="wasabi">Wasabi</option>
               <option value="digital_ocean_spaces">DigitalOcean Spaces</option>
@@ -593,25 +598,25 @@
           </div>
           <div>
             <label for="bbucket" class="block text-xs font-medium">Bucket / Remote Path</label>
-            <input id="bbucket" type="text" bind:value={backupBucket} placeholder="nuvra-backups" class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <input id="bbucket" type="text" bind:value={backupBucket} placeholder="nuvra-backups" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
           <div>
             <label for="bsched" class="block text-xs font-medium">Cron Schedule</label>
-            <input id="bsched" type="text" bind:value={backupCfg.schedule} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <input id="bsched" type="text" bind:value={backupCfg.schedule} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
           <div>
             <label for="bret" class="block text-xs font-medium">Retention (Days)</label>
-            <input id="bret" type="number" bind:value={backupCfg.retention_days} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <input id="bret" type="number" bind:value={backupCfg.retention_days} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
           <div>
             <label for="bexcl" class="block text-xs font-medium">Excluded Directories</label>
-            <textarea id="bexcl" rows="2" bind:value={backupExcludesText} class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+            <textarea id="bexcl" rows="2" bind:value={backupExcludesText} class="mt-1 w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
           </div>
         </div>
-        <button type="button" onclick={saveBackupCfg} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Backup Config</button>
+        <button type="button" onclick={saveBackupCfg} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Backup Config</button>
       </div>
 
-      <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h3 class="text-sm font-semibold">Backup History</h3>
         {#if backupRuns.length === 0}
           <p class="mt-2 text-xs text-slate-500">No backup runs recorded yet.</p>
@@ -631,24 +636,24 @@
   <!-- Security (UFW + Panel Basic Auth) -->
   {:else if active === 'security'}
     <div class="space-y-4">
-      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Firewall (UFW Inbound Rules)</h2>
         <div class="grid gap-2 md:grid-cols-5">
-          <input type="text" placeholder="Port / Range (e.g. 8080)" bind:value={fwPort} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <select bind:value={fwProto} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+          <input type="text" placeholder="Port / Range (e.g. 8080)" bind:value={fwPort} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <select bind:value={fwProto} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
             <option value="tcp">TCP</option>
             <option value="udp">UDP</option>
           </select>
-          <select bind:value={fwSourceType} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+          <select bind:value={fwSourceType} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
             <option value="anyone">Anyone</option>
             <option value="custom_ip">Custom IP</option>
             <option value="cloudflare">Cloudflare IPs</option>
           </select>
-          <input type="text" placeholder="Description" bind:value={fwDesc} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={addFwRule} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Add Rule</button>
+          <input type="text" placeholder="Description" bind:value={fwDesc} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={addFwRule} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white">Add Rule</button>
         </div>
         {#if fwSourceType === 'custom_ip'}
-          <input type="text" placeholder="IP or CIDR (e.g. 203.0.113.10/32)" bind:value={fwSourceVal} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="IP or CIDR (e.g. 203.0.113.10/32)" bind:value={fwSourceVal} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
         {/if}
 
         <table class="w-full text-left text-xs">
@@ -677,14 +682,14 @@
         </table>
       </div>
 
-      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">NUVRA Panel Basic Authentication</h2>
         <div class="flex flex-wrap items-center gap-3">
           <label class="flex items-center gap-2 text-sm">
             <input type="checkbox" bind:checked={settings.panel_basic_auth_enabled} /> Enable Basic Auth in front of NUVRA
           </label>
-          <input type="text" placeholder="Username" bind:value={settings.panel_basic_auth_user} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={saveSettings} class="rounded bg-teal-700 px-4 py-1.5 text-sm text-white">Save</button>
+          <input type="text" placeholder="Username" bind:value={settings.panel_basic_auth_user} class="rounded-xl border border-slate-200 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={saveSettings} class="rounded-xl bg-teal-700 px-4 py-1.5 text-sm text-white">Save</button>
         </div>
       </div>
     </div>
@@ -692,42 +697,42 @@
   <!-- Settings & DB Servers -->
   {:else if active === 'settings'}
     <div class="space-y-4">
-      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Panel Domain & General Settings</h2>
         <div class="grid gap-3 md:grid-cols-3">
           <div>
             <label for="cdom" class="block text-xs font-medium">Custom Domain</label>
-            <input id="cdom" type="text" placeholder="panel.example.com" bind:value={settings.custom_domain} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <input id="cdom" type="text" placeholder="panel.example.com" bind:value={settings.custom_domain} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
           <div>
             <label for="lang" class="block text-xs font-medium">Language</label>
-            <select id="lang" bind:value={settings.language} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+            <select id="lang" bind:value={settings.language} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
               <option value="en">English</option>
               <option value="id">Bahasa Indonesia</option>
             </select>
           </div>
           <div>
             <label for="tz" class="block text-xs font-medium">Timezone</label>
-            <input id="tz" type="text" bind:value={settings.timezone} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <input id="tz" type="text" bind:value={settings.timezone} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
         </div>
         <label class="flex items-center gap-2 text-sm">
           <input type="checkbox" bind:checked={settings.custom_domain_ssl} /> Auto-issue Let's Encrypt SSL for Custom Domain
         </label>
-        <button type="button" onclick={saveSettings} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Settings</button>
+        <button type="button" onclick={saveSettings} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Settings</button>
       </div>
 
-      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Database Servers (Local & External RDS)</h2>
         <div class="grid gap-2 md:grid-cols-6">
-          <input type="text" placeholder="Name" bind:value={dbsName} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="text" placeholder="Engine" bind:value={dbsEngine} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="text" placeholder="Host" bind:value={dbsHost} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="number" placeholder="Port" bind:value={dbsPort} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="text" placeholder="Master User" bind:value={dbsUser} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <PasswordInput bind:value={dbsPass} ariaLabel="Database Master Password" class="rounded border border-slate-300 px-2.5 py-1.5 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="Name" bind:value={dbsName} class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="Engine" bind:value={dbsEngine} class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="Host" bind:value={dbsHost} class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="number" placeholder="Port" bind:value={dbsPort} class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="Master User" bind:value={dbsUser} class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={dbsPass} ariaLabel="Database Master Password" class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
         </div>
-        <button type="button" onclick={addDbServer} class="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Add External DB Server</button>
+        <button type="button" onclick={addDbServer} class="rounded-xl bg-teal-700 px-3 py-1.5 text-sm text-white">Add External DB Server</button>
         {#each dbServers as ds}
           <div class="flex items-center justify-between rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
             <span><strong>{ds.name}</strong> ({ds.engine}) — {ds.host}:{ds.port} {ds.is_local ? '[Local]' : '[External]'}</span>
@@ -742,7 +747,7 @@
   <!-- Cloud & Cloudflare -->
   {:else if active === 'cloud'}
     <div class="grid gap-4 md:grid-cols-2">
-      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex items-center justify-between">
           <h2 class="text-base font-semibold">Cloudflare Integration</h2>
           <button type="button" onclick={syncCloudflare} class="rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">Sync Cloudflare IPs</button>
@@ -754,9 +759,9 @@
         </div>
       </div>
 
-      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Cloud Provider Features</h2>
-        <select bind:value={cloudCfg.provider} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+        <select bind:value={cloudCfg.provider} class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
           <option value="none">Generic VPS / Bare Metal</option>
           <option value="aws">Amazon Web Services (AWS EC2 / AMI / Route 53)</option>
           <option value="digital_ocean">DigitalOcean</option>
@@ -769,8 +774,8 @@
           <input type="checkbox" bind:checked={cloudCfg.snapshots_enabled} /> Enable Automated Cloud Snapshots
         </label>
         <div class="flex gap-2">
-          <button type="button" onclick={saveCloud} class="rounded bg-teal-700 px-4 py-2 text-sm text-white">Save Provider</button>
-          <button type="button" onclick={triggerSnapshot} class="rounded border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">Create Snapshot Now</button>
+          <button type="button" onclick={saveCloud} class="rounded-xl bg-teal-700 px-4 py-2 text-sm text-white">Save Provider</button>
+          <button type="button" onclick={triggerSnapshot} class="rounded-xl border border-slate-200 px-4 py-2 text-sm dark:border-slate-700">Create Snapshot Now</button>
         </div>
       </div>
     </div>

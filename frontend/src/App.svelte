@@ -913,35 +913,51 @@
                 onSiteUpdated={(u) => (selectedSite = u)}
               />
             {:else}
-              <div class="space-y-4">
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h1 class="text-2xl font-bold tracking-tight">Sites</h1>
-                    <p class="text-sm text-slate-500 dark:text-slate-400">Manage WordPress, PHP, Node.js, Python, Static HTML, and Reverse Proxy sites.</p>
+              <div class="space-y-6">
+                <!-- Sites Hero Header -->
+                <div class="rounded-2xl bg-gradient-to-br from-[#0B1F24] via-[#0F2D33] to-[#114247] p-6 text-white shadow-lg shadow-slate-900/10">
+                  <div class="flex flex-wrap items-center justify-between gap-4">
+                    <div class="space-y-1.5">
+                      <div class="text-xs font-semibold uppercase tracking-widest text-teal-300">Hosting Workspace</div>
+                      <div class="flex items-center gap-3">
+                        <h1 class="text-2xl font-bold tracking-tight text-white lg:text-3xl">Sites</h1>
+                        <span class="rounded-full bg-white/10 px-3 py-0.5 font-mono text-sm font-semibold text-teal-100 ring-1 ring-white/15">
+                          {sites.length}
+                        </span>
+                      </div>
+                      <p class="text-sm text-slate-300">Manage WordPress, PHP, Node.js, Python, Static HTML, and Reverse Proxy sites.</p>
+                    </div>
+                    {#if user.role !== 'user'}
+                      <button
+                        type="button"
+                        onclick={() => (showAddSite = true)}
+                        class="rounded-xl bg-teal-400 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-md transition hover:bg-teal-300"
+                      >
+                        + Add Site
+                      </button>
+                    {/if}
                   </div>
-                  {#if user.role !== 'user'}
-                    <button
-                      type="button"
-                      onclick={() => (showAddSite = true)}
-                      class="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-teal-800"
-                    >
-                      + Add Site
-                    </button>
-                  {/if}
                 </div>
 
-                <div class="flex flex-wrap gap-2">
-                  <input
-                    type="text"
-                    placeholder="Search domain or site user..."
-                    bind:value={siteSearch}
-                    oninput={loadSites}
-                    class="w-full max-w-xs rounded-lg border border-[#E2E8E9] bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-[#11191D]"
-                  />
+                <!-- Search & Filter Toolbar -->
+                <div class="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                  <div class="relative min-w-[240px] flex-1 max-w-md">
+                    <svg class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <circle cx="11" cy="11" r="7" />
+                      <path stroke-linecap="round" d="M20 20l-3.5-3.5" />
+                    </svg>
+                    <input
+                      type="text"
+                      placeholder="Search domain or site user..."
+                      bind:value={siteSearch}
+                      oninput={loadSites}
+                      class="h-10 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-10 pr-3.5 text-sm text-slate-800 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
                   <select
                     bind:value={siteTypeFilter}
                     onchange={loadSites}
-                    class="rounded-lg border border-[#E2E8E9] bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-[#11191D]"
+                    class="h-10 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 text-sm font-medium text-slate-700 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                   >
                     <option value="">All Types</option>
                     <option value="wordpress">WordPress</option>
@@ -951,41 +967,90 @@
                     <option value="python">Python</option>
                     <option value="reverse_proxy">Reverse Proxy</option>
                   </select>
+                  {#if siteSearch || siteTypeFilter}
+                    <button
+                      type="button"
+                      onclick={() => {
+                        siteSearch = '';
+                        siteTypeFilter = '';
+                        loadSites();
+                      }}
+                      class="rounded-xl border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Clear filters
+                    </button>
+                  {/if}
                 </div>
 
                 {#if sites.length === 0}
-                  <div class="rounded-xl border border-dashed border-[#E2E8E9] bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-[#11191D]">
-                    No sites match your filter. Click "+ Add Site" to deploy your first website.
+                  <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                    {#if siteSearch || siteTypeFilter}
+                      <div class="py-6 text-center">
+                        <p class="text-base font-medium text-slate-700 dark:text-slate-200">No sites match your current search or filter.</p>
+                        <button
+                          type="button"
+                          onclick={() => {
+                            siteSearch = '';
+                            siteTypeFilter = '';
+                            loadSites();
+                          }}
+                          class="mt-3 rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800"
+                        >
+                          Clear filters
+                        </button>
+                      </div>
+                    {:else}
+                      <p class="text-base text-slate-600 dark:text-slate-300">
+                        No sites deployed yet. Choose a stack below to launch your first website:
+                      </p>
+                      <div class="mt-4 grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {#each quickDeployStacks as stack}
+                          <button
+                            type="button"
+                            onclick={() => {
+                              if (user.role !== 'user') {
+                                newSiteType = stack.type;
+                                showAddSite = true;
+                              }
+                            }}
+                            class="flex flex-col items-start rounded-xl border border-slate-200/80 bg-slate-50/60 p-4 text-left transition hover:border-teal-600/50 hover:bg-teal-50/40 dark:border-slate-800 dark:bg-slate-900/50 dark:hover:border-teal-500/40 dark:hover:bg-teal-950/30"
+                          >
+                            <span class="text-base font-semibold text-slate-900 dark:text-white">{stack.name}</span>
+                            <span class="mt-1 text-sm text-slate-500 dark:text-slate-400">{stack.desc}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
                   </div>
                 {:else}
-                  <div class="overflow-x-auto rounded-xl border border-[#E2E8E9] bg-white dark:border-slate-800 dark:bg-[#11191D]">
-                    <table class="w-full text-left text-sm">
+                  <div class="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                    <table class="w-full text-left text-[15px]">
                       <thead>
-                        <tr class="border-b border-[#E2E8E9] text-xs text-slate-500 dark:border-slate-800">
-                          <th class="px-4 py-3 font-medium">Domain</th>
-                          <th class="px-4 py-3 font-medium">Type</th>
-                          <th class="px-4 py-3 font-medium">Template</th>
-                          <th class="px-4 py-3 font-medium">Site User</th>
-                          <th class="px-4 py-3 text-right font-medium">Actions</th>
+                        <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                          <th class="px-6 py-3.5">Domain</th>
+                          <th class="px-6 py-3.5">Type</th>
+                          <th class="px-6 py-3.5">Template</th>
+                          <th class="px-6 py-3.5">Site User</th>
+                          <th class="px-6 py-3.5 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody>
                         {#each sites as s}
-                          <tr class="border-b border-slate-100 last:border-b-0 dark:border-slate-800/60">
-                            <td class="px-4 py-3 font-semibold">
+                          <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
+                            <td class="px-6 py-4 font-semibold">
                               <button type="button" onclick={() => (selectedSite = s)} class="text-teal-700 hover:underline dark:text-teal-400">
                                 {s.domain}
                               </button>
                             </td>
-                            <td class="px-4 py-3">
-                              <span class="rounded-md bg-[#F5F7F7] px-2 py-0.5 text-xs font-medium dark:bg-slate-800">{s.site_type}</span>
+                            <td class="px-6 py-4">
+                              <span class="rounded-lg bg-slate-100 px-2.5 py-1 text-sm font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">{s.site_type}</span>
                             </td>
-                            <td class="px-4 py-3 text-xs text-slate-500">{s.vhost_template}</td>
-                            <td class="px-4 py-3 font-mono text-xs">{s.site_user}</td>
-                            <td class="px-4 py-3 text-right space-x-3">
-                              <button type="button" onclick={() => (selectedSite = s)} class="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400">Manage</button>
+                            <td class="px-6 py-4 text-sm text-slate-500 dark:text-slate-400">{s.vhost_template}</td>
+                            <td class="px-6 py-4 font-mono text-sm text-slate-600 dark:text-slate-300">{s.site_user}</td>
+                            <td class="px-6 py-4 text-right space-x-4">
+                              <button type="button" onclick={() => (selectedSite = s)} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage →</button>
                               {#if user.role !== 'user'}
-                                <button type="button" onclick={() => deleteSite(s.id, s.domain)} class="text-xs text-rose-600 hover:underline">Delete</button>
+                                <button type="button" onclick={() => deleteSite(s.id, s.domain)} class="text-sm font-medium text-rose-600 hover:underline">Delete</button>
                               {/if}
                             </td>
                           </tr>
