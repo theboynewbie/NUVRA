@@ -1,0 +1,60 @@
+name: Release NUVRA Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist-release
+          cp target/release/nuvra-server dist-release/
+          cp target/release/nuvra-agent dist-release/
+          cp target/release/nuvractl dist-release/
+          tar -C dist-release -czf nuvra-linux-x86_64.tar.gz nuvra-server nuvra-agent nuvractl
+          sha256sum nuvra-linux-x86_64.tar.gz > nuvra-linux-x86_64.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            nuvra-linux-x86_64.tar.gz
+            nuvra-linux-x86_64.tar.gz.sha256

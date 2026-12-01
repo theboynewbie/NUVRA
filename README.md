@@ -34,11 +34,17 @@ cargo test --workspace
 cargo run -p nuvra-server
 ```
 
-Open `http://localhost:8443` and sign in with default first-run credentials:
-- **Username:** `admin`
-- **Password:** `nuvra1234`
+Open `http://localhost:8443` in your browser and complete the **Initial Administrator Setup** form to create your admin account.
 
 ## Production Installation (Ubuntu 22.04/24.04/26.04 & Debian 12/13)
+
+Fast one-liner (downloads prebuilt Linux binaries from GitHub Releases, or builds from source if unavailable):
+
+```bash
+curl -sSL https://raw.githubusercontent.com/theboynewbie/NUVRA/main/scripts/install.sh | sudo bash
+```
+
+Or from a cloned repository:
 
 ```bash
 sudo bash scripts/install.sh

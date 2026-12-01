@@ -8,13 +8,19 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+REPO_URL="https://github.com/theboynewbie/NUVRA"
+NUVRA_VERSION="${NUVRA_VERSION:-latest}"
+NUVRA_FROM_SOURCE="${NUVRA_FROM_SOURCE:-0}"
+ARCH="$(uname -m)"
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y \
+apt-get install -y --no-install-recommends \
+  ca-certificates curl git tar unzip \
   nginx mariadb-server redis-server \
   php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath \
   nodejs npm python3 python3-venv python3-pip \
-  ufw rclone certbot python3-certbot-nginx curl unzip
+  ufw rclone certbot python3-certbot-nginx
 
 # Install WP-CLI for automated WordPress core install
 if ! command -v wp &>/dev/null; then
@@ -24,24 +30,81 @@ fi
 
 mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
 
-# Build from source whenever Cargo.toml is present so upgrades always compile latest code
-if [[ -f "./Cargo.toml" ]]; then
+install_from_release() {
+  if [[ "$NUVRA_FROM_SOURCE" == "1" ]]; then
+    return 1
+  fi
+  if [[ "$ARCH" != "x86_64" && "$ARCH" != "amd64" ]]; then
+    echo "Prebuilt binary not available for architecture '${ARCH}'; falling back to source build."
+    return 1
+  fi
+
+  local tmp_dir archive_url sha_url
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' RETURN
+
+  if [[ "$NUVRA_VERSION" == "latest" ]]; then
+    archive_url="${REPO_URL}/releases/latest/download/nuvra-linux-x86_64.tar.gz"
+    sha_url="${REPO_URL}/releases/latest/download/nuvra-linux-x86_64.tar.gz.sha256"
+  else
+    archive_url="${REPO_URL}/releases/download/${NUVRA_VERSION}/nuvra-linux-x86_64.tar.gz"
+    sha_url="${REPO_URL}/releases/download/${NUVRA_VERSION}/nuvra-linux-x86_64.tar.gz.sha256"
+  fi
+
+  echo "Downloading prebuilt NUVRA binaries (${NUVRA_VERSION})..."
+  if ! curl -fsSL -o "${tmp_dir}/nuvra-linux-x86_64.tar.gz" "$archive_url"; then
+    echo "Prebuilt release download unavailable; falling back to source build."
+    return 1
+  fi
+
+  if curl -fsSL -o "${tmp_dir}/nuvra-linux-x86_64.tar.gz.sha256" "$sha_url"; then
+    (cd "$tmp_dir" && sha256sum -c nuvra-linux-x86_64.tar.gz.sha256)
+  fi
+
+  systemctl stop nuvra-server nuvra-agent 2>/dev/null || true
+  tar -xzf "${tmp_dir}/nuvra-linux-x86_64.tar.gz" -C /usr/local/bin nuvra-server nuvra-agent nuvractl
+  chmod 0755 /usr/local/bin/nuvra-server /usr/local/bin/nuvra-agent /usr/local/bin/nuvractl
+  echo "Installed prebuilt NUVRA binaries."
+  return 0
+}
+
+install_from_source() {
+  local src_dir="."
+  local cleanup_dir=""
+
+  if [[ ! -f "./Cargo.toml" ]]; then
+    cleanup_dir="$(mktemp -d)"
+    src_dir="${cleanup_dir}/NUVRA"
+    echo "Cloning NUVRA source into ${src_dir}..."
+    git clone --depth 1 "${REPO_URL}.git" "$src_dir"
+  fi
+
   if ! command -v cargo &>/dev/null; then
     curl https://sh.rustup.rs -sSf | sh -s -- -y
     export PATH="/root/.cargo/bin:${PATH}"
   fi
-  if [[ -d "./frontend" ]]; then
-    (cd frontend && npm install && npm run build)
+
+  (
+    cd "$src_dir"
+    if [[ -d "./frontend" ]]; then
+      (cd frontend && npm install --no-audit --no-fund && npm run build)
+    fi
+    cargo build --release --workspace
+
+    systemctl stop nuvra-server nuvra-agent 2>/dev/null || true
+    install -m 0755 ./target/release/nuvra-server /usr/local/bin/nuvra-server
+    install -m 0755 ./target/release/nuvra-agent /usr/local/bin/nuvra-agent
+    install -m 0755 ./target/release/nuvractl /usr/local/bin/nuvractl
+  )
+
+  if [[ -n "$cleanup_dir" ]]; then
+    rm -rf "$cleanup_dir"
   fi
-  cargo build --release --workspace
+}
+
+if ! install_from_release; then
+  install_from_source
 fi
-
-# Stop running services before replacing binaries
-systemctl stop nuvra-server nuvra-agent 2>/dev/null || true
-
-install -m 0755 ./target/release/nuvra-server /usr/local/bin/nuvra-server
-install -m 0755 ./target/release/nuvra-agent /usr/local/bin/nuvra-agent
-install -m 0755 ./target/release/nuvractl /usr/local/bin/nuvractl
 
 # Enable core LEMP services
 systemctl enable --now mariadb nginx redis-server || true
