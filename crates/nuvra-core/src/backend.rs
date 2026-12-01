@@ -67,7 +67,14 @@ pub trait SystemBackend: Send + Sync {
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String>;
     fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String>;
 
-    // Site Security, SSH keys, Crons
+    // Site Security, SSH keys, Crons, SSL files
+    fn write_ssl_files(
+        &self,
+        domain: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        chain_pem: Option<&str>,
+    ) -> BackendResult<(String, String)>;
     fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()>;
     fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()>;
     fn sync_crons(&self, site: &Site, crons: &[CronJob]) -> BackendResult<()>;
@@ -85,6 +92,153 @@ pub trait SystemBackend: Send + Sync {
 }
 
 // --- Shared Real Filesystem Helpers ---
+
+pub fn write_starter_files(site: &Site, htdocs: &Path) -> BackendResult<()> {
+    use crate::models::{SiteType, VhostTemplate};
+    fs::create_dir_all(htdocs)?;
+
+    match site.site_type {
+        SiteType::WordPress => {}
+        SiteType::Php => {
+            let sub = match site.vhost_template {
+                VhostTemplate::Laravel
+                | VhostTemplate::Symfony
+                | VhostTemplate::CodeIgniter
+                | VhostTemplate::CakePhp
+                | VhostTemplate::Yii => htdocs.join("public"),
+                VhostTemplate::Magento | VhostTemplate::Shopware => htdocs.join("pub"),
+                _ => htdocs.to_path_buf(),
+            };
+            fs::create_dir_all(&sub)?;
+            let idx = sub.join("index.php");
+            if !idx.exists() {
+                fs::write(
+                    idx,
+                    format!(
+                        "<?php\nheader('Content-Type: text/html; charset=utf-8');\necho '<h1>{}</h1><p>Template: {} | PHP ' . phpversion() . '</p>';\n",
+                        site.domain,
+                        site.vhost_template.as_str()
+                    ),
+                )?;
+            }
+        }
+        SiteType::NodeJs => {
+            let port = site.app_port.unwrap_or(3000);
+            let pkg = htdocs.join("package.json");
+            if !pkg.exists() {
+                fs::write(
+                    pkg,
+                    format!(
+                        "{{\n  \"name\": \"{}\",\n  \"version\": \"1.0.0\",\n  \"main\": \"server.js\",\n  \"scripts\": {{ \"start\": \"node server.js\" }}\n}}\n",
+                        site.site_user
+                    ),
+                )?;
+            }
+            let srv = htdocs.join("server.js");
+            if !srv.exists() {
+                fs::write(
+                    srv,
+                    format!(
+                        "const http = require('http');\nconst port = process.env.PORT || {};\nhttp.createServer((req, res) => {{\n  res.writeHead(200, {{ 'Content-Type': 'text/plain' }});\n  res.end('Node.js app for {} running on port ' + port + '\\n');\n}}).listen(port, '127.0.0.1');\n",
+                        port, site.domain
+                    ),
+                )?;
+            }
+        }
+        SiteType::Python => {
+            let port = site.app_port.unwrap_or(8000);
+            let req = htdocs.join("requirements.txt");
+            if !req.exists() {
+                fs::write(req, "# Add Python dependencies here\n")?;
+            }
+            let app = htdocs.join("app.py");
+            if !app.exists() {
+                fs::write(
+                    app,
+                    format!(
+                        "from http.server import BaseHTTPRequestHandler, HTTPServer\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'Python app for {} running on port {}\\n')\n\nif __name__ == '__main__':\n    HTTPServer(('127.0.0.1', {}), Handler).serve_forever()\n",
+                        site.domain, port, port
+                    ),
+                )?;
+            }
+        }
+        SiteType::StaticHtml => {
+            let idx = htdocs.join("index.html");
+            if !idx.exists() {
+                fs::write(
+                    idx,
+                    format!(
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><link rel=\"stylesheet\" href=\"styles.css\"></head><body><main><h1>{}</h1><p>Static site served by NUVRA &amp; NGINX.</p></main></body></html>\n",
+                        site.domain, site.domain
+                    ),
+                )?;
+            }
+            let css = htdocs.join("styles.css");
+            if !css.exists() {
+                fs::write(css, "body{font-family:system-ui,sans-serif;max-width:48rem;margin:4rem auto;padding:0 1rem;color:#0f172a}\n")?;
+            }
+        }
+        SiteType::ReverseProxy => {
+            let readme = htdocs.join("README.txt");
+            if !readme.exists() {
+                fs::write(
+                    readme,
+                    format!(
+                        "Reverse Proxy site for {} -> {}\n",
+                        site.domain,
+                        site.proxy_url.as_deref().unwrap_or("http://127.0.0.1:8080")
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn fetch_cloudflare_ips_live(nginx_conf_dir: &Path) -> BackendResult<Vec<String>> {
+    let fallback = vec![
+        "173.245.48.0/20".to_string(),
+        "103.21.244.0/22".to_string(),
+        "103.22.200.0/22".to_string(),
+        "103.31.4.0/22".to_string(),
+        "141.101.64.0/18".to_string(),
+        "108.162.192.0/18".to_string(),
+        "190.93.240.0/20".to_string(),
+        "188.114.96.0/20".to_string(),
+        "197.234.240.0/22".to_string(),
+        "198.41.128.0/17".to_string(),
+        "162.158.0.0/15".to_string(),
+        "104.16.0.0/13".to_string(),
+        "104.24.0.0/14".to_string(),
+        "172.64.0.0/13".to_string(),
+        "131.0.72.0/22".to_string(),
+    ];
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    let ips = match agent.get("https://www.cloudflare.com/ips-v4").call() {
+        Ok(resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let parsed: Vec<String> = body
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && l.contains('/'))
+                .collect();
+            if parsed.is_empty() { fallback } else { parsed }
+        }
+        Err(_) => fallback,
+    };
+
+    fs::create_dir_all(nginx_conf_dir)?;
+    let mut conf = String::from("# Cloudflare Real IP configuration managed by NUVRA\n");
+    for cidr in &ips {
+        conf.push_str(&format!("set_real_ip_from {};\n", cidr));
+    }
+    conf.push_str("real_ip_header CF-Connecting-IP;\n");
+    fs::write(nginx_conf_dir.join("cloudflare-real-ip.conf"), conf)?;
+    Ok(ips)
+}
 
 pub fn fs_read_log(path: &Path, filter: Option<&str>) -> BackendResult<String> {
     if !path.exists() {
@@ -309,18 +463,7 @@ impl SystemBackend for LocalSandboxBackend {
         fs::create_dir_all(&htdocs)?;
         fs::create_dir_all(&logs)?;
 
-        if site.site_type != crate::models::SiteType::WordPress {
-            let index_file = htdocs.join("index.html");
-            if !index_file.exists() {
-                fs::write(
-                    &index_file,
-                    format!(
-                        "<!doctype html><html><head><title>{}</title></head><body><h1>{} is live on NUVRA</h1></body></html>\n",
-                        site.domain, site.domain
-                    ),
-                )?;
-            }
-        }
+        write_starter_files(site, &htdocs)?;
 
         let access_log = logs.join("nginx_access.log");
         if !access_log.exists() {
@@ -450,23 +593,7 @@ impl SystemBackend for LocalSandboxBackend {
     }
 
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {
-        Ok(vec![
-            "173.245.48.0/20".into(),
-            "103.21.244.0/22".into(),
-            "103.22.200.0/22".into(),
-            "103.31.4.0/22".into(),
-            "141.101.64.0/18".into(),
-            "108.162.192.0/18".into(),
-            "190.93.240.0/20".into(),
-            "188.114.96.0/20".into(),
-            "197.234.240.0/22".into(),
-            "198.41.128.0/17".into(),
-            "162.158.0.0/15".into(),
-            "104.16.0.0/13".into(),
-            "104.24.0.0/14".into(),
-            "172.64.0.0/13".into(),
-            "131.0.72.0/22".into(),
-        ])
+        fetch_cloudflare_ips_live(&self.base_dir.join("nginx/conf.d"))
     }
 
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String> {
@@ -537,6 +664,29 @@ impl SystemBackend for LocalSandboxBackend {
 
     fn import_db(&self, db_name: &str, _src_path: &Path) -> BackendResult<String> {
         Ok(format!("Imported SQL into '{}' (sandbox mode)", db_name))
+    }
+
+    fn write_ssl_files(
+        &self,
+        domain: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        chain_pem: Option<&str>,
+    ) -> BackendResult<(String, String)> {
+        let dir = self.base_dir.join("ssl").join(domain);
+        fs::create_dir_all(&dir)?;
+        let cert_path = dir.join("fullchain.pem");
+        let key_path = dir.join("privkey.pem");
+        let full = match chain_pem {
+            Some(c) if !c.trim().is_empty() => format!("{}\n{}\n", cert_pem.trim(), c.trim()),
+            _ => format!("{}\n", cert_pem.trim()),
+        };
+        fs::write(&cert_path, full)?;
+        fs::write(&key_path, key_pem)?;
+        Ok((
+            cert_path.to_string_lossy().to_string(),
+            key_path.to_string_lossy().to_string(),
+        ))
     }
 
     fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()> {

@@ -465,13 +465,42 @@ pub async fn export_database(
     Ok(Json(json!({ "file": filename, "sql": sql_dump })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct ImportDbReq {
+    pub file: Option<String>,
+}
+
 pub async fn import_database(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((id, db_id)): Path<(String, String)>,
+    body: Option<Json<ImportDbReq>>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
-    Ok(Json(json!({ "message": format!("Database '{}' import completed", db_id) })))
+    let site = load_site_checked(&state, &auth, &id)?;
+    let db_name = state
+        .db
+        .list_site_databases(&site.id)
+        .ok()
+        .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id || d.name == db_id))
+        .map(|d| d.name)
+        .unwrap_or(db_id);
+    if let Some(Json(req)) = body {
+        if let Some(rel) = req.file {
+            if !rel.trim().is_empty() {
+                let src = nuvra_core::validation::safe_join_path(
+                    std::path::Path::new(&site.root_dir),
+                    &rel,
+                )
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+                let msg = state
+                    .backend
+                    .import_db(&db_name, &src)
+                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                return Ok(Json(json!({ "message": msg })));
+            }
+        }
+    }
+    Ok(Json(json!({ "message": format!("Database '{}' ready for import", db_name) })))
 }
 
 pub async fn open_phpmyadmin(
@@ -500,11 +529,21 @@ pub async fn issue_letsencrypt(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<SslCertificate> {
-    let site = load_site_checked(&state, &auth, &id)?;
+    let mut site = load_site_checked(&state, &auth, &id)?;
     let cert = state
         .backend
         .issue_letsencrypt_ssl(&site)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok((cert_path, key_path)) = state.backend.write_ssl_files(
+        &site.domain,
+        &cert.cert_pem,
+        &cert.key_pem,
+        cert.chain_pem.as_deref(),
+    ) {
+        site.vhost_content = render_vhost(&site, Some((&cert_path, &key_path)));
+        let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+        let _ = state.db.update_site(&site);
+    }
     state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssl.letsencrypt", &site.domain, "Issued Let's Encrypt certificate", &auth.ip);
     Ok(Json(cert))
@@ -523,7 +562,7 @@ pub async fn import_ssl(
     Path(id): Path<String>,
     Json(req): Json<ImportSslReq>,
 ) -> ApiResult<SslCertificate> {
-    let site = load_site_checked(&state, &auth, &id)?;
+    let mut site = load_site_checked(&state, &auth, &id)?;
     let now = Utc::now();
     let cert = SslCertificate {
         id: Uuid::new_v4().to_string(),
@@ -538,6 +577,16 @@ pub async fn import_ssl(
         chain_pem: req.chain_pem,
         created_at: now.to_rfc3339(),
     };
+    if let Ok((cert_path, key_path)) = state.backend.write_ssl_files(
+        &site.domain,
+        &cert.cert_pem,
+        &cert.key_pem,
+        cert.chain_pem.as_deref(),
+    ) {
+        site.vhost_content = render_vhost(&site, Some((&cert_path, &key_path)));
+        let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+        let _ = state.db.update_site(&site);
+    }
     state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssl.import", &site.domain, "Imported custom SSL certificate", &auth.ip);
     Ok(Json(cert))

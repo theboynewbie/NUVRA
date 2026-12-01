@@ -19,11 +19,22 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
         .clone()
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", app_port));
 
+    let effective_root = match site.vhost_template {
+        VhostTemplate::Laravel
+        | VhostTemplate::Symfony
+        | VhostTemplate::CodeIgniter
+        | VhostTemplate::CakePhp
+        | VhostTemplate::Yii => format!("{}/public", site.root_dir),
+        VhostTemplate::Magento | VhostTemplate::Shopware => format!("{}/pub", site.root_dir),
+        _ => site.root_dir.clone(),
+    };
+
     let mut ctx = Context::new();
     ctx.insert("domain", &site.domain);
     ctx.insert("server_names", &server_names);
     ctx.insert("site_user", &site.site_user);
     ctx.insert("root_dir", &site.root_dir);
+    ctx.insert("effective_root", &effective_root);
     ctx.insert("listen_port", &listen_port);
     ctx.insert("php_socket", &php_socket);
     ctx.insert("app_port", &app_port);
@@ -62,8 +73,7 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
   }"#
         }
         (_, VhostTemplate::Laravel | VhostTemplate::Symfony | VhostTemplate::CodeIgniter | VhostTemplate::CakePhp | VhostTemplate::Yii) => {
-            r#"  root {{ root_dir }}/public;
-  index index.php index.html;
+            r#"  index index.php index.html;
   location / {
     try_files $uri $uri/ /index.php?$query_string;
   }
@@ -76,8 +86,7 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
   }"#
         }
         (_, VhostTemplate::Magento | VhostTemplate::Shopware) => {
-            r#"  root {{ root_dir }}/pub;
-  index index.php;
+            r#"  index index.php;
   location / {
     try_files $uri $uri/ /index.php$is_args$args;
   }
@@ -118,7 +127,7 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
   ssl_protocols TLSv1.2 TLSv1.3;
 {{% endif %}}
   server_name {{{{ server_names }}}};
-  root {{{{ root_dir }}}};
+  root {{{{ effective_root }}}};
 
   access_log /home/{{{{ site_user }}}}/logs/nginx/access.log;
   error_log /home/{{{{ site_user }}}}/logs/nginx/error.log;
@@ -204,4 +213,46 @@ sub vcl_backend_response {{
         params = if params.is_empty() { "utm_source" } else { &params },
         ttl = cfg.cache_lifetime,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{SiteSecurity, VarnishConfig};
+
+    fn sample_site(site_type: SiteType, vhost_template: VhostTemplate) -> Site {
+        Site {
+            id: "1".into(),
+            domain: "example.com".into(),
+            aliases: vec![],
+            site_type,
+            vhost_template,
+            site_user: "exuser".into(),
+            root_dir: "/home/exuser/htdocs".into(),
+            app_port: Some(3000),
+            proxy_url: None,
+            runtime_version: None,
+            pagespeed_enabled: false,
+            http3_enabled: false,
+            php_settings: None,
+            security: SiteSecurity::default(),
+            varnish: VarnishConfig::default(),
+            vhost_content: String::new(),
+            wp_title: None,
+            wp_admin_user: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_single_root_directive_for_laravel_and_magento() {
+        let laravel = render_vhost(&sample_site(SiteType::Php, VhostTemplate::Laravel), None);
+        assert_eq!(laravel.matches("\n  root ").count(), 1);
+        assert!(laravel.contains("root /home/exuser/htdocs/public;"));
+
+        let magento = render_vhost(&sample_site(SiteType::Php, VhostTemplate::Magento), None);
+        assert_eq!(magento.matches("\n  root ").count(), 1);
+        assert!(magento.contains("root /home/exuser/htdocs/pub;"));
+    }
 }

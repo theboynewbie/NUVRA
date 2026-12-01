@@ -13,6 +13,7 @@ apt-get update -y
 apt-get install -y \
   nginx mariadb-server redis-server \
   php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath \
+  nodejs npm python3 python3-venv python3-pip \
   ufw rclone certbot python3-certbot-nginx curl unzip
 
 # Install WP-CLI for automated WordPress core install

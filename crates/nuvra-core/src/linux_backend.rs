@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use crate::backend::{
-    fs_compress_paths, fs_copy_path, fs_delete_path, fs_extract_archive, fs_list_files, fs_mkdir,
-    fs_read_file, fs_read_log, fs_rename_path, fs_write_file, BackendError, BackendResult,
-    LocalSandboxBackend, SystemBackend,
+    fetch_cloudflare_ips_live, fs_compress_paths, fs_copy_path, fs_delete_path, fs_extract_archive,
+    fs_list_files, fs_mkdir, fs_read_file, fs_read_log, fs_rename_path, fs_write_file,
+    write_starter_files, BackendError, BackendResult, LocalSandboxBackend, SystemBackend,
 };
 #[cfg(unix)]
 use crate::models::{
@@ -113,23 +113,34 @@ impl SystemBackend for LinuxSystemBackend {
         fs::create_dir_all(format!("/home/{}/logs/nginx", site.site_user))?;
         fs::create_dir_all(format!("/home/{}/logs/php", site.site_user))?;
 
-        if site.site_type != SiteType::WordPress {
-            let index_file = htdocs.join("index.html");
-            if !index_file.exists() {
-                fs::write(
-                    &index_file,
-                    format!(
-                        "<!doctype html><html><head><title>{}</title></head><body><h1>{} is live on NUVRA</h1></body></html>\n",
-                        site.domain, site.domain
-                    ),
-                )?;
-            }
-        }
+        write_starter_files(site, &htdocs)?;
 
         // Allow www-data (nginx) to traverse /home/<site_user>
         let _ = Self::run_cmd("usermod", &["-aG", &site.site_user, "www-data"]);
         Self::chown_site(&site.site_user);
         let _ = Self::run_cmd("chmod", &["750", &format!("/home/{}", site.site_user)]);
+
+        // For Node.js / Python sites, register & start a systemd service
+        if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
+            let port = site.app_port.unwrap_or(3000);
+            let exec_cmd = if site.site_type == SiteType::NodeJs {
+                "/usr/bin/node server.js".to_string()
+            } else {
+                "/usr/bin/python3 app.py".to_string()
+            };
+            let unit = format!(
+                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\nEnvironment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n",
+                domain = site.domain,
+                user = site.site_user,
+                htdocs = htdocs.display(),
+                port = port,
+                exec_cmd = exec_cmd
+            );
+            let svc_name = format!("nuvra-app-{}", site.site_user);
+            let _ = fs::write(format!("/etc/systemd/system/{}.service", svc_name), unit);
+            let _ = Self::run_cmd("systemctl", &["daemon-reload"]);
+            let _ = Self::run_cmd("systemctl", &["enable", "--now", &svc_name]);
+        }
 
         self.write_vhost_and_reload(&site.domain, &site.vhost_content)?;
         if site.php_settings.is_some() {
@@ -142,6 +153,13 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn delete_site_filesystem(&self, site: &Site) -> BackendResult<()> {
+        let svc_name = format!("nuvra-app-{}", site.site_user);
+        let svc_path = format!("/etc/systemd/system/{}.service", svc_name);
+        if Path::new(&svc_path).exists() {
+            let _ = Self::run_cmd("systemctl", &["disable", "--now", &svc_name]);
+            let _ = fs::remove_file(&svc_path);
+            let _ = Self::run_cmd("systemctl", &["daemon-reload"]);
+        }
         let vhost = format!("/etc/nginx/sites-enabled/{}.conf", site.domain);
         let _ = fs::remove_file(vhost);
         if let Some(php) = &site.php_settings {
@@ -283,7 +301,9 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {
-        self.fs_helper.sync_cloudflare_ips()
+        let ips = fetch_cloudflare_ips_live(Path::new("/etc/nginx/conf.d"))?;
+        let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
+        Ok(ips)
     }
 
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String> {
@@ -431,6 +451,30 @@ impl SystemBackend for LinuxSystemBackend {
             ));
         }
         Ok(format!("Imported {} into {}", src_path.display(), db_name))
+    }
+
+    fn write_ssl_files(
+        &self,
+        domain: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        chain_pem: Option<&str>,
+    ) -> BackendResult<(String, String)> {
+        let dir = PathBuf::from(format!("/etc/nginx/ssl/{}", domain));
+        fs::create_dir_all(&dir)?;
+        let cert_path = dir.join("fullchain.pem");
+        let key_path = dir.join("privkey.pem");
+        let full = match chain_pem {
+            Some(c) if !c.trim().is_empty() => format!("{}\n{}\n", cert_pem.trim(), c.trim()),
+            _ => format!("{}\n", cert_pem.trim()),
+        };
+        fs::write(&cert_path, full)?;
+        fs::write(&key_path, key_pem)?;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        Ok((
+            cert_path.to_string_lossy().to_string(),
+            key_path.to_string_lossy().to_string(),
+        ))
     }
 
     fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()> {
