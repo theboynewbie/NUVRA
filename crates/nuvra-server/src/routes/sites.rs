@@ -97,6 +97,7 @@ pub async fn create_site(
             if let Some(v) = &req.php_version {
                 p.version = v.clone();
             }
+            p.version = state.backend.resolve_php_version(&p.version);
             Some(p)
         }
         _ => None,
@@ -326,7 +327,8 @@ pub async fn update_settings(
     if let Some(h3) = req.http3_enabled {
         site.http3_enabled = h3;
     }
-    if let Some(php) = req.php_settings {
+    if let Some(mut php) = req.php_settings {
+        php.version = state.backend.resolve_php_version(&php.version);
         site.php_settings = Some(php);
         let _ = state.backend.write_php_pool(&site);
     }

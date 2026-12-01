@@ -102,6 +102,10 @@ impl SystemBackend for LinuxSystemBackend {
         "linux-production"
     }
 
+    fn resolve_php_version(&self, preferred: &str) -> String {
+        Self::detect_php_version(preferred)
+    }
+
     fn site_root(&self, site_user: &str, _domain: &str) -> PathBuf {
         PathBuf::from(format!("/home/{}/htdocs", site_user))
     }
@@ -203,7 +207,11 @@ impl SystemBackend for LinuxSystemBackend {
             let pool = render_php_fpm_pool(&site.site_user, &adjusted);
             let path = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
             fs::write(path, pool)?;
-            let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)]);
+            let svc = format!("php{}-fpm", ver);
+            let sock = format!("/run/php/php{}-fpm-{}.sock", ver, site.site_user);
+            if Self::run_cmd("systemctl", &["reload", &svc]).is_err() || !Path::new(&sock).exists() {
+                let _ = Self::run_cmd("systemctl", &["restart", &svc]);
+            }
         }
         Ok(())
     }

@@ -108,6 +108,10 @@ $table_prefix = 'wp_';
 
 define( 'WP_DEBUG', false );
 
+if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && strpos( $_SERVER['HTTP_X_FORWARDED_PROTO'], 'https' ) !== false ) {{
+    $_SERVER['HTTPS'] = 'on';
+}}
+
 if ( ! defined( 'ABSPATH' ) ) {{
     define( 'ABSPATH', __DIR__ . '/' );
 }}

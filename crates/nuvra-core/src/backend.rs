@@ -31,6 +31,9 @@ pub type BackendResult<T> = Result<T, BackendError>;
 
 pub trait SystemBackend: Send + Sync {
     fn mode_name(&self) -> &'static str;
+    fn resolve_php_version(&self, preferred: &str) -> String {
+        preferred.to_string()
+    }
     fn site_root(&self, site_user: &str, domain: &str) -> PathBuf;
     fn init_site_filesystem(&self, site: &Site) -> BackendResult<()>;
     fn delete_site_filesystem(&self, site: &Site) -> BackendResult<()>;
