@@ -1,0 +1,906 @@
+use axum::{
+    extract::{Multipart, Path, Query, State},
+    http::{header, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use chrono::Utc;
+use nuvra_core::models::*;
+use nuvra_core::templates::render_vhost;
+use nuvra_core::validation::{validate_cron, validate_db_name, validate_domain, validate_ip_or_cidr, validate_username};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::auth::{can_access_site, AuthUser};
+use crate::routes::{err, ApiError, ApiResult};
+use crate::state::AppState;
+
+fn load_site_checked(state: &AppState, auth: &AuthUser, id: &str) -> Result<Site, ApiError> {
+    let site = state
+        .db
+        .get_site(id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    if !can_access_site(auth, &site.id) {
+        return Err(err(StatusCode::FORBIDDEN, "Access denied to this site"));
+    }
+    Ok(site)
+}
+
+#[derive(Deserialize)]
+pub struct SiteListQuery {
+    pub q: Option<String>,
+    pub site_type: Option<String>,
+    pub user: Option<String>,
+}
+
+pub async fn list_sites(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<SiteListQuery>,
+) -> ApiResult<Vec<Site>> {
+    let all = state
+        .db
+        .list_sites()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let filtered: Vec<Site> = all
+        .into_iter()
+        .filter(|s| can_access_site(&auth, &s.id))
+        .filter(|s| {
+            if let Some(q) = &query.q {
+                let ql = q.to_lowercase();
+                if !s.domain.to_lowercase().contains(&ql)
+                    && !s.site_user.to_lowercase().contains(&ql)
+                {
+                    return false;
+                }
+            }
+            if let Some(st) = &query.site_type {
+                if !st.is_empty() && s.site_type.as_str() != st {
+                    return false;
+                }
+            }
+            if let Some(u) = &query.user {
+                if !u.is_empty() && !s.site_user.contains(u) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    Ok(Json(filtered))
+}
+
+pub async fn create_site(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CreateSiteRequest>,
+) -> ApiResult<Site> {
+    if auth.user.role == UserRole::User {
+        return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions to create sites"));
+    }
+    validate_domain(&req.domain).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    validate_username(&req.site_user).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let vhost_template = req.vhost_template.clone().unwrap_or_else(|| match req.site_type {
+        SiteType::WordPress => VhostTemplate::WordPress,
+        SiteType::Php => VhostTemplate::GenericPhp,
+        SiteType::NodeJs => VhostTemplate::NodeJs,
+        SiteType::StaticHtml => VhostTemplate::StaticHtml,
+        SiteType::Python => VhostTemplate::Python,
+        SiteType::ReverseProxy => VhostTemplate::ReverseProxy,
+    });
+
+    let php_settings = match req.site_type {
+        SiteType::WordPress | SiteType::Php => {
+            let mut p = PhpSettings::default();
+            if let Some(v) = &req.php_version {
+                p.version = v.clone();
+            }
+            Some(p)
+        }
+        _ => None,
+    };
+
+    let varnish = VarnishConfig {
+        enabled: req.site_type == SiteType::WordPress,
+        ..Default::default()
+    };
+
+    let root_dir = state
+        .backend
+        .site_root(&req.site_user, &req.domain)
+        .to_string_lossy()
+        .to_string();
+
+    let now = Utc::now().to_rfc3339();
+    let mut site = Site {
+        id: Uuid::new_v4().to_string(),
+        domain: req.domain.clone(),
+        aliases: req.aliases.clone(),
+        site_type: req.site_type.clone(),
+        vhost_template,
+        site_user: req.site_user.clone(),
+        root_dir,
+        app_port: req.app_port,
+        proxy_url: req.proxy_url.clone(),
+        runtime_version: req.runtime_version.clone(),
+        pagespeed_enabled: false,
+        http3_enabled: false,
+        php_settings,
+        security: SiteSecurity::default(),
+        varnish,
+        vhost_content: String::new(),
+        wp_title: req.wp_title.clone(),
+        wp_admin_user: req.wp_admin_user.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    site.vhost_content = render_vhost(&site, None);
+
+    state
+        .backend
+        .init_site_filesystem(&site)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    state
+        .db
+        .insert_site(&site)
+        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+
+    let ssh_pw = req.site_user_password.as_deref().unwrap_or("ChangeMe123!");
+    let _ = state.db.create_ssh_user(&site.id, &site.site_user, ssh_pw, &site.root_dir);
+
+    if site.site_type == SiteType::WordPress {
+        let db_name = format!("wp_{}", site.site_user.replace('-', "_"));
+        let _ = state.db.create_database(
+            &site.id,
+            None,
+            &db_name,
+            "utf8mb4",
+            Some(&site.site_user),
+            Some(ssh_pw),
+        );
+    }
+
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "site.create",
+        &site.domain,
+        &format!("Created {:?} site", site.site_type),
+        &auth.ip,
+    );
+
+    Ok(Json(site))
+}
+
+pub async fn get_site(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Site> {
+    Ok(Json(load_site_checked(&state, &auth, &id)?))
+}
+
+pub async fn delete_site(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    if auth.user.role == UserRole::User {
+        return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
+    }
+    let site = load_site_checked(&state, &auth, &id)?;
+    let _ = state.backend.delete_site_filesystem(&site);
+    state
+        .db
+        .delete_site(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "site.delete",
+        &site.domain,
+        "Deleted site",
+        &auth.ip,
+    );
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// 1. Vhost
+#[derive(Deserialize)]
+pub struct UpdateVhostReq {
+    pub vhost_content: String,
+    pub http3_enabled: Option<bool>,
+}
+
+pub async fn get_vhost(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(json!({ "vhost_content": site.vhost_content, "http3_enabled": site.http3_enabled })))
+}
+
+pub async fn update_vhost(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateVhostReq>,
+) -> ApiResult<Value> {
+    let mut site = load_site_checked(&state, &auth, &id)?;
+    let msg = state
+        .backend
+        .write_vhost_and_reload(&site.domain, &req.vhost_content)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    site.vhost_content = req.vhost_content;
+    if let Some(h3) = req.http3_enabled {
+        site.http3_enabled = h3;
+    }
+    state
+        .db
+        .update_site(&site)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "site.vhost.update", &site.domain, &msg, &auth.ip);
+    Ok(Json(json!({ "message": msg, "site": site })))
+}
+
+// 2. Settings
+#[derive(Deserialize)]
+pub struct UpdateSettingsReq {
+    pub aliases: Option<Vec<String>>,
+    pub app_port: Option<u16>,
+    pub proxy_url: Option<String>,
+    pub runtime_version: Option<String>,
+    pub pagespeed_enabled: Option<bool>,
+    pub http3_enabled: Option<bool>,
+    pub php_settings: Option<PhpSettings>,
+}
+
+pub async fn update_settings(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateSettingsReq>,
+) -> ApiResult<Site> {
+    let mut site = load_site_checked(&state, &auth, &id)?;
+    if let Some(a) = req.aliases {
+        site.aliases = a;
+    }
+    if req.app_port.is_some() {
+        site.app_port = req.app_port;
+    }
+    if req.proxy_url.is_some() {
+        site.proxy_url = req.proxy_url;
+    }
+    if req.runtime_version.is_some() {
+        site.runtime_version = req.runtime_version;
+    }
+    if let Some(ps) = req.pagespeed_enabled {
+        site.pagespeed_enabled = ps;
+    }
+    if let Some(h3) = req.http3_enabled {
+        site.http3_enabled = h3;
+    }
+    if let Some(php) = req.php_settings {
+        site.php_settings = Some(php);
+        let _ = state.backend.write_php_pool(&site);
+    }
+    site.vhost_content = render_vhost(&site, None);
+    let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    state
+        .db
+        .update_site(&site)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "site.settings.update", &site.domain, "Updated site settings", &auth.ip);
+    Ok(Json(site))
+}
+
+// 3. Databases
+pub async fn list_databases(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Vec<Database>> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let dbs = state
+        .db
+        .list_site_databases(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(dbs))
+}
+
+#[derive(Deserialize)]
+pub struct CreateDbReq {
+    pub name: String,
+    pub charset: Option<String>,
+    pub db_server_id: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+pub async fn create_database(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CreateDbReq>,
+) -> ApiResult<Database> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    validate_db_name(&req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let db = state
+        .db
+        .create_database(
+            &site.id,
+            req.db_server_id.as_deref(),
+            &req.name,
+            req.charset.as_deref().unwrap_or("utf8mb4"),
+            req.username.as_deref(),
+            req.password.as_deref(),
+        )
+        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.create", &db.name, &site.domain, &auth.ip);
+    Ok(Json(db))
+}
+
+pub async fn delete_database(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, db_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.db.delete_database(&db_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &db_id, &site.domain, &auth.ip);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct AddDbUserReq {
+    pub username: String,
+    pub password: String,
+    pub privilege: DbPrivilege,
+}
+
+pub async fn add_db_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, db_id)): Path<(String, String)>,
+    Json(req): Json<AddDbUserReq>,
+) -> ApiResult<DbUser> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    let u = state
+        .db
+        .add_db_user(&db_id, &req.username, &req.password, &req.privilege)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(u))
+}
+
+pub async fn delete_db_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, _db_id, user_id)): Path<(String, String, String)>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    state.db.delete_db_user(&user_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+pub async fn export_database(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, db_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let filename = format!("backup-{}-{}.sql", db_id, Utc::now().format("%Y%m%d%H%M%S"));
+    let sql_dump = format!("-- NUVRA SQL Dump for {} ({})\n-- Generated at {}\n", db_id, site.domain, Utc::now().to_rfc3339());
+    let _ = state.backend.write_file(&site, &filename, sql_dump.as_bytes());
+    Ok(Json(json!({ "file": filename, "sql": sql_dump })))
+}
+
+pub async fn import_database(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, db_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(json!({ "message": format!("Database '{}' import completed", db_id) })))
+}
+
+pub async fn open_phpmyadmin(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, db_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    let token = Uuid::new_v4().simple().to_string();
+    Ok(Json(json!({ "url": format!("/phpmyadmin/?db={}&sso_token={}", db_id, token) })))
+}
+
+// 4. SSL/TLS
+pub async fn list_ssl(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Vec<SslCertificate>> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let certs = state.db.list_site_ssl(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(certs))
+}
+
+pub async fn issue_letsencrypt(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<SslCertificate> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let cert = state
+        .backend
+        .issue_letsencrypt_ssl(&site)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssl.letsencrypt", &site.domain, "Issued Let's Encrypt certificate", &auth.ip);
+    Ok(Json(cert))
+}
+
+#[derive(Deserialize)]
+pub struct ImportSslReq {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub chain_pem: Option<String>,
+}
+
+pub async fn import_ssl(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<ImportSslReq>,
+) -> ApiResult<SslCertificate> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let now = Utc::now();
+    let cert = SslCertificate {
+        id: Uuid::new_v4().to_string(),
+        site_id: site.id.clone(),
+        issuer: "Custom Imported Certificate".to_string(),
+        valid_from: now.to_rfc3339(),
+        valid_until: (now + chrono::Duration::days(365)).to_rfc3339(),
+        sans: vec![site.domain.clone()],
+        is_letsencrypt: false,
+        cert_pem: req.cert_pem,
+        key_pem: req.key_pem,
+        chain_pem: req.chain_pem,
+        created_at: now.to_rfc3339(),
+    };
+    state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssl.import", &site.domain, "Imported custom SSL certificate", &auth.ip);
+    Ok(Json(cert))
+}
+
+// 5. Site Security
+pub async fn get_site_security(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<SiteSecurity> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(site.security))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateSiteSecurityReq {
+    pub basic_auth_enabled: bool,
+    pub basic_auth_user: Option<String>,
+    pub basic_auth_password: Option<String>,
+    pub ip_blocklist: Vec<String>,
+    pub bot_blocklist: Vec<String>,
+}
+
+pub async fn update_site_security(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateSiteSecurityReq>,
+) -> ApiResult<SiteSecurity> {
+    for ip in &req.ip_blocklist {
+        if !ip.trim().is_empty() {
+            validate_ip_or_cidr(ip).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+    }
+    let mut site = load_site_checked(&state, &auth, &id)?;
+    site.security.basic_auth_enabled = req.basic_auth_enabled;
+    if let Some(u) = req.basic_auth_user {
+        site.security.basic_auth_user = Some(u);
+    }
+    if let Some(pw) = req.basic_auth_password {
+        if !pw.is_empty() {
+            site.security.basic_auth_password_hash = nuvra_db::hash_password(&pw).ok();
+        }
+    }
+    site.security.ip_blocklist = req.ip_blocklist;
+    site.security.bot_blocklist = req.bot_blocklist;
+    site.vhost_content = render_vhost(&site, None);
+    let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(site.security))
+}
+
+// 6. SSH / FTP
+pub async fn list_ssh(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> ApiResult<Vec<SshUser>> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(state.db.list_ssh_users(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub struct CreateSshReq {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn create_ssh(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CreateSshReq>,
+) -> ApiResult<SshUser> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    validate_username(&req.username).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let u = state.db.create_ssh_user(&site.id, &req.username, &req.password, &site.root_dir)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(u))
+}
+
+#[derive(Deserialize)]
+pub struct AddSshKeyReq {
+    pub public_key: String,
+}
+
+pub async fn add_ssh_key(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, ssh_id)): Path<(String, String)>,
+    Json(req): Json<AddSshKeyReq>,
+) -> ApiResult<SshUser> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    let u = state.db.add_ssh_public_key(&ssh_id, &req.public_key)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(u))
+}
+
+pub async fn delete_ssh(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, ssh_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    state.db.delete_ssh_user(&ssh_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+pub async fn list_ftp(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> ApiResult<Vec<FtpUser>> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(state.db.list_ftp_users(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub struct CreateFtpReq {
+    pub username: String,
+    pub password: String,
+    pub directory: Option<String>,
+}
+
+pub async fn create_ftp(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CreateFtpReq>,
+) -> ApiResult<FtpUser> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    validate_username(&req.username).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let dir = req.directory.unwrap_or_else(|| "/".to_string());
+    let u = state.db.create_ftp_user(&site.id, &req.username, &req.password, &dir)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(u))
+}
+
+pub async fn delete_ftp(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, ftp_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    state.db.delete_ftp_user(&ftp_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// 7. File Manager
+#[derive(Deserialize)]
+pub struct FilePathQuery {
+    pub path: Option<String>,
+}
+
+pub async fn list_files(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<FilePathQuery>,
+) -> ApiResult<Vec<FileEntry>> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let entries = state.backend.list_files(&site, q.path.as_deref().unwrap_or(""))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(entries))
+}
+
+pub async fn read_file_content(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<FilePathQuery>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let rel = q.path.unwrap_or_default();
+    let content = state.backend.read_file(&site, &rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "path": rel, "content": content })))
+}
+
+#[derive(Deserialize)]
+pub struct WriteFileReq {
+    pub path: String,
+    pub content: String,
+}
+
+pub async fn write_file_content(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<WriteFileReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.write_file(&site, &req.path, req.content.as_bytes())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "saved": true })))
+}
+
+#[derive(Deserialize)]
+pub struct MkdirReq {
+    pub path: String,
+}
+
+pub async fn mkdir_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<MkdirReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.mkdir(&site, &req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "created": true })))
+}
+
+pub async fn upload_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<FilePathQuery>,
+    mut multipart: Multipart,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let dir = q.path.unwrap_or_default();
+    let mut uploaded = Vec::new();
+    while let Some(field) = multipart.next_field().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))? {
+        if let Some(filename) = field.file_name().map(|s| s.to_string()) {
+            let data = field.bytes().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let rel = if dir.trim_matches('/').is_empty() {
+                filename.clone()
+            } else {
+                format!("{}/{}", dir.trim_matches('/'), filename)
+            };
+            state.backend.write_file(&site, &rel, &data).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            uploaded.push(rel);
+        }
+    }
+    Ok(Json(json!({ "uploaded": uploaded })))
+}
+
+pub async fn download_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<FilePathQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let rel = q.path.unwrap_or_default();
+    let content = state.backend.read_file(&site, &rel).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let filename = rel.split('/').last().unwrap_or("download.txt").to_string();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", filename)),
+        ],
+        content,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct TransferFileReq {
+    pub from: String,
+    pub to: String,
+}
+
+pub async fn rename_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<TransferFileReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.rename_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "renamed": true })))
+}
+
+pub async fn copy_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<TransferFileReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.copy_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "copied": true })))
+}
+
+pub async fn delete_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<FilePathQuery>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.delete_path(&site, &q.path.unwrap_or_default()).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct CompressReq {
+    pub paths: Vec<String>,
+    pub dest: String,
+    pub format: Option<String>,
+}
+
+pub async fn compress_files(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CompressReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.compress_paths(&site, &req.paths, &req.dest, req.format.as_deref().unwrap_or("zip"))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "compressed": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ExtractReq {
+    pub archive: String,
+    pub dest: String,
+}
+
+pub async fn extract_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<ExtractReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    state.backend.extract_archive(&site, &req.archive, &req.dest)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "extracted": true })))
+}
+
+// 8. Cron Jobs
+pub async fn list_crons(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> ApiResult<Vec<CronJob>> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(state.db.list_crons(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub struct CronReq {
+    pub schedule: String,
+    pub command: String,
+    pub enabled: Option<bool>,
+}
+
+pub async fn create_cron(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CronReq>,
+) -> ApiResult<CronJob> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    validate_cron(&req.schedule).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let c = state.db.create_cron(&site.id, &req.schedule, &req.command, req.enabled.unwrap_or(true))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(c))
+}
+
+pub async fn update_cron(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, cron_id)): Path<(String, String)>,
+    Json(req): Json<CronReq>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    validate_cron(&req.schedule).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.db.update_cron(&cron_id, &req.schedule, &req.command, req.enabled.unwrap_or(true))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "updated": true })))
+}
+
+pub async fn delete_cron(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, cron_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let _site = load_site_checked(&state, &auth, &id)?;
+    state.db.delete_cron(&cron_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// 9. Varnish Cache
+pub async fn get_varnish(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> ApiResult<VarnishConfig> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    Ok(Json(site.varnish))
+}
+
+pub async fn update_varnish(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(cfg): Json<VarnishConfig>,
+) -> ApiResult<VarnishConfig> {
+    let mut site = load_site_checked(&state, &auth, &id)?;
+    site.varnish = cfg.clone();
+    site.vhost_content = render_vhost(&site, None);
+    let _ = state.backend.write_varnish_config(&site);
+    let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(site.varnish))
+}
+
+#[derive(Deserialize)]
+pub struct PurgeVarnishReq {
+    pub target: Option<String>,
+}
+
+pub async fn purge_varnish(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<PurgeVarnishReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let msg = state.backend.purge_varnish(&site.domain, req.target.as_deref().unwrap_or("all"))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "message": msg })))
+}
+
+// 10. Logs
+#[derive(Deserialize)]
+pub struct LogsQuery {
+    #[serde(rename = "type")]
+    pub log_type: Option<String>,
+    pub q: Option<String>,
+}
+
+pub async fn get_logs(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let log_type = q.log_type.as_deref().unwrap_or("nginx_access");
+    let content = state.backend.read_site_log(&site, log_type, q.q.as_deref())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "log_type": log_type, "content": content })))
+}

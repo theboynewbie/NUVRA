@@ -1,0 +1,131 @@
+use axum::{extract::State, http::StatusCode, Json};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::{generate_totp_secret, verify_password, verify_totp, AuthUser};
+use crate::routes::{err, ApiResult};
+use crate::state::AppState;
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+    pub totp_code: Option<String>,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Value> {
+    let (user, hash, totp_secret) = state
+        .db
+        .get_user_auth(&req.username)
+        .map_err(|_| err(StatusCode::UNAUTHORIZED, "Invalid username or password"))?;
+
+    if !user.active {
+        return Err(err(StatusCode::FORBIDDEN, "Account is disabled"));
+    }
+
+    if !verify_password(&req.password, &hash) {
+        return Err(err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
+    }
+
+    if user.totp_enabled {
+        let code = match &req.totp_code {
+            Some(c) if !c.trim().is_empty() => c,
+            _ => {
+                return Ok(Json(json!({
+                    "requires_2fa": true,
+                    "message": "2FA code required"
+                })));
+            }
+        };
+        let secret = totp_secret.unwrap_or_default();
+        if !verify_totp(&secret, code) {
+            return Err(err(StatusCode::UNAUTHORIZED, "Invalid 2FA code"));
+        }
+    }
+
+    let token = state
+        .db
+        .create_session(&user.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.db.log_event(
+        Some(&user.id),
+        &user.username,
+        "auth.login",
+        "panel",
+        "User logged in",
+        "127.0.0.1",
+    );
+
+    Ok(Json(json!({
+        "token": token,
+        "user": user,
+        "requires_2fa": false
+    })))
+}
+
+pub async fn logout(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    let _ = state.db.delete_session(&auth.token);
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "auth.logout",
+        "panel",
+        "User logged out",
+        &auth.ip,
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn me(auth: AuthUser) -> ApiResult<Value> {
+    Ok(Json(json!({ "user": auth.user })))
+}
+
+pub async fn setup_2fa(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    let secret = generate_totp_secret();
+    state
+        .db
+        .set_user_totp(&auth.user.id, false, Some(&secret))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let otpauth = format!(
+        "otpauth://totp/NUVRA:{}?secret={}&issuer=NUVRA",
+        auth.user.username, secret
+    );
+    Ok(Json(json!({ "secret": secret, "otpauth_url": otpauth })))
+}
+
+#[derive(Deserialize)]
+pub struct Verify2faReq {
+    pub code: String,
+}
+
+pub async fn enable_2fa(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<Verify2faReq>,
+) -> ApiResult<Value> {
+    let (_, _, secret) = state
+        .db
+        .get_user_by_id(&auth.user.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let secret = secret.ok_or_else(|| err(StatusCode::BAD_REQUEST, "Call setup_2fa first"))?;
+    if !verify_totp(&secret, &req.code) {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid 2FA verification code"));
+    }
+    state
+        .db
+        .set_user_totp(&auth.user.id, true, Some(&secret))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "enabled": true })))
+}
+
+pub async fn disable_2fa(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    state
+        .db
+        .set_user_totp(&auth.user.id, false, None)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "enabled": false })))
+}

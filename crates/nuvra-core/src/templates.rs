@@ -1,0 +1,207 @@
+use crate::models::{PhpSettings, Site, SiteType, VarnishConfig, VhostTemplate};
+use tera::{Context, Tera};
+
+pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String {
+    let mut domains = vec![site.domain.clone()];
+    domains.extend(site.aliases.clone());
+    let server_names = domains.join(" ");
+
+    let php_socket = site
+        .php_settings
+        .as_ref()
+        .map(|p| format!("unix:/run/php/php{}-fpm-{}.sock", p.version, site.site_user))
+        .unwrap_or_else(|| format!("unix:/run/php/php8.4-fpm-{}.sock", site.site_user));
+
+    let listen_port = if site.varnish.enabled { 8080 } else { 80 };
+    let app_port = site.app_port.unwrap_or(3000);
+    let proxy_url = site
+        .proxy_url
+        .clone()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", app_port));
+
+    let mut ctx = Context::new();
+    ctx.insert("domain", &site.domain);
+    ctx.insert("server_names", &server_names);
+    ctx.insert("site_user", &site.site_user);
+    ctx.insert("root_dir", &site.root_dir);
+    ctx.insert("listen_port", &listen_port);
+    ctx.insert("php_socket", &php_socket);
+    ctx.insert("app_port", &app_port);
+    ctx.insert("proxy_url", &proxy_url);
+    ctx.insert("http3", &site.http3_enabled);
+    ctx.insert("pagespeed", &site.pagespeed_enabled);
+    ctx.insert("basic_auth", &site.security.basic_auth_enabled);
+    ctx.insert("ip_blocklist", &site.security.ip_blocklist);
+    ctx.insert("bot_blocklist", &site.security.bot_blocklist);
+    ctx.insert("has_ssl", &ssl_cert_path.is_some());
+    if let Some((cert, key)) = ssl_cert_path {
+        ctx.insert("ssl_cert", cert);
+        ctx.insert("ssl_key", key);
+    } else {
+        ctx.insert("ssl_cert", "");
+        ctx.insert("ssl_key", "");
+    }
+
+    let location_block = match (&site.site_type, &site.vhost_template) {
+        (SiteType::NodeJs, _) | (SiteType::Python, _) | (SiteType::ReverseProxy, _) => {
+            r#"  location / {
+    proxy_pass {{ proxy_url }};
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }"#
+        }
+        (SiteType::StaticHtml, _) => {
+            r#"  index index.html index.htm;
+  location / {
+    try_files $uri $uri/ /index.html;
+  }"#
+        }
+        (_, VhostTemplate::Laravel | VhostTemplate::Symfony | VhostTemplate::CodeIgniter | VhostTemplate::CakePhp | VhostTemplate::Yii) => {
+            r#"  root {{ root_dir }}/public;
+  index index.php index.html;
+  location / {
+    try_files $uri $uri/ /index.php?$query_string;
+  }
+  location ~ \.php$ {
+    include fastcgi_params;
+    fastcgi_intercept_errors on;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass {{ php_socket }};
+  }"#
+        }
+        (_, VhostTemplate::Magento | VhostTemplate::Shopware) => {
+            r#"  root {{ root_dir }}/pub;
+  index index.php;
+  location / {
+    try_files $uri $uri/ /index.php$is_args$args;
+  }
+  location ~ \.php$ {
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass {{ php_socket }};
+  }"#
+        }
+        _ => {
+            r#"  index index.php index.html;
+  location / {
+    try_files $uri $uri/ /index.php?$args;
+  }
+  location ~ \.php$ {
+    include fastcgi_params;
+    fastcgi_intercept_errors on;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass {{ php_socket }};
+  }"#
+        }
+    };
+
+    let template_str = format!(
+        r#"server {{
+  listen {listen_port};
+  listen [::]:{listen_port};
+{{% if has_ssl %}}
+  listen 443 ssl http2;
+  listen [::]:443 ssl http2;
+{{% if http3 %}}
+  listen 443 quic reuseport;
+  add_header Alt-Svc 'h3=":443"; ma=86400';
+{{% endif %}}
+  ssl_certificate {{{{ ssl_cert }}}};
+  ssl_certificate_key {{{{ ssl_key }}}};
+  ssl_protocols TLSv1.2 TLSv1.3;
+{{% endif %}}
+  server_name {{{{ server_names }}}};
+  root {{{{ root_dir }}}};
+
+  access_log /home/{{{{ site_user }}}}/logs/nginx/access.log;
+  error_log /home/{{{{ site_user }}}}/logs/nginx/error.log;
+
+{{% if basic_auth %}}
+  auth_basic "Restricted Area";
+  auth_basic_user_file /home/{{{{ site_user }}}}/.htpasswd;
+{{% endif %}}
+{{% for ip in ip_blocklist %}}
+  deny {{{{ ip }}}};
+{{% endfor %}}
+{{% if bot_blocklist | length > 0 %}}
+  if ($http_user_agent ~* ({{{{ bot_blocklist | join(sep="|") }}}})) {{
+    return 403;
+  }}
+{{% endif %}}
+{{% if pagespeed %}}
+  pagespeed on;
+{{% endif %}}
+
+{location_block}
+
+  location ~* /\.(?!well-known/) {{
+    deny all;
+  }}
+}}
+"#,
+        listen_port = listen_port,
+        location_block = location_block
+    );
+
+    Tera::one_off(&template_str, &ctx, false).unwrap_or_else(|_| template_str)
+}
+
+pub fn render_php_fpm_pool(site_user: &str, php: &PhpSettings) -> String {
+    format!(
+        r#"[{site_user}]
+user = {site_user}
+group = {site_user}
+listen = /run/php/php{ver}-fpm-{site_user}.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+{fpm}
+php_admin_value[memory_limit] = {mem}
+php_admin_value[max_execution_time] = {exec_t}
+php_admin_value[max_input_time] = {input_t}
+php_admin_value[max_input_vars] = {input_v}
+php_admin_value[post_max_size] = {post_sz}
+php_admin_value[upload_max_filesize] = {up_sz}
+{extra}
+"#,
+        site_user = site_user,
+        ver = php.version,
+        fpm = php.fpm_settings,
+        mem = php.memory_limit,
+        exec_t = php.max_execution_time,
+        input_t = php.max_input_time,
+        input_v = php.max_input_vars,
+        post_sz = php.post_max_size,
+        up_sz = php.upload_max_filesize,
+        extra = php.additional_ini,
+    )
+}
+
+pub fn render_varnish_vcl(domain: &str, cfg: &VarnishConfig) -> String {
+    let excludes = cfg.excludes.join("|");
+    let params = cfg.excluded_params.join("|");
+    format!(
+        r#"# Varnish VCL for {domain}
+sub vcl_recv {{
+    if (req.url ~ "^({excludes})") {{
+        return (pass);
+    }}
+    set req.url = regsuball(req.url, "([?&])({params})=[^&]*", "\1");
+}}
+sub vcl_backend_response {{
+    set beresp.ttl = {ttl}s;
+}}
+"#,
+        domain = domain,
+        excludes = if excludes.is_empty() { "/wp-admin" } else { &excludes },
+        params = if params.is_empty() { "utm_source" } else { &params },
+        ttl = cfg.cache_lifetime,
+    )
+}

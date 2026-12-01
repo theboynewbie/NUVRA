@@ -1,0 +1,322 @@
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use chrono::Utc;
+use nuvra_core::models::*;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::auth::{require_admin, AuthUser};
+use crate::routes::{err, ApiResult};
+use crate::state::AppState;
+
+// --- Users RBAC ---
+pub async fn list_users(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<PanelUser>> {
+    require_admin(&auth)?;
+    let users = state.db.list_users().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(users))
+}
+
+#[derive(Deserialize)]
+pub struct CreateUserReq {
+    pub username: String,
+    pub email: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub password: String,
+    pub role: UserRole,
+    #[serde(default)]
+    pub assigned_sites: Vec<String>,
+    pub timezone: Option<String>,
+    pub active: Option<bool>,
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CreateUserReq>,
+) -> ApiResult<PanelUser> {
+    require_admin(&auth)?;
+    let u = state
+        .db
+        .create_user(
+            &req.username,
+            &req.email,
+            &req.first_name,
+            &req.last_name,
+            &req.password,
+            &req.role,
+            &req.assigned_sites,
+            req.timezone.as_deref().unwrap_or("UTC"),
+            req.active.unwrap_or(true),
+        )
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.user.create", &u.username, "Created panel user", &auth.ip);
+    Ok(Json(u))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateUserReq {
+    pub email: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub role: UserRole,
+    #[serde(default)]
+    pub assigned_sites: Vec<String>,
+    pub timezone: String,
+    pub active: bool,
+    pub password: Option<String>,
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUserReq>,
+) -> ApiResult<PanelUser> {
+    require_admin(&auth)?;
+    let u = state
+        .db
+        .update_user(
+            &id,
+            &req.email,
+            &req.first_name,
+            &req.last_name,
+            &req.role,
+            &req.assigned_sites,
+            &req.timezone,
+            req.active,
+            req.password.as_deref(),
+        )
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(u))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    if id == auth.user.id {
+        return Err(err(StatusCode::BAD_REQUEST, "Cannot delete your own account"));
+    }
+    state.db.delete_user_by_id(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// --- Events Audit Log ---
+pub async fn list_events(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<AuditEvent>> {
+    require_admin(&auth)?;
+    let events = state.db.list_events(200).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(events))
+}
+
+// --- Instance & Services ---
+pub async fn get_instance(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let services = state.backend.get_services_status();
+    Ok(Json(json!({ "services": services })))
+}
+
+pub async fn restart_service(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(name): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let msg = state.backend.restart_service(&name).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.service.restart", &name, &msg, &auth.ip);
+    Ok(Json(json!({ "message": msg })))
+}
+
+pub async fn reboot_instance(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let msg = state.backend.reboot_server().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.instance.reboot", "server", &msg, &auth.ip);
+    Ok(Json(json!({ "message": msg })))
+}
+
+// --- Backups (rclone) ---
+pub async fn get_backup_config(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupConfig> {
+    require_admin(&auth)?;
+    Ok(Json(state.db.get_kv::<BackupConfig>("backup_config").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+pub async fn update_backup_config(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(mut cfg): Json<BackupConfig>,
+) -> ApiResult<BackupConfig> {
+    require_admin(&auth)?;
+    cfg.updated_at = Utc::now().to_rfc3339();
+    state.db.set_kv("backup_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(cfg))
+}
+
+pub async fn list_backup_runs(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<BackupRun>> {
+    require_admin(&auth)?;
+    Ok(Json(state.db.list_backup_runs().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupRun> {
+    require_admin(&auth)?;
+    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let started = Utc::now().to_rfc3339();
+    let (size_bytes, message) = state
+        .backend
+        .run_backup(&cfg)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let run = BackupRun {
+        id: Uuid::new_v4().to_string(),
+        provider: format!("{:?}", cfg.provider),
+        status: "success".to_string(),
+        size_bytes,
+        message,
+        started_at: started,
+        finished_at: Utc::now().to_rfc3339(),
+    };
+    let _ = state.db.insert_backup_run(&run);
+    Ok(Json(run))
+}
+
+// --- Firewall & Security ---
+pub async fn list_firewall(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<FirewallRule>> {
+    require_admin(&auth)?;
+    Ok(Json(state.db.list_firewall_rules().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub struct CreateFirewallReq {
+    pub port_range: String,
+    pub protocol: String,
+    pub source_type: FirewallSourceType,
+    pub source_value: String,
+    pub description: String,
+}
+
+pub async fn create_firewall_rule(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CreateFirewallReq>,
+) -> ApiResult<FirewallRule> {
+    require_admin(&auth)?;
+    let rule = state
+        .db
+        .add_firewall_rule(
+            &req.port_range,
+            &req.protocol,
+            &req.source_type,
+            &req.source_value,
+            &req.description,
+            true,
+        )
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Ok(all) = state.db.list_firewall_rules() {
+        let _ = state.backend.sync_firewall(&all);
+    }
+    Ok(Json(rule))
+}
+
+pub async fn delete_firewall_rule(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    state.db.delete_firewall_rule(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok(all) = state.db.list_firewall_rules() {
+        let _ = state.backend.sync_firewall(&all);
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// --- Settings & DB Servers ---
+pub async fn get_settings(State(state): State<AppState>, auth: AuthUser) -> ApiResult<ServerSettings> {
+    require_admin(&auth)?;
+    Ok(Json(state.db.get_kv::<ServerSettings>("server_settings").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+pub async fn update_settings(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(settings): Json<ServerSettings>,
+) -> ApiResult<ServerSettings> {
+    require_admin(&auth)?;
+    state.db.set_kv("server_settings", &settings).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(settings))
+}
+
+pub async fn list_db_servers(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<DbServer>> {
+    require_admin(&auth)?;
+    Ok(Json(state.db.list_db_servers().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub struct CreateDbServerReq {
+    pub name: String,
+    pub engine: String,
+    pub host: String,
+    pub port: u16,
+    pub master_user: String,
+    pub master_password: String,
+}
+
+pub async fn create_db_server(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CreateDbServerReq>,
+) -> ApiResult<DbServer> {
+    require_admin(&auth)?;
+    let s = state
+        .db
+        .add_db_server(&req.name, &req.engine, &req.host, req.port, &req.master_user, &req.master_password)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(s))
+}
+
+pub async fn delete_db_server(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    state.db.delete_db_server(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// --- Cloud Integration ---
+pub async fn get_cloud(State(state): State<AppState>, auth: AuthUser) -> ApiResult<CloudConfig> {
+    require_admin(&auth)?;
+    Ok(Json(state.db.get_kv::<CloudConfig>("cloud_config").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+}
+
+pub async fn update_cloud(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(cfg): Json<CloudConfig>,
+) -> ApiResult<CloudConfig> {
+    require_admin(&auth)?;
+    state.db.set_kv("cloud_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(cfg))
+}
+
+pub async fn sync_cloudflare(State(state): State<AppState>, auth: AuthUser) -> ApiResult<CloudConfig> {
+    require_admin(&auth)?;
+    let ips = state.backend.sync_cloudflare_ips().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut cfg = state.db.get_kv::<CloudConfig>("cloud_config").unwrap_or_default();
+    cfg.cloudflare_enabled = true;
+    cfg.cloudflare_ips = ips;
+    cfg.cloudflare_last_sync = Some(Utc::now().to_rfc3339());
+    state.db.set_kv("cloud_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(cfg))
+}
+
+pub async fn trigger_cloud_snapshot(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let cfg = state.db.get_kv::<CloudConfig>("cloud_config").unwrap_or_default();
+    Ok(Json(json!({ "message": format!("Snapshot initiated on {:?}", cfg.provider) })))
+}

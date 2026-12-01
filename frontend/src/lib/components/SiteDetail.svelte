@@ -1,0 +1,937 @@
+<script lang="ts">
+  import { api, getToken } from '../api';
+
+  interface Props {
+    site: any;
+    onBack: () => void;
+    onNotify: (msg: string, isError?: boolean) => void;
+    onSiteUpdated: (site: any) => void;
+  }
+
+  let { site, onBack, onNotify, onSiteUpdated }: Props = $props();
+
+  const tabs = [
+    { id: 'vhost', label: 'Vhost' },
+    { id: 'settings', label: 'Settings' },
+    { id: 'databases', label: 'Databases' },
+    { id: 'ssl', label: 'SSL/TLS' },
+    { id: 'security', label: 'Security' },
+    { id: 'ssh', label: 'SSH / FTP' },
+    { id: 'files', label: 'File Manager' },
+    { id: 'crons', label: 'Cron Jobs' },
+    { id: 'varnish', label: 'Varnish Cache' },
+    { id: 'logs', label: 'Logs' },
+  ] as const;
+
+  let activeTab = $state<string>('vhost');
+  let busy = $state(false);
+
+  // 1. Vhost
+  let vhostContent = $state(site.vhost_content || '');
+  let http3Enabled = $state(Boolean(site.http3_enabled));
+
+  // 2. Settings
+  let aliasesText = $state((site.aliases || []).join(', '));
+  let appPort = $state(site.app_port || 3000);
+  let proxyUrl = $state(site.proxy_url || '');
+  let runtimeVersion = $state(site.runtime_version || '22');
+  let pagespeedEnabled = $state(Boolean(site.pagespeed_enabled));
+  let phpSettings = $state(
+    site.php_settings
+      ? { ...site.php_settings }
+      : {
+          version: '8.4',
+          memory_limit: '256M',
+          max_execution_time: 60,
+          max_input_time: 60,
+          max_input_vars: 1000,
+          post_max_size: '64M',
+          upload_max_filesize: '64M',
+          additional_ini: '',
+          fpm_settings: 'pm = dynamic\npm.max_children = 10',
+        }
+  );
+
+  // 3. Databases
+  let databases = $state<any[]>([]);
+  let newDbName = $state('');
+  let newDbUser = $state('');
+  let newDbPass = $state('');
+  let addDbUserTarget = $state('');
+  let extraDbUsername = $state('');
+  let extraDbPassword = $state('');
+  let extraDbPriv = $state<'read_write' | 'read_only'>('read_write');
+
+  // 4. SSL
+  let certs = $state<any[]>([]);
+  let importCert = $state('');
+  let importKey = $state('');
+  let importChain = $state('');
+
+  // 5. Security
+  let secBasicEnabled = $state(Boolean(site.security?.basic_auth_enabled));
+  let secBasicUser = $state(site.security?.basic_auth_user || '');
+  let secBasicPass = $state('');
+  let ipBlockText = $state((site.security?.ip_blocklist || []).join('\n'));
+  let botBlockText = $state((site.security?.bot_blocklist || []).join('\n'));
+
+  // 6. SSH / FTP
+  let sshUsers = $state<any[]>([]);
+  let ftpUsers = $state<any[]>([]);
+  let newSshUser = $state('');
+  let newSshPass = $state('');
+  let newSshKey = $state('');
+  let keyTargetSshId = $state('');
+  let newFtpUser = $state('');
+  let newFtpPass = $state('');
+  let newFtpDir = $state('/');
+
+  // 7. File Manager
+  let currentDir = $state('');
+  let fileEntries = $state<any[]>([]);
+  let editingFile = $state<{ path: string; content: string } | null>(null);
+  let newFolderName = $state('');
+  let newFileName = $state('');
+
+  // 8. Crons
+  let crons = $state<any[]>([]);
+  let cronPreset = $state('0 * * * *');
+  let cronCommand = $state('');
+
+  // 9. Varnish
+  let varnishCfg = $state(
+    site.varnish
+      ? { ...site.varnish }
+      : { enabled: false, cache_lifetime: 3600, excluded_params: ['utm_source'], excludes: ['/wp-admin'] }
+  );
+  let varnishExParamsText = $state((varnishCfg.excluded_params || []).join(', '));
+  let varnishExcludesText = $state((varnishCfg.excludes || []).join('\n'));
+  let purgeTarget = $state('all');
+
+  // 10. Logs
+  let logType = $state('nginx_access');
+  let logFilter = $state('');
+  let logContent = $state('');
+
+  $effect(() => {
+    loadTabData(activeTab);
+  });
+
+  async function loadTabData(tab: string) {
+    try {
+      if (tab === 'databases') {
+        databases = await api(`/sites/${site.id}/databases`);
+      } else if (tab === 'ssl') {
+        certs = await api(`/sites/${site.id}/ssl`);
+      } else if (tab === 'ssh') {
+        sshUsers = await api(`/sites/${site.id}/ssh`);
+        ftpUsers = await api(`/sites/${site.id}/ftp`);
+      } else if (tab === 'files') {
+        fileEntries = await api(`/sites/${site.id}/files?path=${encodeURIComponent(currentDir)}`);
+      } else if (tab === 'crons') {
+        crons = await api(`/sites/${site.id}/crons`);
+      } else if (tab === 'logs') {
+        const res = await api(`/sites/${site.id}/logs?type=${logType}&q=${encodeURIComponent(logFilter)}`);
+        logContent = res.content || '';
+      }
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function saveVhost() {
+    busy = true;
+    try {
+      const res = await api(`/sites/${site.id}/vhost`, {
+        method: 'PUT',
+        body: JSON.stringify({ vhost_content: vhostContent, http3_enabled: http3Enabled }),
+      });
+      onSiteUpdated(res.site);
+      onNotify(res.message || 'Vhost saved and NGINX reloaded');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveSettings() {
+    busy = true;
+    try {
+      const payload: any = {
+        aliases: aliasesText.split(',').map((s) => s.trim()).filter(Boolean),
+        pagespeed_enabled: pagespeedEnabled,
+        http3_enabled: http3Enabled,
+        app_port: Number(appPort) || null,
+        proxy_url: proxyUrl || null,
+        runtime_version: runtimeVersion || null,
+      };
+      if (site.site_type === 'php' || site.site_type === 'wordpress') {
+        payload.php_settings = {
+          ...phpSettings,
+          max_execution_time: Number(phpSettings.max_execution_time),
+          max_input_time: Number(phpSettings.max_input_time),
+          max_input_vars: Number(phpSettings.max_input_vars),
+        };
+      }
+      const updated = await api(`/sites/${site.id}/settings`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      vhostContent = updated.vhost_content;
+      onSiteUpdated(updated);
+      onNotify('Site settings updated');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function createDb() {
+    try {
+      await api(`/sites/${site.id}/databases`, {
+        method: 'POST',
+        body: JSON.stringify({ name: newDbName, username: newDbUser, password: newDbPass }),
+      });
+      newDbName = '';
+      newDbUser = '';
+      newDbPass = '';
+      await loadTabData('databases');
+      onNotify('Database created');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function removeDb(dbId: string) {
+    try {
+      await api(`/sites/${site.id}/databases/${dbId}`, { method: 'DELETE' });
+      await loadTabData('databases');
+      onNotify('Database deleted');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function addDbUser(dbId: string) {
+    try {
+      await api(`/sites/${site.id}/databases/${dbId}/users`, {
+        method: 'POST',
+        body: JSON.stringify({ username: extraDbUsername, password: extraDbPassword, privilege: extraDbPriv }),
+      });
+      addDbUserTarget = '';
+      extraDbUsername = '';
+      extraDbPassword = '';
+      await loadTabData('databases');
+      onNotify('Database user added');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function exportDb(dbId: string) {
+    try {
+      const res = await api(`/sites/${site.id}/databases/${dbId}/export`, { method: 'POST' });
+      onNotify(`Exported to ${res.file} in site root`);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function openPhpMyAdmin(dbId: string) {
+    try {
+      const res = await api(`/sites/${site.id}/databases/${dbId}/phpmyadmin`, { method: 'POST' });
+      onNotify(`phpMyAdmin SSO ready: ${res.url}`);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function issueLetsEncrypt() {
+    busy = true;
+    try {
+      await api(`/sites/${site.id}/ssl/letsencrypt`, { method: 'POST' });
+      await loadTabData('ssl');
+      onNotify("Let's Encrypt certificate issued");
+    } catch (e: any) {
+      onNotify(e.message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function importCustomSsl() {
+    try {
+      await api(`/sites/${site.id}/ssl/import`, {
+        method: 'POST',
+        body: JSON.stringify({ cert_pem: importCert, key_pem: importKey, chain_pem: importChain || null }),
+      });
+      importCert = '';
+      importKey = '';
+      importChain = '';
+      await loadTabData('ssl');
+      onNotify('Custom SSL certificate imported');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function saveSecurity() {
+    try {
+      await api(`/sites/${site.id}/security`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          basic_auth_enabled: secBasicEnabled,
+          basic_auth_user: secBasicUser || null,
+          basic_auth_password: secBasicPass || null,
+          ip_blocklist: ipBlockText.split('\n').map((s) => s.trim()).filter(Boolean),
+          bot_blocklist: botBlockText.split('\n').map((s) => s.trim()).filter(Boolean),
+        }),
+      });
+      secBasicPass = '';
+      onNotify('Site security rules updated');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function addSshUser() {
+    try {
+      await api(`/sites/${site.id}/ssh`, {
+        method: 'POST',
+        body: JSON.stringify({ username: newSshUser, password: newSshPass }),
+      });
+      newSshUser = '';
+      newSshPass = '';
+      await loadTabData('ssh');
+      onNotify('SSH user created');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function addSshKey(sshId: string) {
+    try {
+      await api(`/sites/${site.id}/ssh/${sshId}/keys`, {
+        method: 'POST',
+        body: JSON.stringify({ public_key: newSshKey }),
+      });
+      newSshKey = '';
+      keyTargetSshId = '';
+      await loadTabData('ssh');
+      onNotify('SSH public key added');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function addFtpUser() {
+    try {
+      await api(`/sites/${site.id}/ftp`, {
+        method: 'POST',
+        body: JSON.stringify({ username: newFtpUser, password: newFtpPass, directory: newFtpDir }),
+      });
+      newFtpUser = '';
+      newFtpPass = '';
+      await loadTabData('ssh');
+      onNotify('FTP user created');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function openDir(path: string) {
+    currentDir = path;
+    editingFile = null;
+    await loadTabData('files');
+  }
+
+  async function openFile(path: string) {
+    try {
+      const res = await api(`/sites/${site.id}/files/content?path=${encodeURIComponent(path)}`);
+      editingFile = { path: res.path, content: res.content };
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function saveEditingFile() {
+    if (!editingFile) return;
+    try {
+      await api(`/sites/${site.id}/files/content`, {
+        method: 'PUT',
+        body: JSON.stringify(editingFile),
+      });
+      onNotify(`Saved ${editingFile.path}`);
+      editingFile = null;
+      await loadTabData('files');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function createFolder() {
+    if (!newFolderName.trim()) return;
+    const p = currentDir ? `${currentDir}/${newFolderName.trim()}` : newFolderName.trim();
+    try {
+      await api(`/sites/${site.id}/files/mkdir`, { method: 'POST', body: JSON.stringify({ path: p }) });
+      newFolderName = '';
+      await loadTabData('files');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function createEmptyFile() {
+    if (!newFileName.trim()) return;
+    const p = currentDir ? `${currentDir}/${newFileName.trim()}` : newFileName.trim();
+    try {
+      await api(`/sites/${site.id}/files/content`, { method: 'PUT', body: JSON.stringify({ path: p, content: '' }) });
+      newFileName = '';
+      await loadTabData('files');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function uploadFiles(e: Event) {
+    const input = e.target as HTMLInputElement;
+    if (!input.files?.length) return;
+    const form = new FormData();
+    for (const f of input.files) form.append('file', f);
+    try {
+      await api(`/sites/${site.id}/files/upload?path=${encodeURIComponent(currentDir)}`, {
+        method: 'POST',
+        body: form,
+      });
+      await loadTabData('files');
+      onNotify('File uploaded');
+    } catch (err: any) {
+      onNotify(err.message, true);
+    }
+  }
+
+  async function removeFile(path: string) {
+    try {
+      await api(`/sites/${site.id}/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+      await loadTabData('files');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function compressItem(path: string) {
+    try {
+      await api(`/sites/${site.id}/files/compress`, {
+        method: 'POST',
+        body: JSON.stringify({ paths: [path], dest: `${path}.zip`, format: 'zip' }),
+      });
+      await loadTabData('files');
+      onNotify(`Compressed to ${path}.zip`);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function extractItem(path: string) {
+    try {
+      await api(`/sites/${site.id}/files/extract`, {
+        method: 'POST',
+        body: JSON.stringify({ archive: path, dest: currentDir || '.' }),
+      });
+      await loadTabData('files');
+      onNotify(`Extracted ${path}`);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function addCron() {
+    try {
+      await api(`/sites/${site.id}/crons`, {
+        method: 'POST',
+        body: JSON.stringify({ schedule: cronPreset, command: cronCommand, enabled: true }),
+      });
+      cronCommand = '';
+      await loadTabData('crons');
+      onNotify('Cron job added');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function removeCron(cronId: string) {
+    try {
+      await api(`/sites/${site.id}/crons/${cronId}`, { method: 'DELETE' });
+      await loadTabData('crons');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function saveVarnish() {
+    try {
+      const payload = {
+        ...varnishCfg,
+        cache_lifetime: Number(varnishCfg.cache_lifetime),
+        excluded_params: varnishExParamsText.split(',').map((s) => s.trim()).filter(Boolean),
+        excludes: varnishExcludesText.split('\n').map((s) => s.trim()).filter(Boolean),
+      };
+      const updated = await api(`/sites/${site.id}/varnish`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      varnishCfg = updated;
+      onNotify('Varnish configuration saved');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function purgeVarnish() {
+    try {
+      const res = await api(`/sites/${site.id}/varnish/purge`, {
+        method: 'POST',
+        body: JSON.stringify({ target: purgeTarget }),
+      });
+      onNotify(res.message);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+</script>
+
+<div class="space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <button type="button" onclick={onBack} class="text-sm font-medium text-sky-600 hover:underline dark:text-sky-400">
+        Back to Sites
+      </button>
+      <h1 class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{site.domain}</h1>
+      <p class="text-xs text-slate-500 dark:text-slate-400">
+        Type: {site.site_type} | Template: {site.vhost_template} | User: {site.site_user} | Root: {site.root_dir}
+      </p>
+    </div>
+  </div>
+
+  <!-- 10 Tabs -->
+  <div class="flex flex-wrap gap-1 border-b border-slate-200 pb-2 dark:border-slate-800" role="tablist">
+    {#each tabs as t}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === t.id}
+        onclick={() => (activeTab = t.id)}
+        class="rounded-md px-3 py-1.5 text-sm font-medium transition {activeTab === t.id
+          ? 'bg-sky-600 text-white'
+          : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"
+      >
+        {t.label}
+      </button>
+    {/each}
+  </div>
+
+  <!-- Tab 1: Vhost -->
+  {#if activeTab === 'vhost'}
+    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base font-semibold">NGINX Virtual Host Configuration</h2>
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" bind:checked={http3Enabled} /> Enable HTTP/3 (QUIC)
+        </label>
+      </div>
+      <textarea
+        bind:value={vhostContent}
+        rows="18"
+        class="w-full rounded-md border border-slate-300 bg-slate-950 p-3 font-mono text-xs text-emerald-300 focus:outline-none focus:ring-2 focus:ring-sky-500 dark:border-slate-700"
+      ></textarea>
+      <button
+        type="button"
+        disabled={busy}
+        onclick={saveVhost}
+        class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+      >
+        {busy ? 'Validating & Reloading...' : 'Save & Reload NGINX'}
+      </button>
+    </div>
+
+  <!-- Tab 2: Settings -->
+  {:else if activeTab === 'settings'}
+    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <h2 class="text-base font-semibold">Domain & Runtime Settings</h2>
+      <div class="grid gap-4 md:grid-cols-2">
+        <div>
+          <label for="aliases" class="block text-xs font-medium text-slate-600 dark:text-slate-300">Domain Aliases (comma separated)</label>
+          <input id="aliases" type="text" bind:value={aliasesText} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        </div>
+        <div class="flex items-end gap-4">
+          <label class="flex items-center gap-2 text-sm">
+            <input type="checkbox" bind:checked={pagespeedEnabled} /> Enable PageSpeed
+          </label>
+          <label class="flex items-center gap-2 text-sm">
+            <input type="checkbox" bind:checked={http3Enabled} /> Enable HTTP/3
+          </label>
+        </div>
+      </div>
+
+      {#if site.site_type === 'php' || site.site_type === 'wordpress'}
+        <div class="grid gap-4 border-t border-slate-200 pt-4 dark:border-slate-800 md:grid-cols-3">
+          <div>
+            <label for="phpver" class="block text-xs font-medium">PHP Version</label>
+            <select id="phpver" bind:value={phpSettings.version} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+              {#each ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5'] as v}
+                <option value={v}>PHP {v}</option>
+              {/each}
+            </select>
+          </div>
+          <div>
+            <label for="memlim" class="block text-xs font-medium">memory_limit</label>
+            <input id="memlim" type="text" bind:value={phpSettings.memory_limit} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+          <div>
+            <label for="exectime" class="block text-xs font-medium">max_execution_time</label>
+            <input id="exectime" type="number" bind:value={phpSettings.max_execution_time} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+          <div>
+            <label for="inputvars" class="block text-xs font-medium">max_input_vars</label>
+            <input id="inputvars" type="number" bind:value={phpSettings.max_input_vars} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+          <div>
+            <label for="postmax" class="block text-xs font-medium">post_max_size</label>
+            <input id="postmax" type="text" bind:value={phpSettings.post_max_size} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+          <div>
+            <label for="upmax" class="block text-xs font-medium">upload_max_filesize</label>
+            <input id="upmax" type="text" bind:value={phpSettings.upload_max_filesize} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+        </div>
+        <div class="grid gap-4 md:grid-cols-2">
+          <div>
+            <label for="addini" class="block text-xs font-medium">Additional php.ini Configuration</label>
+            <textarea id="addini" rows="3" bind:value={phpSettings.additional_ini} class="mt-1 w-full rounded-md border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+          </div>
+          <div>
+            <label for="fpmset" class="block text-xs font-medium">PHP-FPM Settings</label>
+            <textarea id="fpmset" rows="3" bind:value={phpSettings.fpm_settings} class="mt-1 w-full rounded-md border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+          </div>
+        </div>
+      {:else if site.site_type !== 'static_html'}
+        <div class="grid gap-4 border-t border-slate-200 pt-4 dark:border-slate-800 md:grid-cols-3">
+          <div>
+            <label for="appport" class="block text-xs font-medium">App Port</label>
+            <input id="appport" type="number" bind:value={appPort} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+          <div>
+            <label for="proxyurl" class="block text-xs font-medium">Reverse Proxy URL</label>
+            <input id="proxyurl" type="text" bind:value={proxyUrl} placeholder="http://127.0.0.1:3000" class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+          <div>
+            <label for="rtver" class="block text-xs font-medium">Runtime Version</label>
+            <input id="rtver" type="text" bind:value={runtimeVersion} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+        </div>
+      {/if}
+
+      <button type="button" onclick={saveSettings} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">
+        Save Settings
+      </button>
+    </div>
+
+  <!-- Tab 3: Databases -->
+  {:else if activeTab === 'databases'}
+    <div class="space-y-4">
+      <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h2 class="text-base font-semibold">Add Database</h2>
+        <div class="mt-3 grid gap-3 md:grid-cols-4">
+          <input type="text" placeholder="Database name" bind:value={newDbName} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="DB username" bind:value={newDbUser} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="password" placeholder="DB password" bind:value={newDbPass} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={createDb} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Create Database</button>
+        </div>
+      </div>
+
+      {#if databases.length === 0}
+        <div class="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500 dark:border-slate-700">
+          No databases attached to this site yet.
+        </div>
+      {:else}
+        <div class="space-y-3">
+          {#each databases as db}
+            <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span class="font-semibold text-slate-900 dark:text-white">{db.name}</span>
+                  <span class="ml-2 text-xs text-slate-500">({db.charset})</span>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" onclick={() => openPhpMyAdmin(db.id)} class="rounded border border-slate-300 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">phpMyAdmin</button>
+                  <button type="button" onclick={() => exportDb(db.id)} class="rounded border border-slate-300 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Export SQL</button>
+                  <button type="button" onclick={() => (addDbUserTarget = addDbUserTarget === db.id ? '' : db.id)} class="rounded border border-slate-300 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">+ DB User</button>
+                  <button type="button" onclick={() => removeDb(db.id)} class="rounded bg-rose-600 px-2.5 py-1 text-xs text-white hover:bg-rose-700">Delete</button>
+                </div>
+              </div>
+              {#if db.users?.length}
+                <div class="mt-2 flex flex-wrap gap-2">
+                  {#each db.users as u}
+                    <span class="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{u.username} ({u.privilege})</span>
+                  {/each}
+                </div>
+              {/if}
+              {#if addDbUserTarget === db.id}
+                <div class="mt-3 grid gap-2 border-t border-slate-200 pt-3 dark:border-slate-800 md:grid-cols-4">
+                  <input type="text" placeholder="Username" bind:value={extraDbUsername} class="rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                  <input type="password" placeholder="Password" bind:value={extraDbPassword} class="rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                  <select bind:value={extraDbPriv} class="rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                    <option value="read_write">Read / Write</option>
+                    <option value="read_only">Read Only</option>
+                  </select>
+                  <button type="button" onclick={() => addDbUser(db.id)} class="rounded bg-sky-600 px-3 py-1.5 text-xs text-white">Save User</button>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+  <!-- Tab 4: SSL/TLS -->
+  {:else if activeTab === 'ssl'}
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div>
+          <h2 class="text-base font-semibold">SSL/TLS Certificates</h2>
+          <p class="text-xs text-slate-500">Issue free Let's Encrypt certificates or import custom PEM certificates.</p>
+        </div>
+        <button type="button" disabled={busy} onclick={issueLetsEncrypt} class="rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">
+          {busy ? 'Issuing...' : "New Let's Encrypt Certificate"}
+        </button>
+      </div>
+
+      {#each certs as c}
+        <div class="rounded-lg border border-slate-200 bg-white p-4 text-sm dark:border-slate-800 dark:bg-slate-900">
+          <div class="font-semibold">{c.issuer}</div>
+          <div class="mt-1 text-xs text-slate-500">Valid: {c.valid_from} to {c.valid_until} | SANs: {(c.sans || []).join(', ')}</div>
+        </div>
+      {/each}
+
+      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h3 class="text-sm font-semibold">Import Custom Certificate</h3>
+        <textarea rows="3" placeholder="-----BEGIN CERTIFICATE-----" bind:value={importCert} class="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        <textarea rows="3" placeholder="-----BEGIN PRIVATE KEY-----" bind:value={importKey} class="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        <textarea rows="2" placeholder="Certificate Chain (optional)" bind:value={importChain} class="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        <button type="button" onclick={importCustomSsl} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Import Certificate</button>
+      </div>
+    </div>
+
+  <!-- Tab 5: Security -->
+  {:else if activeTab === 'security'}
+    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <h2 class="text-base font-semibold">Site Security Controls</h2>
+      <label class="flex items-center gap-2 text-sm font-medium">
+        <input type="checkbox" bind:checked={secBasicEnabled} /> Enable NGINX Basic Authentication
+      </label>
+      <div class="grid gap-3 md:grid-cols-2">
+        <input type="text" placeholder="Basic Auth Username" bind:value={secBasicUser} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <input type="password" placeholder="New Basic Auth Password" bind:value={secBasicPass} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+      </div>
+      <div class="grid gap-4 md:grid-cols-2">
+        <div>
+          <label for="ipblk" class="block text-xs font-medium">IP Blocker (1 IP or CIDR per line)</label>
+          <textarea id="ipblk" rows="4" bind:value={ipBlockText} placeholder="192.168.1.10" class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        </div>
+        <div>
+          <label for="botblk" class="block text-xs font-medium">Bot Blocker (User-Agent per line)</label>
+          <textarea id="botblk" rows="4" bind:value={botBlockText} placeholder="BadBot" class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        </div>
+      </div>
+      <button type="button" onclick={saveSecurity} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Save Security Settings</button>
+    </div>
+
+  <!-- Tab 6: SSH / FTP -->
+  {:else if activeTab === 'ssh'}
+    <div class="grid gap-4 md:grid-cols-2">
+      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h2 class="text-base font-semibold">SSH Users</h2>
+        <div class="flex gap-2">
+          <input type="text" placeholder="Username" bind:value={newSshUser} class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="password" placeholder="Password" bind:value={newSshPass} class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={addSshUser} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add</button>
+        </div>
+        {#each sshUsers as u}
+          <div class="rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">{u.username}</span>
+              <button type="button" onclick={() => (keyTargetSshId = keyTargetSshId === u.id ? '' : u.id)} class="text-sky-600 hover:underline">+ SSH Key ({u.public_keys?.length || 0})</button>
+            </div>
+            <div class="text-slate-500">{u.home_dir}</div>
+            {#if keyTargetSshId === u.id}
+              <div class="mt-2 flex gap-2">
+                <input type="text" placeholder="ssh-ed25519 AAAA..." bind:value={newSshKey} class="w-full rounded border border-slate-300 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                <button type="button" onclick={() => addSshKey(u.id)} class="rounded bg-sky-600 px-2 py-1 text-white">Save</button>
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+
+      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h2 class="text-base font-semibold">FTP Users</h2>
+        <div class="grid grid-cols-3 gap-2">
+          <input type="text" placeholder="Username" bind:value={newFtpUser} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="password" placeholder="Password" bind:value={newFtpPass} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <input type="text" placeholder="/subdir" bind:value={newFtpDir} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        </div>
+        <button type="button" onclick={addFtpUser} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add FTP User</button>
+        {#each ftpUsers as f}
+          <div class="flex items-center justify-between rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
+            <span><strong>{f.username}</strong> ({f.directory})</span>
+          </div>
+        {/each}
+      </div>
+    </div>
+
+  <!-- Tab 7: File Manager -->
+  {:else if activeTab === 'files'}
+    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 text-sm">
+          <button type="button" onclick={() => openDir('')} class="font-medium text-sky-600 hover:underline">root</button>
+          {#if currentDir}
+            <span>/ {currentDir}</span>
+          {/if}
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <input type="text" placeholder="New folder" bind:value={newFolderName} class="rounded border border-slate-300 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={createFolder} class="rounded border border-slate-300 px-2.5 py-1 text-xs dark:border-slate-700">+ Folder</button>
+          <input type="text" placeholder="New file" bind:value={newFileName} class="rounded border border-slate-300 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={createEmptyFile} class="rounded border border-slate-300 px-2.5 py-1 text-xs dark:border-slate-700">+ File</button>
+          <label class="rounded bg-sky-600 px-2.5 py-1 text-xs text-white">
+            Upload <input type="file" multiple class="hidden" onchange={uploadFiles} />
+          </label>
+        </div>
+      </div>
+
+      {#if editingFile}
+        <div class="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+          <div class="flex items-center justify-between text-xs font-semibold">
+            <span>Editing: {editingFile.path}</span>
+            <button type="button" onclick={() => (editingFile = null)} class="text-slate-500 hover:underline">Close</button>
+          </div>
+          <textarea rows="14" bind:value={editingFile.content} class="w-full rounded border border-slate-300 bg-slate-950 p-3 font-mono text-xs text-slate-100 dark:border-slate-700"></textarea>
+          <button type="button" onclick={saveEditingFile} class="rounded bg-sky-600 px-4 py-1.5 text-xs font-medium text-white">Save File</button>
+        </div>
+      {:else}
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead>
+              <tr class="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <th class="py-2">Name</th>
+                <th class="py-2">Size</th>
+                <th class="py-2">Perms</th>
+                <th class="py-2 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each fileEntries as item}
+                <tr class="border-b border-slate-100 dark:border-slate-800/60">
+                  <td class="py-2 font-medium">
+                    {#if item.is_dir}
+                      <button type="button" onclick={() => openDir(item.path)} class="text-sky-600 hover:underline dark:text-sky-400">[{item.name}]</button>
+                    {:else}
+                      <button type="button" onclick={() => openFile(item.path)} class="hover:underline">{item.name}</button>
+                    {/if}
+                  </td>
+                  <td class="py-2 tabular-nums">{item.is_dir ? '-' : `${item.size} B`}</td>
+                  <td class="py-2 font-mono">{item.permissions}</td>
+                  <td class="py-2 text-right space-x-2">
+                    {#if !item.is_dir}
+                      <a href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(item.path)}&token=${getToken()}`} class="text-sky-600 hover:underline">Download</a>
+                    {/if}
+                    <button type="button" onclick={() => compressItem(item.path)} class="text-slate-600 hover:underline dark:text-slate-300">Zip</button>
+                    {#if item.name.endsWith('.zip') || item.name.endsWith('.tar.gz')}
+                      <button type="button" onclick={() => extractItem(item.path)} class="text-emerald-600 hover:underline">Extract</button>
+                    {/if}
+                    <button type="button" onclick={() => removeFile(item.path)} class="text-rose-600 hover:underline">Delete</button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </div>
+
+  <!-- Tab 8: Cron Jobs -->
+  {:else if activeTab === 'crons'}
+    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <h2 class="text-base font-semibold">Cron Jobs</h2>
+      <div class="grid gap-2 md:grid-cols-4">
+        <select bind:value={cronPreset} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+          <option value="* * * * *">Every Minute (* * * * *)</option>
+          <option value="0 * * * *">Hourly (0 * * * *)</option>
+          <option value="0 0 * * *">Daily (0 0 * * *)</option>
+          <option value="0 0 * * 0">Weekly (0 0 * * 0)</option>
+          <option value="0 0 1 * *">Monthly (0 0 1 * *)</option>
+        </select>
+        <input type="text" placeholder="Schedule expression" bind:value={cronPreset} class="rounded border border-slate-300 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <input type="text" placeholder="Command (e.g. php artisan schedule:run)" bind:value={cronCommand} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <button type="button" onclick={addCron} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Add Cron Job</button>
+      </div>
+      {#each crons as c}
+        <div class="flex items-center justify-between rounded border border-slate-200 p-3 text-sm dark:border-slate-800">
+          <div>
+            <code class="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{c.schedule}</code>
+            <span class="ml-2 font-mono text-xs">{c.command}</span>
+          </div>
+          <button type="button" onclick={() => removeCron(c.id)} class="text-xs text-rose-600 hover:underline">Delete</button>
+        </div>
+      {/each}
+    </div>
+
+  <!-- Tab 9: Varnish Cache -->
+  {:else if activeTab === 'varnish'}
+    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-base font-semibold">Varnish Cache</h2>
+        <div class="flex gap-2">
+          <input type="text" bind:value={purgeTarget} placeholder="all or /url" class="rounded border border-slate-300 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+          <button type="button" onclick={purgeVarnish} class="rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">Purge Cache</button>
+        </div>
+      </div>
+      <div class="grid gap-4 md:grid-cols-2">
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" bind:checked={varnishCfg.enabled} /> Enable Varnish Cache
+        </label>
+        <div>
+          <label for="vttl" class="block text-xs font-medium">Cache Lifetime (seconds)</label>
+          <input id="vttl" type="number" bind:value={varnishCfg.cache_lifetime} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        </div>
+        <div>
+          <label for="vparams" class="block text-xs font-medium">Excluded GET Params (comma separated)</label>
+          <input id="vparams" type="text" bind:value={varnishExParamsText} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        </div>
+        <div>
+          <label for="vexcl" class="block text-xs font-medium">Excluded URLs / Paths (per line)</label>
+          <textarea id="vexcl" rows="3" bind:value={varnishExcludesText} class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        </div>
+      </div>
+      <button type="button" onclick={saveVarnish} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Save Varnish Settings</button>
+    </div>
+
+  <!-- Tab 10: Logs -->
+  {:else if activeTab === 'logs'}
+    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center gap-2">
+        <select bind:value={logType} onchange={() => loadTabData('logs')} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800">
+          <option value="nginx_access">NGINX Access Log</option>
+          <option value="nginx_error">NGINX Error Log</option>
+          <option value="php_error">PHP-FPM Error Log</option>
+        </select>
+        <input type="text" placeholder="Filter log lines..." bind:value={logFilter} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <button type="button" onclick={() => loadTabData('logs')} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Refresh</button>
+      </div>
+      <pre class="max-h-96 overflow-auto rounded bg-slate-950 p-3 font-mono text-xs text-slate-200">{logContent || 'No log entries recorded yet.'}</pre>
+    </div>
+  {/if}
+</div>

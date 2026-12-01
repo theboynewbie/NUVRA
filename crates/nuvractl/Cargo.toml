@@ -1,0 +1,12 @@
+[package]
+name = "nuvractl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nuvra-core = { path = "../nuvra-core" }
+nuvra-db = { path = "../nuvra-db" }
+clap = { version = "4.5", features = ["derive"] }
+chrono.workspace = true
+uuid.workspace = true
+serde_json.workspace = true

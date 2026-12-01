@@ -1,0 +1,153 @@
+mod auth;
+mod embed;
+mod routes;
+mod state;
+
+use axum::{
+    routing::{delete, get, post, put},
+    Router,
+};
+use nuvra_core::{create_backend, SystemBackend};
+use nuvra_db::Db;
+use std::path::PathBuf;
+use std::sync::Arc;
+use sysinfo::{Disks, System};
+use tokio::sync::broadcast;
+use tower_http::cors::CorsLayer;
+use tracing::info;
+
+use crate::routes::{admin, auth as auth_routes, dashboard, sites};
+use crate::state::AppState;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let data_dir = std::env::var("NUVRA_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./data"));
+
+    let db = Db::open(&data_dir.join("nuvra.db")).expect("Failed to open NUVRA SQLite DB");
+
+    #[cfg(unix)]
+    let backend: Arc<dyn SystemBackend> = if std::env::var("NUVRA_MODE").as_deref() == Ok("linux") {
+        Arc::new(nuvra_core::linux_backend::LinuxSystemBackend::new(data_dir.clone()))
+    } else {
+        create_backend(data_dir.clone())
+    };
+    #[cfg(not(unix))]
+    let backend: Arc<dyn SystemBackend> = create_backend(data_dir.clone());
+
+    let (metrics_tx, _) = broadcast::channel(64);
+
+    // Seed an initial metric point immediately
+    {
+        let mut sys = System::new_all();
+        let mut disks = Disks::new_with_refreshed_list();
+        let initial = dashboard::collect_metric_point(&mut sys, &mut disks);
+        let _ = db.insert_metric(&initial);
+    }
+
+    // Background metrics collector (broadcast every 2s, persist every 10s)
+    let bg_db = db.clone();
+    let bg_tx = metrics_tx.clone();
+    tokio::spawn(async move {
+        let mut sys = System::new_all();
+        let mut disks = Disks::new_with_refreshed_list();
+        let mut tick = 0u64;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let point = dashboard::collect_metric_point(&mut sys, &mut disks);
+            let _ = bg_tx.send(point.clone());
+            tick += 1;
+            if tick % 5 == 0 {
+                let _ = bg_db.insert_metric(&point);
+            }
+        }
+    });
+
+    let app_state = AppState {
+        db,
+        backend,
+        metrics_tx,
+        data_dir,
+    };
+
+    let api = Router::new()
+        .route("/health", get(dashboard::health))
+        .route("/auth/login", post(auth_routes::login))
+        .route("/auth/logout", post(auth_routes::logout))
+        .route("/auth/me", get(auth_routes::me))
+        .route("/auth/2fa/setup", post(auth_routes::setup_2fa))
+        .route("/auth/2fa/enable", post(auth_routes::enable_2fa))
+        .route("/auth/2fa/disable", post(auth_routes::disable_2fa))
+        // Dashboard
+        .route("/dashboard/info", get(dashboard::server_info))
+        .route("/dashboard/metrics", get(dashboard::metrics_history))
+        .route("/dashboard/stream", get(dashboard::metrics_stream))
+        // Sites
+        .route("/sites", get(sites::list_sites).post(sites::create_site))
+        .route("/sites/:id", get(sites::get_site).delete(sites::delete_site))
+        .route("/sites/:id/vhost", get(sites::get_vhost).put(sites::update_vhost))
+        .route("/sites/:id/settings", put(sites::update_settings))
+        .route("/sites/:id/databases", get(sites::list_databases).post(sites::create_database))
+        .route("/sites/:id/databases/:db_id", delete(sites::delete_database))
+        .route("/sites/:id/databases/:db_id/users", post(sites::add_db_user))
+        .route("/sites/:id/databases/:db_id/users/:user_id", delete(sites::delete_db_user))
+        .route("/sites/:id/databases/:db_id/export", post(sites::export_database))
+        .route("/sites/:id/databases/:db_id/import", post(sites::import_database))
+        .route("/sites/:id/databases/:db_id/phpmyadmin", post(sites::open_phpmyadmin))
+        .route("/sites/:id/ssl", get(sites::list_ssl))
+        .route("/sites/:id/ssl/letsencrypt", post(sites::issue_letsencrypt))
+        .route("/sites/:id/ssl/import", post(sites::import_ssl))
+        .route("/sites/:id/security", get(sites::get_site_security).put(sites::update_site_security))
+        .route("/sites/:id/ssh", get(sites::list_ssh).post(sites::create_ssh))
+        .route("/sites/:id/ssh/:ssh_id", delete(sites::delete_ssh))
+        .route("/sites/:id/ssh/:ssh_id/keys", post(sites::add_ssh_key))
+        .route("/sites/:id/ftp", get(sites::list_ftp).post(sites::create_ftp))
+        .route("/sites/:id/ftp/:ftp_id", delete(sites::delete_ftp))
+        .route("/sites/:id/files", get(sites::list_files).delete(sites::delete_file))
+        .route("/sites/:id/files/content", get(sites::read_file_content).put(sites::write_file_content))
+        .route("/sites/:id/files/mkdir", post(sites::mkdir_file))
+        .route("/sites/:id/files/upload", post(sites::upload_file))
+        .route("/sites/:id/files/download", get(sites::download_file))
+        .route("/sites/:id/files/rename", post(sites::rename_file))
+        .route("/sites/:id/files/copy", post(sites::copy_file))
+        .route("/sites/:id/files/compress", post(sites::compress_files))
+        .route("/sites/:id/files/extract", post(sites::extract_file))
+        .route("/sites/:id/crons", get(sites::list_crons).post(sites::create_cron))
+        .route("/sites/:id/crons/:cron_id", put(sites::update_cron).delete(sites::delete_cron))
+        .route("/sites/:id/varnish", get(sites::get_varnish).put(sites::update_varnish))
+        .route("/sites/:id/varnish/purge", post(sites::purge_varnish))
+        .route("/sites/:id/logs", get(sites::get_logs))
+        // Admin
+        .route("/admin/users", get(admin::list_users).post(admin::create_user))
+        .route("/admin/users/:id", put(admin::update_user).delete(admin::delete_user))
+        .route("/admin/events", get(admin::list_events))
+        .route("/admin/instance", get(admin::get_instance))
+        .route("/admin/services/:name/restart", post(admin::restart_service))
+        .route("/admin/instance/reboot", post(admin::reboot_instance))
+        .route("/admin/backups/config", get(admin::get_backup_config).put(admin::update_backup_config))
+        .route("/admin/backups/runs", get(admin::list_backup_runs))
+        .route("/admin/backups/run", post(admin::run_backup_now))
+        .route("/admin/firewall", get(admin::list_firewall).post(admin::create_firewall_rule))
+        .route("/admin/firewall/:id", delete(admin::delete_firewall_rule))
+        .route("/admin/settings", get(admin::get_settings).put(admin::update_settings))
+        .route("/admin/db-servers", get(admin::list_db_servers).post(admin::create_db_server))
+        .route("/admin/db-servers/:id", delete(admin::delete_db_server))
+        .route("/admin/cloud", get(admin::get_cloud).put(admin::update_cloud))
+        .route("/admin/cloud/cloudflare/sync", post(admin::sync_cloudflare))
+        .route("/admin/cloud/snapshot", post(admin::trigger_cloud_snapshot));
+
+    let app = Router::new()
+        .nest("/api", api)
+        .fallback(embed::static_handler)
+        .layer(CorsLayer::permissive())
+        .with_state(app_state);
+
+    let port = std::env::var("NUVRA_PORT").unwrap_or_else(|_| "8443".to_string());
+    let addr = format!("0.0.0.0:{}", port);
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind server");
+    info!("NUVRA Control Panel running at http://localhost:{}", port);
+    axum::serve(listener, app).await.expect("serve");
+}

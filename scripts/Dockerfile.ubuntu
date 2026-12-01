@@ -1,0 +1,18 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y \
+    curl build-essential pkg-config nginx ufw rclone ca-certificates nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /opt/nuvra
+COPY . .
+
+RUN cd frontend && npm install && npm run build
+RUN cargo build --release --workspace
+
+EXPOSE 80 443 8443
+CMD ["/opt/nuvra/target/release/nuvra-server"]
