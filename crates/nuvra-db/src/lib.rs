@@ -236,19 +236,6 @@ impl Db {
 
     fn seed(&self) -> DbResult<()> {
         let conn = self.conn.lock().unwrap();
-        let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-        if user_count == 0 {
-            let salt = SaltString::generate(&mut OsRng);
-            let hash = Argon2::default()
-                .hash_password(b"nuvra1234", &salt)
-                .map_err(|e| DbError::Internal(e.to_string()))?
-                .to_string();
-            conn.execute(
-                "INSERT INTO users (id, username, email, first_name, last_name, password_hash, role, assigned_sites_json, timezone, active, totp_enabled, created_at)
-                 VALUES (?1, 'admin', 'admin@nuvra.local', 'NUVRA', 'Admin', ?2, 'admin', '[]', 'UTC', 1, 0, ?3)",
-                params![Uuid::new_v4().to_string(), hash, Utc::now().to_rfc3339()],
-            )?;
-        }
 
         let db_srv_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM db_servers", [], |r| r.get(0))?;

@@ -124,6 +124,12 @@ impl Db {
         .ok_or_else(|| DbError::NotFound(format!("User '{}' not found", id)))
     }
 
+    pub fn count_users(&self) -> DbResult<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        Ok(count)
+    }
+
     pub fn list_users(&self) -> DbResult<Vec<PanelUser>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

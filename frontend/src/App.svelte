@@ -29,6 +29,16 @@
   let requires2fa = $state(false);
   let loginBusy = $state(false);
 
+  // First-Run Setup Wizard
+  let needsSetup = $state(false);
+  let setupUsername = $state('');
+  let setupEmail = $state('');
+  let setupFirst = $state('');
+  let setupLast = $state('');
+  let setupPassword = $state('');
+  let setupConfirmPassword = $state('');
+  let setupBusy = $state(false);
+
   // Dashboard
   let serverInfo = $state<any>(null);
   let services = $state<any[]>([]);
@@ -92,23 +102,74 @@
     };
   });
 
+  async function checkSetupStatus() {
+    try {
+      const st = await api('/auth/setup-status');
+      needsSetup = Boolean(st.needs_setup);
+    } catch {
+      needsSetup = false;
+    }
+  }
+
   async function bootstrap() {
     const token = getToken();
     if (!token) {
+      await checkSetupStatus();
       authChecking = false;
       return;
     }
     try {
       const res = await api('/auth/me');
       user = res.user;
+      needsSetup = false;
       await loadDashboard();
       await loadSites();
       connectSse();
     } catch {
       setToken(null);
       user = null;
+      await checkSetupStatus();
     } finally {
       authChecking = false;
+    }
+  }
+
+  async function handleInitialSetup(e: Event) {
+    e.preventDefault();
+    if (setupPassword !== setupConfirmPassword) {
+      notify('Passwords do not match', true);
+      return;
+    }
+    setupBusy = true;
+    try {
+      const res = await api('/auth/setup', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: setupUsername,
+          email: setupEmail,
+          first_name: setupFirst,
+          last_name: setupLast,
+          password: setupPassword,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        }),
+      });
+      setToken(res.token);
+      user = res.user;
+      needsSetup = false;
+      setupUsername = '';
+      setupEmail = '';
+      setupFirst = '';
+      setupLast = '';
+      setupPassword = '';
+      setupConfirmPassword = '';
+      await loadDashboard();
+      await loadSites();
+      connectSse();
+      notify('Administrator account created');
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setupBusy = false;
     }
   }
 
@@ -376,13 +437,15 @@
     <div class="flex min-h-screen items-center justify-center text-base text-slate-500">Loading NUVRA...</div>
   {:else if !user}
     <main class="flex min-h-screen items-center justify-center p-4">
-      <div class="w-full max-w-md rounded-2xl border border-slate-200/80 bg-white p-8 shadow-lg shadow-slate-900/5 dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="w-full {needsSetup ? 'max-w-lg' : 'max-w-md'} rounded-2xl border border-slate-200/80 bg-white p-8 shadow-lg shadow-slate-900/5 dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-teal-500 to-teal-700 text-base font-bold text-white shadow-sm">N</div>
             <div>
               <h1 class="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">NUVRA</h1>
-              <p class="text-sm text-slate-500 dark:text-slate-400">Calm Cloud Server Console</p>
+              <p class="text-sm text-slate-500 dark:text-slate-400">
+                {needsSetup ? 'Initial Administrator Setup' : 'Calm Cloud Server Console'}
+              </p>
             </div>
           </div>
           <button
@@ -394,51 +457,122 @@
           </button>
         </div>
 
-        <form class="mt-7 space-y-4" onsubmit={handleLogin}>
-          <div>
-            <label for="luser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Username</label>
-            <input
-              id="luser"
-              type="text"
-              required
-              bind:value={loginUser}
-              placeholder="admin"
-              class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
-            />
-          </div>
-          <div>
-            <label for="lpass" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Password</label>
-            <PasswordInput
-              id="lpass"
-              required
-              bind:value={loginPass}
-              class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
-            />
-          </div>
-          {#if requires2fa}
+        {#if needsSetup}
+          <p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
+            Welcome to NUVRA. Create your primary Administrator account to secure this server and open the dashboard.
+          </p>
+          <form class="mt-5 space-y-4" onsubmit={handleInitialSetup}>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label for="suser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Username</label>
+                <input
+                  id="suser"
+                  type="text"
+                  required
+                  bind:value={setupUsername}
+                  class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+              <div>
+                <label for="semail" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Email</label>
+                <input
+                  id="semail"
+                  type="email"
+                  required
+                  bind:value={setupEmail}
+                  class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+              <div>
+                <label for="sfirst" class="block text-sm font-medium text-slate-700 dark:text-slate-300">First Name</label>
+                <input
+                  id="sfirst"
+                  type="text"
+                  bind:value={setupFirst}
+                  class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+              <div>
+                <label for="slast" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Last Name</label>
+                <input
+                  id="slast"
+                  type="text"
+                  bind:value={setupLast}
+                  class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+            </div>
             <div>
-              <label for="ltotp" class="block text-sm font-medium text-slate-700 dark:text-slate-300">2FA Authenticator Code</label>
-              <input
-                id="ltotp"
-                type="text"
+              <label for="spass" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Password (min. 8 characters)</label>
+              <PasswordInput
+                id="spass"
                 required
-                bind:value={loginTotp}
-                placeholder="123456"
-                class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-base dark:border-slate-700 dark:bg-slate-900"
+                bind:value={setupPassword}
+                ariaLabel="Administrator Password"
+                class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
               />
             </div>
-          {/if}
-          <button
-            type="submit"
-            disabled={loginBusy}
-            class="w-full rounded-xl bg-teal-700 px-4 py-3 text-base font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
-          >
-            {loginBusy ? 'Signing in...' : 'Sign in to NUVRA'}
-          </button>
-        </form>
-        <p class="mt-5 text-center text-sm text-slate-500">
-          Default first-run credentials: <code class="font-mono">admin</code> / <code class="font-mono">nuvra1234</code>
-        </p>
+            <div>
+              <label for="spass2" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Confirm Password</label>
+              <PasswordInput
+                id="spass2"
+                required
+                bind:value={setupConfirmPassword}
+                ariaLabel="Confirm Administrator Password"
+                class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={setupBusy}
+              class="w-full rounded-xl bg-teal-700 px-4 py-3 text-base font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
+            >
+              {setupBusy ? 'Creating account...' : 'Create Admin & Sign In'}
+            </button>
+          </form>
+        {:else}
+          <form class="mt-7 space-y-4" onsubmit={handleLogin}>
+            <div>
+              <label for="luser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Username</label>
+              <input
+                id="luser"
+                type="text"
+                required
+                bind:value={loginUser}
+                class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
+            <div>
+              <label for="lpass" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Password</label>
+              <PasswordInput
+                id="lpass"
+                required
+                bind:value={loginPass}
+                class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
+            {#if requires2fa}
+              <div>
+                <label for="ltotp" class="block text-sm font-medium text-slate-700 dark:text-slate-300">2FA Authenticator Code</label>
+                <input
+                  id="ltotp"
+                  type="text"
+                  required
+                  bind:value={loginTotp}
+                  placeholder="123456"
+                  class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-base dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+            {/if}
+            <button
+              type="submit"
+              disabled={loginBusy}
+              class="w-full rounded-xl bg-teal-700 px-4 py-3 text-base font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
+            >
+              {loginBusy ? 'Signing in...' : 'Sign in to NUVRA'}
+            </button>
+          </form>
+        {/if}
       </div>
     </main>
   {:else}

@@ -6,6 +6,98 @@ use crate::auth::{generate_totp_secret, verify_password, verify_totp, AuthUser};
 use crate::routes::{err, ApiResult};
 use crate::state::AppState;
 
+pub async fn setup_status(State(state): State<AppState>) -> ApiResult<Value> {
+    let count = state
+        .db
+        .count_users()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "needs_setup": count == 0 })))
+}
+
+#[derive(Deserialize)]
+pub struct InitialSetupReq {
+    pub username: String,
+    pub email: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub password: String,
+    pub timezone: Option<String>,
+}
+
+pub async fn initial_setup(
+    State(state): State<AppState>,
+    Json(req): Json<InitialSetupReq>,
+) -> ApiResult<Value> {
+    let count = state
+        .db
+        .count_users()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if count > 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Initial setup has already been completed",
+        ));
+    }
+
+    let username = req.username.trim();
+    nuvra_core::validation::validate_username(username)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let email = req.email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err(err(StatusCode::BAD_REQUEST, "Valid email is required"));
+    }
+
+    let password = req.password.trim();
+    if password.len() < 8 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Password must be at least 8 characters",
+        ));
+    }
+
+    let tz = req
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("UTC");
+
+    let user = state
+        .db
+        .create_user(
+            username,
+            email,
+            req.first_name.trim(),
+            req.last_name.trim(),
+            password,
+            &nuvra_core::models::UserRole::Admin,
+            &[],
+            tz,
+            true,
+        )
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let token = state
+        .db
+        .create_session(&user.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.db.log_event(
+        Some(&user.id),
+        &user.username,
+        "auth.setup",
+        "panel",
+        "Initial administrator account created",
+        "127.0.0.1",
+    );
+
+    Ok(Json(json!({
+        "token": token,
+        "user": user
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub username: String,

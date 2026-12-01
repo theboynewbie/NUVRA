@@ -87,4 +87,4 @@ systemctl enable --now nuvra-agent nuvra-server
 
 echo "=== NUVRA Installed Successfully! ==="
 echo "Panel URL: http://$(hostname -I | awk '{print $1}'):8443"
-echo "Default login: admin / nuvra1234"
+echo "Open the Panel URL in your browser to create your Administrator account."

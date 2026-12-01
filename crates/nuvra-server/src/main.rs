@@ -75,6 +75,8 @@ async fn main() {
 
     let api = Router::new()
         .route("/health", get(dashboard::health))
+        .route("/auth/setup-status", get(auth_routes::setup_status))
+        .route("/auth/setup", post(auth_routes::initial_setup))
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
