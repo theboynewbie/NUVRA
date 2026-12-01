@@ -119,10 +119,11 @@ impl SystemBackend for LinuxSystemBackend {
 
         write_starter_files(site, &htdocs)?;
 
-        // Allow www-data (nginx) to traverse /home/<site_user>
+        // Allow www-data (nginx) to traverse /home/<site_user> immediately without needing nginx restart
         let _ = Self::run_cmd("usermod", &["-aG", &site.site_user, "www-data"]);
         Self::chown_site(&site.site_user);
-        let _ = Self::run_cmd("chmod", &["750", &format!("/home/{}", site.site_user)]);
+        let _ = Self::run_cmd("chmod", &["751", &format!("/home/{}", site.site_user)]);
+        let _ = Self::run_cmd("chmod", &["755", &htdocs.to_string_lossy()]);
 
         // For Node.js / Python sites, register & start a systemd service
         if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
@@ -210,7 +211,7 @@ impl SystemBackend for LinuxSystemBackend {
             let svc = format!("php{}-fpm", ver);
             let sock = format!("/run/php/php{}-fpm-{}.sock", ver, site.site_user);
             if Self::run_cmd("systemctl", &["reload", &svc]).is_err() || !Path::new(&sock).exists() {
-                let _ = Self::run_cmd("systemctl", &["restart", &svc]);
+                Self::run_cmd("systemctl", &["restart", &svc])?;
             }
         }
         Ok(())
