@@ -103,7 +103,7 @@ pub async fn create_site(
     };
 
     let varnish = VarnishConfig {
-        enabled: req.site_type == SiteType::WordPress,
+        enabled: false,
         ..Default::default()
     };
 
@@ -143,25 +143,67 @@ pub async fn create_site(
         .init_site_filesystem(&site)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    state
-        .db
-        .insert_site(&site)
-        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
-
-    let ssh_pw = req.site_user_password.as_deref().unwrap_or("ChangeMe123!");
-    let _ = state.db.create_ssh_user(&site.id, &site.site_user, ssh_pw, &site.root_dir);
+    let ssh_pw = req.site_user_password.as_deref().unwrap_or("ChangeMe123!").to_string();
 
     if site.site_type == SiteType::WordPress {
         let db_name = format!("wp_{}", site.site_user.replace('-', "_"));
+        let db_user = site.site_user.replace('-', "_");
+        let wp_title = req.wp_title.clone().unwrap_or_else(|| "WordPress Site".to_string());
+        let wp_admin_user = req.wp_admin_user.clone().unwrap_or_else(|| "admin".to_string());
+        let wp_admin_pass = req.wp_admin_password.clone().unwrap_or_else(|| ssh_pw.clone());
+        let wp_admin_email = req.wp_admin_email.clone().unwrap_or_else(|| format!("admin@{}", site.domain));
+
+        if let Err(e) = state.backend.create_db_and_user(&db_name, Some(&db_user), Some(&ssh_pw)) {
+            let _ = state.backend.delete_site_filesystem(&site);
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Database setup failed: {}", e)));
+        }
+
+        let bg_backend = state.backend.clone();
+        let bg_site = site.clone();
+        let bg_db_name = db_name.clone();
+        let bg_db_user = db_user.clone();
+        let bg_db_pass = ssh_pw.clone();
+        let wp_res = tokio::task::spawn_blocking(move || {
+            bg_backend.install_wordpress(
+                &bg_site,
+                &bg_db_name,
+                &bg_db_user,
+                &bg_db_pass,
+                &wp_title,
+                &wp_admin_user,
+                &wp_admin_pass,
+                &wp_admin_email,
+            )
+        })
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        if let Err(e) = wp_res {
+            let _ = state.backend.drop_db(&db_name);
+            let _ = state.backend.delete_site_filesystem(&site);
+            return Err(err(StatusCode::BAD_GATEWAY, format!("WordPress installation failed: {}", e)));
+        }
+
+        state
+            .db
+            .insert_site(&site)
+            .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
         let _ = state.db.create_database(
             &site.id,
             None,
             &db_name,
             "utf8mb4",
-            Some(&site.site_user),
-            Some(ssh_pw),
+            Some(&db_user),
+            Some(&ssh_pw),
         );
+    } else {
+        state
+            .db
+            .insert_site(&site)
+            .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
     }
+
+    let _ = state.db.create_ssh_user(&site.id, &site.site_user, &ssh_pw, &site.root_dir);
 
     let _ = state.db.log_event(
         Some(&auth.user.id),
@@ -329,6 +371,10 @@ pub async fn create_database(
 ) -> ApiResult<Database> {
     let site = load_site_checked(&state, &auth, &id)?;
     validate_db_name(&req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .backend
+        .create_db_and_user(&req.name, req.username.as_deref(), req.password.as_deref())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let db = state
         .db
         .create_database(
@@ -350,6 +396,11 @@ pub async fn delete_database(
     Path((id, db_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
+    if let Ok(dbs) = state.db.list_site_databases(&site.id) {
+        if let Some(target) = dbs.into_iter().find(|d| d.id == db_id || d.name == db_id) {
+            let _ = state.backend.drop_db(&target.name);
+        }
+    }
     state.db.delete_database(&db_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &db_id, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -368,7 +419,13 @@ pub async fn add_db_user(
     Path((id, db_id)): Path<(String, String)>,
     Json(req): Json<AddDbUserReq>,
 ) -> ApiResult<DbUser> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
+    if let Ok(dbs) = state.db.list_site_databases(&site.id) {
+        if let Some(target) = dbs.into_iter().find(|d| d.id == db_id || d.name == db_id) {
+            let ro = req.privilege == DbPrivilege::ReadOnly;
+            let _ = state.backend.create_db_user(&target.name, &req.username, &req.password, ro);
+        }
+    }
     let u = state
         .db
         .add_db_user(&db_id, &req.username, &req.password, &req.privilege)
@@ -392,9 +449,19 @@ pub async fn export_database(
     Path((id, db_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    let filename = format!("backup-{}-{}.sql", db_id, Utc::now().format("%Y%m%d%H%M%S"));
-    let sql_dump = format!("-- NUVRA SQL Dump for {} ({})\n-- Generated at {}\n", db_id, site.domain, Utc::now().to_rfc3339());
-    let _ = state.backend.write_file(&site, &filename, sql_dump.as_bytes());
+    let db_name = state
+        .db
+        .list_site_databases(&site.id)
+        .ok()
+        .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id || d.name == db_id))
+        .map(|d| d.name)
+        .unwrap_or(db_id);
+    let filename = format!("backup-{}-{}.sql", db_name, Utc::now().format("%Y%m%d%H%M%S"));
+    let dest = std::path::PathBuf::from(&site.root_dir).join(&filename);
+    let sql_dump = state
+        .backend
+        .export_db(&db_name, &dest)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "file": filename, "sql": sql_dump })))
 }
 
@@ -513,7 +580,11 @@ pub async fn update_site_security(
     }
     if let Some(pw) = req.basic_auth_password {
         if !pw.is_empty() {
-            site.security.basic_auth_password_hash = nuvra_db::hash_password(&pw).ok();
+            let hash = nuvra_db::hash_password(&pw).ok();
+            site.security.basic_auth_password_hash = hash.clone();
+            if let (Some(u), Some(h)) = (&site.security.basic_auth_user, &hash) {
+                let _ = state.backend.write_htpasswd(&site, u, h);
+            }
         }
     }
     site.security.ip_blocklist = req.ip_blocklist;
@@ -560,9 +631,10 @@ pub async fn add_ssh_key(
     Path((id, ssh_id)): Path<(String, String)>,
     Json(req): Json<AddSshKeyReq>,
 ) -> ApiResult<SshUser> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     let u = state.db.add_ssh_public_key(&ssh_id, &req.public_key)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.backend.sync_ssh_keys(&site, &u.public_keys);
     Ok(Json(u))
 }
 
@@ -820,6 +892,9 @@ pub async fn create_cron(
     validate_cron(&req.schedule).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let c = state.db.create_cron(&site.id, &req.schedule, &req.command, req.enabled.unwrap_or(true))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok(all) = state.db.list_crons(&site.id) {
+        let _ = state.backend.sync_crons(&site, &all);
+    }
     Ok(Json(c))
 }
 
@@ -829,10 +904,13 @@ pub async fn update_cron(
     Path((id, cron_id)): Path<(String, String)>,
     Json(req): Json<CronReq>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     validate_cron(&req.schedule).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.db.update_cron(&cron_id, &req.schedule, &req.command, req.enabled.unwrap_or(true))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok(all) = state.db.list_crons(&site.id) {
+        let _ = state.backend.sync_crons(&site, &all);
+    }
     Ok(Json(json!({ "updated": true })))
 }
 
@@ -841,8 +919,11 @@ pub async fn delete_cron(
     auth: AuthUser,
     Path((id, cron_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     state.db.delete_cron(&cron_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok(all) = state.db.list_crons(&site.id) {
+        let _ = state.backend.sync_crons(&site, &all);
+    }
     Ok(Json(json!({ "deleted": true })))
 }
 

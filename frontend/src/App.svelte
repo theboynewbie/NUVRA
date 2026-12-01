@@ -50,6 +50,9 @@
   let newProxyUrl = $state('http://127.0.0.1:8080');
   let newWpTitle = $state('');
   let newWpAdmin = $state('admin');
+  let newWpAdminPass = $state('');
+  let newWpAdminEmail = $state('');
+  let creatingSite = $state(false);
 
   // 2FA Modal
   let show2faModal = $state(false);
@@ -169,6 +172,7 @@
 
   async function createSite(e: Event) {
     e.preventDefault();
+    creatingSite = true;
     try {
       const payload: any = {
         domain: newDomain.trim(),
@@ -180,8 +184,11 @@
         payload.vhost_template = newVhostTemplate;
         payload.php_version = newPhpVersion;
       } else if (newSiteType === 'wordpress') {
+        payload.php_version = newPhpVersion;
         payload.wp_title = newWpTitle || 'WordPress Site';
         payload.wp_admin_user = newWpAdmin || 'admin';
+        payload.wp_admin_password = newWpAdminPass || newSitePass || 'ChangeMe123!';
+        payload.wp_admin_email = newWpAdminEmail || `admin@${newDomain.trim()}`;
       } else if (newSiteType === 'nodejs' || newSiteType === 'python') {
         payload.runtime_version = newRuntimeVersion;
         payload.app_port = Number(newAppPort);
@@ -196,13 +203,21 @@
       newDomain = '';
       newSiteUser = '';
       newSitePass = '';
+      newWpAdminPass = '';
+      newWpAdminEmail = '';
       await loadSites();
       await loadDashboard();
       selectedSite = created;
       view = 'sites';
-      notify(`Site ${created.domain} created`);
+      notify(
+        created.site_type === 'wordpress'
+          ? `WordPress installed for ${created.domain} (DB: wp_${created.site_user.replace(/-/g, '_')})`
+          : `Site ${created.domain} created`
+      );
     } catch (err: any) {
       notify(err.message, true);
+    } finally {
+      creatingSite = false;
     }
   }
 
@@ -622,8 +637,24 @@
                   <input id="wptitle" type="text" bind:value={newWpTitle} placeholder="My Blog" class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
                 <div>
-                  <label for="wpadmin" class="block text-xs font-medium">Admin Username</label>
+                  <label for="wppver" class="block text-xs font-medium">PHP Version</label>
+                  <select id="wppver" bind:value={newPhpVersion} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                    {#each ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5'] as v}
+                      <option value={v}>PHP {v}</option>
+                    {/each}
+                  </select>
+                </div>
+                <div>
+                  <label for="wpadmin" class="block text-xs font-medium">WP Admin Username</label>
                   <input id="wpadmin" type="text" bind:value={newWpAdmin} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div>
+                  <label for="wpadminpw" class="block text-xs font-medium">WP Admin Password</label>
+                  <input id="wpadminpw" type="password" bind:value={newWpAdminPass} placeholder="AdminPassword123!" class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div class="md:col-span-2">
+                  <label for="wpemail" class="block text-xs font-medium">WP Admin Email</label>
+                  <input id="wpemail" type="email" bind:value={newWpAdminEmail} placeholder="admin@example.com" class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
               </div>
             {:else if newSiteType === 'php'}
@@ -672,8 +703,14 @@
             {/if}
 
             <div class="flex justify-end gap-2 pt-2">
-              <button type="button" onclick={() => (showAddSite = false)} class="rounded border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">Cancel</button>
-              <button type="submit" class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Create Site</button>
+              <button type="button" disabled={creatingSite} onclick={() => (showAddSite = false)} class="rounded border border-slate-300 px-4 py-2 text-sm dark:border-slate-700 disabled:opacity-50">Cancel</button>
+              <button type="submit" disabled={creatingSite} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50">
+                {creatingSite
+                  ? newSiteType === 'wordpress'
+                    ? 'Downloading & Installing WordPress...'
+                    : 'Creating Site...'
+                  : 'Create Site'}
+              </button>
             </div>
           </form>
         </div>

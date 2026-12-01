@@ -4,8 +4,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteType {
+    #[serde(rename = "wordpress")]
     WordPress,
     Php,
+    #[serde(rename = "nodejs")]
     NodeJs,
     StaticHtml,
     Python,
@@ -40,18 +42,23 @@ impl SiteType {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VhostTemplate {
+    #[serde(rename = "wordpress")]
     WordPress,
     Laravel,
     Symfony,
     Magento,
     Drupal,
     Joomla,
+    #[serde(rename = "codeigniter")]
     CodeIgniter,
+    #[serde(rename = "prestashop")]
     PrestaShop,
     Shopware,
     Yii,
+    #[serde(rename = "cakephp")]
     CakePhp,
     GenericPhp,
+    #[serde(rename = "nodejs")]
     NodeJs,
     Python,
     StaticHtml,

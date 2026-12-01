@@ -1,20 +1,34 @@
 #[cfg(unix)]
-use crate::backend::{BackendError, BackendResult, LocalSandboxBackend, SystemBackend};
+use crate::backend::{
+    fs_compress_paths, fs_copy_path, fs_delete_path, fs_extract_archive, fs_list_files, fs_mkdir,
+    fs_read_file, fs_read_log, fs_rename_path, fs_write_file, BackendError, BackendResult,
+    LocalSandboxBackend, SystemBackend,
+};
 #[cfg(unix)]
 use crate::models::{
-    BackupConfig, FileEntry, FirewallRule, FirewallSourceType, ServiceStatus, Site, SslCertificate,
+    BackupConfig, CronJob, FileEntry, FirewallRule, FirewallSourceType, ServiceStatus, Site,
+    SiteType, SslCertificate,
 };
 #[cfg(unix)]
 use crate::templates::{render_php_fpm_pool, render_varnish_vcl};
 #[cfg(unix)]
+use crate::validation::validate_db_name;
+#[cfg(unix)]
+use crate::wordpress;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 pub struct LinuxSystemBackend {
+    data_dir: PathBuf,
     fs_helper: LocalSandboxBackend,
 }
 
@@ -22,7 +36,8 @@ pub struct LinuxSystemBackend {
 impl LinuxSystemBackend {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            fs_helper: LocalSandboxBackend::new(data_dir),
+            fs_helper: LocalSandboxBackend::new(data_dir.clone()),
+            data_dir,
         }
     }
 
@@ -35,6 +50,49 @@ impl LinuxSystemBackend {
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ))
         }
+    }
+
+    fn run_mysql_sql(sql: &str) -> BackendResult<String> {
+        let mut child = Command::new("mysql")
+            .args(["-u", "root"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(sql.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        } else {
+            Err(BackendError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            ))
+        }
+    }
+
+    fn detect_php_version(preferred: &str) -> String {
+        let preferred_dir = format!("/etc/php/{}/fpm/pool.d", preferred);
+        if Path::new(&preferred_dir).exists() {
+            return preferred.to_string();
+        }
+        for ver in ["8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
+            if Path::new(&format!("/etc/php/{}/fpm/pool.d", ver)).exists() {
+                return ver.to_string();
+            }
+        }
+        preferred.to_string()
+    }
+
+    fn chown_site(site_user: &str) {
+        let owner = format!("{}:{}", site_user, site_user);
+        let home = format!("/home/{}", site_user);
+        let _ = Self::run_cmd("chown", &["-R", &owner, &home]);
+    }
+
+    fn site_htdocs(site: &Site) -> PathBuf {
+        PathBuf::from(&site.root_dir)
     }
 }
 
@@ -50,9 +108,29 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn init_site_filesystem(&self, site: &Site) -> BackendResult<()> {
         let _ = Self::run_cmd("useradd", &["-m", "-s", "/bin/bash", &site.site_user]);
-        let htdocs = PathBuf::from(&site.root_dir);
+        let htdocs = Self::site_htdocs(site);
         fs::create_dir_all(&htdocs)?;
         fs::create_dir_all(format!("/home/{}/logs/nginx", site.site_user))?;
+        fs::create_dir_all(format!("/home/{}/logs/php", site.site_user))?;
+
+        if site.site_type != SiteType::WordPress {
+            let index_file = htdocs.join("index.html");
+            if !index_file.exists() {
+                fs::write(
+                    &index_file,
+                    format!(
+                        "<!doctype html><html><head><title>{}</title></head><body><h1>{} is live on NUVRA</h1></body></html>\n",
+                        site.domain, site.domain
+                    ),
+                )?;
+            }
+        }
+
+        // Allow www-data (nginx) to traverse /home/<site_user>
+        let _ = Self::run_cmd("usermod", &["-aG", &site.site_user, "www-data"]);
+        Self::chown_site(&site.site_user);
+        let _ = Self::run_cmd("chmod", &["750", &format!("/home/{}", site.site_user)]);
+
         self.write_vhost_and_reload(&site.domain, &site.vhost_content)?;
         if site.php_settings.is_some() {
             self.write_php_pool(site)?;
@@ -66,6 +144,11 @@ impl SystemBackend for LinuxSystemBackend {
     fn delete_site_filesystem(&self, site: &Site) -> BackendResult<()> {
         let vhost = format!("/etc/nginx/sites-enabled/{}.conf", site.domain);
         let _ = fs::remove_file(vhost);
+        if let Some(php) = &site.php_settings {
+            let ver = Self::detect_php_version(&php.version);
+            let _ = fs::remove_file(format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user));
+            let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)]);
+        }
         let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
         let _ = Self::run_cmd("userdel", &["-r", &site.site_user]);
         Ok(())
@@ -96,16 +179,20 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn write_php_pool(&self, site: &Site) -> BackendResult<()> {
         if let Some(php) = &site.php_settings {
-            let pool = render_php_fpm_pool(&site.site_user, php);
-            let path = format!("/etc/php/{}/fpm/pool.d/{}.conf", php.version, site.site_user);
+            let ver = Self::detect_php_version(&php.version);
+            let mut adjusted = php.clone();
+            adjusted.version = ver.clone();
+            let pool = render_php_fpm_pool(&site.site_user, &adjusted);
+            let path = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
             fs::write(path, pool)?;
-            let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", php.version)]);
+            let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)]);
         }
         Ok(())
     }
 
     fn write_varnish_config(&self, site: &Site) -> BackendResult<()> {
         let vcl = render_varnish_vcl(&site.domain, &site.varnish);
+        fs::create_dir_all("/etc/varnish/sites")?;
         fs::write(format!("/etc/varnish/sites/{}.vcl", site.domain), vcl)?;
         let _ = Self::run_cmd("systemctl", &["reload", "varnish"]);
         Ok(())
@@ -129,6 +216,7 @@ impl SystemBackend for LinuxSystemBackend {
                 "--nginx",
                 "--non-interactive",
                 "--agree-tos",
+                "--register-unsafely-without-email",
                 "-d",
                 &site.domain,
             ],
@@ -151,7 +239,29 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn get_services_status(&self) -> Vec<ServiceStatus> {
-        self.fs_helper.get_services_status()
+        let candidates = [
+            ("nginx", "NGINX Web Server"),
+            ("php8.4-fpm", "PHP 8.4 FPM"),
+            ("php8.3-fpm", "PHP 8.3 FPM"),
+            ("php8.2-fpm", "PHP 8.2 FPM"),
+            ("mariadb", "MariaDB Server"),
+            ("redis-server", "Redis Cache"),
+            ("varnish", "Varnish Cache"),
+        ];
+        candidates
+            .iter()
+            .map(|(svc, label)| {
+                let active = Self::run_cmd("systemctl", &["is-active", svc])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "inactive".to_string());
+                ServiceStatus {
+                    name: (*svc).to_string(),
+                    display_name: (*label).to_string(),
+                    status: active,
+                    version: "system".to_string(),
+                }
+            })
+            .collect()
     }
 
     fn restart_service(&self, service_name: &str) -> BackendResult<String> {
@@ -165,7 +275,10 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)> {
-        let _ = Self::run_cmd("rclone", &["sync", "/home", &format!("{:?}:nuvra-backups", config.provider)])?;
+        let _ = Self::run_cmd(
+            "rclone",
+            &["sync", "/home", &format!("{:?}:nuvra-backups", config.provider)],
+        )?;
         Ok((0, "rclone backup completed".to_string()))
     }
 
@@ -174,38 +287,211 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String> {
-        self.fs_helper.reset_permissions(path, dir_mode, file_mode)
+        let d_str = format!("{:o}", dir_mode);
+        let f_str = format!("{:o}", file_mode);
+        let p_str = path.to_string_lossy().to_string();
+        let _ = Self::run_cmd("find", &[&p_str, "-type", "d", "-exec", "chmod", &d_str, "{}", "+"]);
+        let _ = Self::run_cmd("find", &[&p_str, "-type", "f", "-exec", "chmod", &f_str, "{}", "+"]);
+        Ok(format!("Permissions reset under {}", p_str))
     }
 
     fn read_site_log(&self, site: &Site, log_type: &str, filter: Option<&str>) -> BackendResult<String> {
-        self.fs_helper.read_site_log(site, log_type, filter)
+        let path = match log_type {
+            "nginx_access" => PathBuf::from(format!("/home/{}/logs/nginx/access.log", site.site_user)),
+            "nginx_error" => PathBuf::from(format!("/home/{}/logs/nginx/error.log", site.site_user)),
+            "php_error" => PathBuf::from(format!("/home/{}/logs/php/error.log", site.site_user)),
+            _ => PathBuf::from(format!("/home/{}/logs/nginx/access.log", site.site_user)),
+        };
+        fs_read_log(&path, filter)
+    }
+
+    fn install_wordpress(
+        &self,
+        site: &Site,
+        db_name: &str,
+        db_user: &str,
+        db_pass: &str,
+        wp_title: &str,
+        wp_admin_user: &str,
+        wp_admin_pass: &str,
+        wp_admin_email: &str,
+    ) -> BackendResult<String> {
+        let htdocs = Self::site_htdocs(site);
+        let cache_dir = self.data_dir.join("cache");
+        wordpress::download_and_extract_wordpress(&htdocs, &cache_dir)?;
+
+        let placeholder = htdocs.join("index.html");
+        if placeholder.exists() {
+            let _ = fs::remove_file(placeholder);
+        }
+
+        let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
+        fs::write(htdocs.join("wp-config.php"), wp_config)?;
+        Self::chown_site(&site.site_user);
+
+        // If WP-CLI (`wp`) is installed on the server, complete `wp core install` automatically
+        let htdocs_str = htdocs.to_string_lossy().to_string();
+        let url = format!("http://{}", site.domain);
+        if Path::new("/usr/local/bin/wp").exists() || Path::new("/usr/bin/wp").exists() {
+            let _ = Self::run_cmd(
+                "wp",
+                &[
+                    "core",
+                    "install",
+                    &format!("--path={}", htdocs_str),
+                    &format!("--url={}", url),
+                    &format!("--title={}", wp_title),
+                    &format!("--admin_user={}", wp_admin_user),
+                    &format!("--admin_password={}", wp_admin_pass),
+                    &format!("--admin_email={}", wp_admin_email),
+                    "--skip-email",
+                    "--allow-root",
+                ],
+            );
+            Self::chown_site(&site.site_user);
+        }
+
+        Ok(format!("WordPress installed at {}", htdocs_str))
+    }
+
+    fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String> {
+        validate_db_name(db_name)?;
+        let mut sql = format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n", db_name);
+        if let (Some(u), Some(p)) = (db_user, db_pass) {
+            if !u.is_empty() {
+                let escaped_p = p.replace('\'', "\\'");
+                sql.push_str(&format!(
+                    "CREATE USER IF NOT EXISTS '{}'@'localhost' IDENTIFIED BY '{}';\n\
+                     CREATE USER IF NOT EXISTS '{}'@'127.0.0.1' IDENTIFIED BY '{}';\n\
+                     GRANT ALL PRIVILEGES ON `{}`.* TO '{}'@'localhost';\n\
+                     GRANT ALL PRIVILEGES ON `{}`.* TO '{}'@'127.0.0.1';\n\
+                     FLUSH PRIVILEGES;\n",
+                    u, escaped_p, u, escaped_p, db_name, u, db_name, u
+                ));
+            }
+        }
+        Self::run_mysql_sql(&sql)?;
+        Ok(format!("Created MariaDB/MySQL database '{}'", db_name))
+    }
+
+    fn drop_db(&self, db_name: &str) -> BackendResult<String> {
+        validate_db_name(db_name)?;
+        let sql = format!("DROP DATABASE IF EXISTS `{}`;\n", db_name);
+        Self::run_mysql_sql(&sql)?;
+        Ok(format!("Dropped database '{}'", db_name))
+    }
+
+    fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String> {
+        validate_db_name(db_name)?;
+        let privs = if read_only { "SELECT" } else { "ALL PRIVILEGES" };
+        let escaped_p = db_pass.replace('\'', "\\'");
+        let sql = format!(
+            "CREATE USER IF NOT EXISTS '{}'@'localhost' IDENTIFIED BY '{}';\n\
+             GRANT {} ON `{}`.* TO '{}'@'localhost';\n\
+             FLUSH PRIVILEGES;\n",
+            db_user, escaped_p, privs, db_name, db_user
+        );
+        Self::run_mysql_sql(&sql)?;
+        Ok(format!("Granted {} to '{}' on '{}'", privs, db_user, db_name))
+    }
+
+    fn drop_db_user(&self, db_user: &str) -> BackendResult<String> {
+        let sql = format!("DROP USER IF EXISTS '{}'@'localhost';\nDROP USER IF EXISTS '{}'@'127.0.0.1';\nFLUSH PRIVILEGES;\n", db_user, db_user);
+        Self::run_mysql_sql(&sql)?;
+        Ok(format!("Dropped DB user '{}'", db_user))
+    }
+
+    fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
+        validate_db_name(db_name)?;
+        let out = Command::new("mysqldump").args(["-u", "root", db_name]).output()?;
+        if !out.status.success() {
+            return Err(BackendError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            ));
+        }
+        fs::write(dest_path, &out.stdout)?;
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String> {
+        validate_db_name(db_name)?;
+        let sql = fs::read_to_string(src_path)?;
+        let mut child = Command::new("mysql")
+            .args(["-u", "root", db_name])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(sql.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(BackendError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            ));
+        }
+        Ok(format!("Imported {} into {}", src_path.display(), db_name))
+    }
+
+    fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()> {
+        let path = format!("/home/{}/.htpasswd", site.site_user);
+        fs::write(path, format!("{}:{}\n", user, password_hash))?;
+        Ok(())
+    }
+
+    fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()> {
+        let ssh_dir = PathBuf::from(format!("/home/{}/.ssh", site.site_user));
+        fs::create_dir_all(&ssh_dir)?;
+        let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
+        let auth_keys = ssh_dir.join("authorized_keys");
+        fs::write(&auth_keys, format!("{}\n", keys.join("\n")))?;
+        let _ = fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600));
+        Self::chown_site(&site.site_user);
+        Ok(())
+    }
+
+    fn sync_crons(&self, site: &Site, crons: &[CronJob]) -> BackendResult<()> {
+        let content: String = crons
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| format!("{} {}\n", c.schedule, c.command))
+            .collect();
+        let mut child = Command::new("crontab")
+            .args(["-u", &site.site_user, "-"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(content.as_bytes())?;
+        }
+        let _ = child.wait();
+        Ok(())
     }
 
     fn list_files(&self, site: &Site, rel: &str) -> BackendResult<Vec<FileEntry>> {
-        self.fs_helper.list_files(site, rel)
+        fs_list_files(&Self::site_htdocs(site), rel)
     }
     fn read_file(&self, site: &Site, rel: &str) -> BackendResult<String> {
-        self.fs_helper.read_file(site, rel)
+        fs_read_file(&Self::site_htdocs(site), rel)
     }
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()> {
-        self.fs_helper.write_file(site, rel, content)
+        fs_write_file(&Self::site_htdocs(site), rel, content)
     }
     fn mkdir(&self, site: &Site, rel: &str) -> BackendResult<()> {
-        self.fs_helper.mkdir(site, rel)
+        fs_mkdir(&Self::site_htdocs(site), rel)
     }
     fn delete_path(&self, site: &Site, rel: &str) -> BackendResult<()> {
-        self.fs_helper.delete_path(site, rel)
+        fs_delete_path(&Self::site_htdocs(site), rel)
     }
     fn rename_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
-        self.fs_helper.rename_path(site, from_rel, to_rel)
+        fs_rename_path(&Self::site_htdocs(site), from_rel, to_rel)
     }
     fn copy_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
-        self.fs_helper.copy_path(site, from_rel, to_rel)
+        fs_copy_path(&Self::site_htdocs(site), from_rel, to_rel)
     }
     fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()> {
-        self.fs_helper.compress_paths(site, rel_paths, dest_rel, format)
+        fs_compress_paths(&Self::site_htdocs(site), rel_paths, dest_rel, format)
     }
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()> {
-        self.fs_helper.extract_archive(site, archive_rel, dest_rel)
+        fs_extract_archive(&Self::site_htdocs(site), archive_rel, dest_rel)
     }
 }

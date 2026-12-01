@@ -2,8 +2,13 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
-    curl build-essential pkg-config nginx ufw rclone ca-certificates nodejs npm \
+    curl build-essential pkg-config nginx mariadb-server redis-server \
+    php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-zip \
+    ufw rclone ca-certificates nodejs npm \
     && rm -rf /var/lib/apt/lists/*
+
+RUN curl -sSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar \
+    && chmod +x /usr/local/bin/wp
 
 RUN curl https://sh.rustup.rs -sSf | sh -s -- -y
 ENV PATH="/root/.cargo/bin:${PATH}"
@@ -14,5 +19,7 @@ COPY . .
 RUN cd frontend && npm install && npm run build
 RUN cargo build --release --workspace
 
+ENV NUVRA_MODE=linux
+ENV NUVRA_DATA_DIR=/var/lib/nuvra
 EXPOSE 80 443 8443
 CMD ["/opt/nuvra/target/release/nuvra-server"]

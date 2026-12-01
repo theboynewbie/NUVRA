@@ -1,8 +1,9 @@
 use crate::models::{
-    BackupConfig, FileEntry, FirewallRule, ServiceStatus, Site, SslCertificate,
+    BackupConfig, CronJob, FileEntry, FirewallRule, ServiceStatus, Site, SslCertificate,
 };
 use crate::templates::{render_php_fpm_pool, render_varnish_vcl};
 use crate::validation::safe_join_path;
+use crate::wordpress;
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -47,7 +48,31 @@ pub trait SystemBackend: Send + Sync {
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String>;
     fn read_site_log(&self, site: &Site, log_type: &str, filter: Option<&str>) -> BackendResult<String>;
 
-    // File Manager operations (shared real FS logic)
+    // WordPress & Database provisioning
+    fn install_wordpress(
+        &self,
+        site: &Site,
+        db_name: &str,
+        db_user: &str,
+        db_pass: &str,
+        wp_title: &str,
+        wp_admin_user: &str,
+        wp_admin_pass: &str,
+        wp_admin_email: &str,
+    ) -> BackendResult<String>;
+    fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String>;
+    fn drop_db(&self, db_name: &str) -> BackendResult<String>;
+    fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String>;
+    fn drop_db_user(&self, db_user: &str) -> BackendResult<String>;
+    fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String>;
+    fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String>;
+
+    // Site Security, SSH keys, Crons
+    fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()>;
+    fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()>;
+    fn sync_crons(&self, site: &Site, crons: &[CronJob]) -> BackendResult<()>;
+
+    // File Manager operations
     fn list_files(&self, site: &Site, rel: &str) -> BackendResult<Vec<FileEntry>>;
     fn read_file(&self, site: &Site, rel: &str) -> BackendResult<String>;
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()>;
@@ -59,6 +84,189 @@ pub trait SystemBackend: Send + Sync {
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()>;
 }
 
+// --- Shared Real Filesystem Helpers ---
+
+pub fn fs_read_log(path: &Path, filter: Option<&str>) -> BackendResult<String> {
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    if let Some(q) = filter {
+        if !q.is_empty() {
+            let q_lower = q.to_lowercase();
+            let filtered: Vec<&str> = raw
+                .lines()
+                .filter(|l| l.to_lowercase().contains(&q_lower))
+                .collect();
+            return Ok(filtered.join("\n"));
+        }
+    }
+    Ok(raw)
+}
+
+pub fn fs_list_files(root: &Path, rel: &str) -> BackendResult<Vec<FileEntry>> {
+    fs::create_dir_all(root)?;
+    let target = safe_join_path(root, rel)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&target)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel_entry = if rel.trim_matches('/').is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", rel.trim_matches('/'), name)
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .map(|t| {
+                let dt: chrono::DateTime<Utc> = t.into();
+                dt.to_rfc3339()
+            })
+            .unwrap_or_default();
+        entries.push(FileEntry {
+            name,
+            path: rel_entry,
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            modified,
+            permissions: if meta.is_dir() { "0755".into() } else { "0644".into() },
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+pub fn fs_read_file(root: &Path, rel: &str) -> BackendResult<String> {
+    let target = safe_join_path(root, rel)?;
+    Ok(fs::read_to_string(target)?)
+}
+
+pub fn fs_write_file(root: &Path, rel: &str, content: &[u8]) -> BackendResult<()> {
+    let target = safe_join_path(root, rel)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(target, content)?;
+    Ok(())
+}
+
+pub fn fs_mkdir(root: &Path, rel: &str) -> BackendResult<()> {
+    let target = safe_join_path(root, rel)?;
+    fs::create_dir_all(target)?;
+    Ok(())
+}
+
+pub fn fs_delete_path(root: &Path, rel: &str) -> BackendResult<()> {
+    let target = safe_join_path(root, rel)?;
+    if target.is_dir() {
+        fs::remove_dir_all(target)?;
+    } else if target.exists() {
+        fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
+pub fn fs_rename_path(root: &Path, from_rel: &str, to_rel: &str) -> BackendResult<()> {
+    let from = safe_join_path(root, from_rel)?;
+    let to = safe_join_path(root, to_rel)?;
+    fs::rename(from, to)?;
+    Ok(())
+}
+
+pub fn fs_copy_path(root: &Path, from_rel: &str, to_rel: &str) -> BackendResult<()> {
+    let from = safe_join_path(root, from_rel)?;
+    let to = safe_join_path(root, to_rel)?;
+    if from.is_dir() {
+        for entry in WalkDir::new(&from) {
+            let entry = entry.map_err(|e| BackendError::Archive(e.to_string()))?;
+            let rel = entry.path().strip_prefix(&from).unwrap();
+            let dest = to.join(rel);
+            if entry.file_type().is_dir() {
+                fs::create_dir_all(&dest)?;
+            } else {
+                fs::copy(entry.path(), &dest)?;
+            }
+        }
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+pub fn fs_compress_paths(
+    root: &Path,
+    rel_paths: &[String],
+    dest_rel: &str,
+    format: &str,
+) -> BackendResult<()> {
+    let dest = safe_join_path(root, dest_rel)?;
+    if format == "tar.gz" {
+        let tar_gz = fs::File::create(&dest)?;
+        let enc = GzEncoder::new(tar_gz, Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        for rel in rel_paths {
+            let p = safe_join_path(root, rel)?;
+            if p.is_dir() {
+                tar.append_dir_all(rel.trim_start_matches('/'), &p)?;
+            } else if p.exists() {
+                tar.append_path_with_name(&p, rel.trim_start_matches('/'))?;
+            }
+        }
+        tar.finish()?;
+    } else {
+        let file = fs::File::create(&dest)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for rel in rel_paths {
+            let p = safe_join_path(root, rel)?;
+            if p.is_dir() {
+                for entry in WalkDir::new(&p).into_iter().filter_map(|e| e.ok()) {
+                    let ep = entry.path();
+                    let name = ep.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    if ep.is_file() {
+                        zip.start_file(name, options).map_err(|e| BackendError::Archive(e.to_string()))?;
+                        let mut f = fs::File::open(ep)?;
+                        let mut buf = Vec::new();
+                        f.read_to_end(&mut buf)?;
+                        zip.write_all(&buf)?;
+                    }
+                }
+            } else if p.is_file() {
+                let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                zip.start_file(name, options).map_err(|e| BackendError::Archive(e.to_string()))?;
+                let mut f = fs::File::open(&p)?;
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf)?;
+                zip.write_all(&buf)?;
+            }
+        }
+        zip.finish().map_err(|e| BackendError::Archive(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn fs_extract_archive(root: &Path, archive_rel: &str, dest_rel: &str) -> BackendResult<()> {
+    let archive = safe_join_path(root, archive_rel)?;
+    let dest = safe_join_path(root, dest_rel)?;
+    fs::create_dir_all(&dest)?;
+
+    if archive_rel.ends_with(".tar.gz") || archive_rel.ends_with(".tgz") {
+        let tar_gz = fs::File::open(&archive)?;
+        let dec = GzDecoder::new(tar_gz);
+        let mut tar = tar::Archive::new(dec);
+        tar.unpack(&dest)?;
+    } else {
+        let file = fs::File::open(&archive)?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| BackendError::Archive(e.to_string()))?;
+        zip.extract(&dest).map_err(|e| BackendError::Archive(e.to_string()))?;
+    }
+    Ok(())
+}
+
+// --- LocalSandboxBackend (Windows / Dev Mode) ---
+
 pub struct LocalSandboxBackend {
     base_dir: PathBuf,
 }
@@ -69,6 +277,7 @@ impl LocalSandboxBackend {
         let _ = fs::create_dir_all(base_dir.join("nginx/sites-enabled"));
         let _ = fs::create_dir_all(base_dir.join("php-fpm"));
         let _ = fs::create_dir_all(base_dir.join("varnish"));
+        let _ = fs::create_dir_all(base_dir.join("cache"));
         Self { base_dir }
     }
 
@@ -100,15 +309,17 @@ impl SystemBackend for LocalSandboxBackend {
         fs::create_dir_all(&htdocs)?;
         fs::create_dir_all(&logs)?;
 
-        let index_file = htdocs.join("index.html");
-        if !index_file.exists() {
-            fs::write(
-                &index_file,
-                format!(
-                    "<!doctype html><html><head><title>{}</title></head><body><h1>{} is live on NUVRA</h1></body></html>\n",
-                    site.domain, site.domain
-                ),
-            )?;
+        if site.site_type != crate::models::SiteType::WordPress {
+            let index_file = htdocs.join("index.html");
+            if !index_file.exists() {
+                fs::write(
+                    &index_file,
+                    format!(
+                        "<!doctype html><html><head><title>{}</title></head><body><h1>{} is live on NUVRA</h1></body></html>\n",
+                        site.domain, site.domain
+                    ),
+                )?;
+            }
         }
 
         let access_log = logs.join("nginx_access.log");
@@ -121,13 +332,11 @@ impl SystemBackend for LocalSandboxBackend {
                 ),
             )?;
         }
-        let error_log = logs.join("nginx_error.log");
-        if !error_log.exists() {
-            fs::write(&error_log, "")?;
-        }
-        let php_log = logs.join("php_error.log");
-        if !php_log.exists() {
-            fs::write(&php_log, "")?;
+        for name in ["nginx_error.log", "php_error.log"] {
+            let p = logs.join(name);
+            if !p.exists() {
+                fs::write(&p, "")?;
+            }
         }
 
         self.write_vhost_and_reload(&site.domain, &site.vhost_content)?;
@@ -153,7 +362,6 @@ impl SystemBackend for LocalSandboxBackend {
     }
 
     fn write_vhost_and_reload(&self, domain: &str, content: &str) -> BackendResult<String> {
-        // Basic syntax validation: balanced braces
         let opens = content.matches('{').count();
         let closes = content.matches('}').count();
         if opens != closes {
@@ -175,10 +383,7 @@ impl SystemBackend for LocalSandboxBackend {
     fn write_php_pool(&self, site: &Site) -> BackendResult<()> {
         if let Some(php) = &site.php_settings {
             let content = render_php_fpm_pool(&site.site_user, php);
-            let target = self
-                .base_dir
-                .join("php-fpm")
-                .join(format!("{}.conf", site.site_user));
+            let target = self.base_dir.join("php-fpm").join(format!("{}.conf", site.site_user));
             fs::write(target, content)?;
         }
         Ok(())
@@ -241,11 +446,7 @@ impl SystemBackend for LocalSandboxBackend {
     }
 
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)> {
-        let size = 1024 * 512;
-        Ok((
-            size,
-            format!("Backup completed via rclone to {:?}", config.provider),
-        ))
+        Ok((1024 * 512, format!("Backup completed via rclone to {:?}", config.provider)))
     }
 
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {
@@ -284,189 +485,109 @@ impl SystemBackend for LocalSandboxBackend {
             "php_error" => "php_error.log",
             _ => "nginx_access.log",
         };
-        let path = self.site_base(site).join("logs").join(filename);
-        if !path.exists() {
-            return Ok(String::new());
+        fs_read_log(&self.site_base(site).join("logs").join(filename), filter)
+    }
+
+    fn install_wordpress(
+        &self,
+        site: &Site,
+        db_name: &str,
+        db_user: &str,
+        db_pass: &str,
+        _wp_title: &str,
+        _wp_admin_user: &str,
+        _wp_admin_pass: &str,
+        _wp_admin_email: &str,
+    ) -> BackendResult<String> {
+        let htdocs = self.site_htdocs(site);
+        let cache_dir = self.base_dir.join("cache");
+        wordpress::download_and_extract_wordpress(&htdocs, &cache_dir)?;
+
+        let placeholder = htdocs.join("index.html");
+        if placeholder.exists() {
+            let _ = fs::remove_file(placeholder);
         }
-        let raw = fs::read_to_string(path)?;
-        if let Some(q) = filter {
-            if !q.is_empty() {
-                let q_lower = q.to_lowercase();
-                let filtered: Vec<&str> = raw
-                    .lines()
-                    .filter(|l| l.to_lowercase().contains(&q_lower))
-                    .collect();
-                return Ok(filtered.join("\n"));
-            }
-        }
-        Ok(raw)
+
+        let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
+        fs::write(htdocs.join("wp-config.php"), wp_config)?;
+        Ok(format!("WordPress extracted and wp-config.php generated in {}", htdocs.display()))
+    }
+
+    fn create_db_and_user(&self, db_name: &str, _db_user: Option<&str>, _db_pass: Option<&str>) -> BackendResult<String> {
+        Ok(format!("Database '{}' registered (sandbox mode)", db_name))
+    }
+
+    fn drop_db(&self, db_name: &str) -> BackendResult<String> {
+        Ok(format!("Database '{}' dropped (sandbox mode)", db_name))
+    }
+
+    fn create_db_user(&self, db_name: &str, db_user: &str, _db_pass: &str, _read_only: bool) -> BackendResult<String> {
+        Ok(format!("DB user '{}' granted on '{}' (sandbox mode)", db_user, db_name))
+    }
+
+    fn drop_db_user(&self, db_user: &str) -> BackendResult<String> {
+        Ok(format!("DB user '{}' dropped (sandbox mode)", db_user))
+    }
+
+    fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
+        let dump = format!("-- NUVRA SQL Dump for {}\n-- Generated at {}\n", db_name, Utc::now().to_rfc3339());
+        fs::write(dest_path, &dump)?;
+        Ok(dump)
+    }
+
+    fn import_db(&self, db_name: &str, _src_path: &Path) -> BackendResult<String> {
+        Ok(format!("Imported SQL into '{}' (sandbox mode)", db_name))
+    }
+
+    fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()> {
+        let path = self.site_base(site).join(".htpasswd");
+        fs::write(path, format!("{}:{}\n", user, password_hash))?;
+        Ok(())
+    }
+
+    fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()> {
+        let ssh_dir = self.site_base(site).join(".ssh");
+        fs::create_dir_all(&ssh_dir)?;
+        fs::write(ssh_dir.join("authorized_keys"), format!("{}\n", keys.join("\n")))?;
+        Ok(())
+    }
+
+    fn sync_crons(&self, site: &Site, crons: &[CronJob]) -> BackendResult<()> {
+        let lines: Vec<String> = crons
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| format!("{} {}", c.schedule, c.command))
+            .collect();
+        fs::write(self.site_base(site).join("crontab.txt"), format!("{}\n", lines.join("\n")))?;
+        Ok(())
     }
 
     fn list_files(&self, site: &Site, rel: &str) -> BackendResult<Vec<FileEntry>> {
-        let root = self.site_htdocs(site);
-        fs::create_dir_all(&root)?;
-        let target = safe_join_path(&root, rel)?;
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(&target)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            let rel_entry = if rel.trim_matches('/').is_empty() {
-                name.clone()
-            } else {
-                format!("{}/{}", rel.trim_matches('/'), name)
-            };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| {
-                    let dt: chrono::DateTime<Utc> = t.into();
-                    Some(dt.to_rfc3339())
-                })
-                .unwrap_or_default();
-            entries.push(FileEntry {
-                name,
-                path: rel_entry,
-                is_dir: meta.is_dir(),
-                size: meta.len(),
-                modified,
-                permissions: if meta.is_dir() { "0755".into() } else { "0644".into() },
-            });
-        }
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-        Ok(entries)
+        fs_list_files(&self.site_htdocs(site), rel)
     }
-
     fn read_file(&self, site: &Site, rel: &str) -> BackendResult<String> {
-        let target = safe_join_path(&self.site_htdocs(site), rel)?;
-        Ok(fs::read_to_string(target)?)
+        fs_read_file(&self.site_htdocs(site), rel)
     }
-
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()> {
-        let target = safe_join_path(&self.site_htdocs(site), rel)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(target, content)?;
-        Ok(())
+        fs_write_file(&self.site_htdocs(site), rel, content)
     }
-
     fn mkdir(&self, site: &Site, rel: &str) -> BackendResult<()> {
-        let target = safe_join_path(&self.site_htdocs(site), rel)?;
-        fs::create_dir_all(target)?;
-        Ok(())
+        fs_mkdir(&self.site_htdocs(site), rel)
     }
-
     fn delete_path(&self, site: &Site, rel: &str) -> BackendResult<()> {
-        let target = safe_join_path(&self.site_htdocs(site), rel)?;
-        if target.is_dir() {
-            fs::remove_dir_all(target)?;
-        } else if target.exists() {
-            fs::remove_file(target)?;
-        }
-        Ok(())
+        fs_delete_path(&self.site_htdocs(site), rel)
     }
-
     fn rename_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
-        let root = self.site_htdocs(site);
-        let from = safe_join_path(&root, from_rel)?;
-        let to = safe_join_path(&root, to_rel)?;
-        fs::rename(from, to)?;
-        Ok(())
+        fs_rename_path(&self.site_htdocs(site), from_rel, to_rel)
     }
-
     fn copy_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
-        let root = self.site_htdocs(site);
-        let from = safe_join_path(&root, from_rel)?;
-        let to = safe_join_path(&root, to_rel)?;
-        if from.is_dir() {
-            for entry in WalkDir::new(&from) {
-                let entry = entry.map_err(|e| BackendError::Archive(e.to_string()))?;
-                let rel = entry.path().strip_prefix(&from).unwrap();
-                let dest = to.join(rel);
-                if entry.file_type().is_dir() {
-                    fs::create_dir_all(&dest)?;
-                } else {
-                    fs::copy(entry.path(), &dest)?;
-                }
-            }
-        } else {
-            fs::copy(from, to)?;
-        }
-        Ok(())
+        fs_copy_path(&self.site_htdocs(site), from_rel, to_rel)
     }
-
-    fn compress_paths(
-        &self,
-        site: &Site,
-        rel_paths: &[String],
-        dest_rel: &str,
-        format: &str,
-    ) -> BackendResult<()> {
-        let root = self.site_htdocs(site);
-        let dest = safe_join_path(&root, dest_rel)?;
-        if format == "tar.gz" {
-            let tar_gz = fs::File::create(&dest)?;
-            let enc = GzEncoder::new(tar_gz, Compression::default());
-            let mut tar = tar::Builder::new(enc);
-            for rel in rel_paths {
-                let p = safe_join_path(&root, rel)?;
-                if p.is_dir() {
-                    tar.append_dir_all(rel.trim_start_matches('/'), &p)?;
-                } else if p.exists() {
-                    tar.append_path_with_name(&p, rel.trim_start_matches('/'))?;
-                }
-            }
-            tar.finish()?;
-        } else {
-            let file = fs::File::create(&dest)?;
-            let mut zip = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default();
-            for rel in rel_paths {
-                let p = safe_join_path(&root, rel)?;
-                if p.is_dir() {
-                    for entry in WalkDir::new(&p).into_iter().filter_map(|e| e.ok()) {
-                        let ep = entry.path();
-                        let name = ep.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-                        if ep.is_file() {
-                            zip.start_file(name, options).map_err(|e| BackendError::Archive(e.to_string()))?;
-                            let mut f = fs::File::open(ep)?;
-                            let mut buf = Vec::new();
-                            f.read_to_end(&mut buf)?;
-                            zip.write_all(&buf)?;
-                        }
-                    }
-                } else if p.is_file() {
-                    let name = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-                    zip.start_file(name, options).map_err(|e| BackendError::Archive(e.to_string()))?;
-                    let mut f = fs::File::open(&p)?;
-                    let mut buf = Vec::new();
-                    f.read_to_end(&mut buf)?;
-                    zip.write_all(&buf)?;
-                }
-            }
-            zip.finish().map_err(|e| BackendError::Archive(e.to_string()))?;
-        }
-        Ok(())
+    fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()> {
+        fs_compress_paths(&self.site_htdocs(site), rel_paths, dest_rel, format)
     }
-
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()> {
-        let root = self.site_htdocs(site);
-        let archive = safe_join_path(&root, archive_rel)?;
-        let dest = safe_join_path(&root, dest_rel)?;
-        fs::create_dir_all(&dest)?;
-
-        if archive_rel.ends_with(".tar.gz") || archive_rel.ends_with(".tgz") {
-            let tar_gz = fs::File::open(&archive)?;
-            let dec = GzDecoder::new(tar_gz);
-            let mut tar = tar::Archive::new(dec);
-            tar.unpack(&dest)?;
-        } else {
-            let file = fs::File::open(&archive)?;
-            let mut zip = zip::ZipArchive::new(file).map_err(|e| BackendError::Archive(e.to_string()))?;
-            zip.extract(&dest).map_err(|e| BackendError::Archive(e.to_string()))?;
-        }
-        Ok(())
+        fs_extract_archive(&self.site_htdocs(site), archive_rel, dest_rel)
     }
 }
 

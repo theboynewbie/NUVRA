@@ -1,25 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== NUVRA Server Control Panel Installer ==="
+echo "=== NUVRA Server Control Panel Installer (Ubuntu/Debian) ==="
 
 if [[ $EUID -ne 0 ]]; then
   echo "Please run as root (sudo bash install.sh)"
   exit 1
 fi
 
+export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y nginx ufw rclone certbot python3-certbot-nginx curl unzip
+apt-get install -y \
+  nginx mariadb-server redis-server \
+  php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath \
+  ufw rclone certbot python3-certbot-nginx curl unzip
 
-id -u nuvra &>/dev/null || useradd -r -s /usr/sbin/nologin -d /var/lib/nuvra nuvra
-mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
-chown -R nuvra:nuvra /var/lib/nuvra
-
-if [[ -f "./target/release/nuvra-server" ]]; then
-  install -m 0755 ./target/release/nuvra-server /usr/local/bin/nuvra-server
-  install -m 0755 ./target/release/nuvra-agent /usr/local/bin/nuvra-agent
-  install -m 0755 ./target/release/nuvractl /usr/local/bin/nuvractl
+# Install WP-CLI for automated WordPress core install
+if ! command -v wp &>/dev/null; then
+  curl -sSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+  chmod +x /usr/local/bin/wp
 fi
+
+mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
+
+# Build from source if release binaries are not pre-built
+if [[ ! -f "./target/release/nuvra-server" ]]; then
+  if ! command -v cargo &>/dev/null; then
+    curl https://sh.rustup.rs -sSf | sh -s -- -y
+    export PATH="/root/.cargo/bin:${PATH}"
+  fi
+  if [[ -d "./frontend" ]]; then
+    if ! command -v npm &>/dev/null; then
+      apt-get install -y nodejs npm
+    fi
+    (cd frontend && npm install && npm run build)
+  fi
+  cargo build --release --workspace
+fi
+
+install -m 0755 ./target/release/nuvra-server /usr/local/bin/nuvra-server
+install -m 0755 ./target/release/nuvra-agent /usr/local/bin/nuvra-agent
+install -m 0755 ./target/release/nuvractl /usr/local/bin/nuvractl
+
+# Enable core LEMP services
+systemctl enable --now mariadb nginx redis-server
+for fpm in /lib/systemd/system/php*-fpm.service; do
+  [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")"
+done
 
 cat <<'EOF' > /etc/systemd/system/nuvra-agent.service
 [Unit]
@@ -40,12 +67,11 @@ EOF
 cat <<'EOF' > /etc/systemd/system/nuvra-server.service
 [Unit]
 Description=NUVRA Control Panel Web Server
-After=network.target nuvra-agent.service
+After=network.target mariadb.service nginx.service nuvra-agent.service
 
 [Service]
 Type=simple
-User=nuvra
-Group=nuvra
+Environment=NUVRA_MODE=linux
 Environment=NUVRA_PORT=8443
 Environment=NUVRA_DATA_DIR=/var/lib/nuvra
 ExecStart=/usr/local/bin/nuvra-server
@@ -58,4 +84,6 @@ EOF
 systemctl daemon-reload
 systemctl enable --now nuvra-agent nuvra-server
 
-echo "NUVRA installed! Access http://<SERVER_IP>:8443 (default: admin / nuvra1234)"
+echo "=== NUVRA Installed Successfully! ==="
+echo "Panel URL: http://$(hostname -I | awk '{print $1}'):8443"
+echo "Default login: admin / nuvra1234"
