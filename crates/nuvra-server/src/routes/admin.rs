@@ -60,6 +60,7 @@ pub async fn create_user(
 
 #[derive(Deserialize)]
 pub struct UpdateUserReq {
+    pub username: Option<String>,
     pub email: String,
     pub first_name: String,
     pub last_name: String,
@@ -78,20 +79,34 @@ pub async fn update_user(
     Json(req): Json<UpdateUserReq>,
 ) -> ApiResult<PanelUser> {
     require_admin(&auth)?;
+    let username = req.username.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(u) = username {
+        nuvra_core::validation::validate_username(u)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
     let u = state
         .db
         .update_user(
             &id,
-            &req.email,
-            &req.first_name,
-            &req.last_name,
+            username,
+            req.email.trim(),
+            req.first_name.trim(),
+            req.last_name.trim(),
             &req.role,
             &req.assigned_sites,
-            &req.timezone,
+            req.timezone.trim(),
             req.active,
-            req.password.as_deref(),
+            req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         )
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "admin.user.update",
+        &u.username,
+        "Updated panel user",
+        &auth.ip,
+    );
     Ok(Json(u))
 }
 

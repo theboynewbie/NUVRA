@@ -78,6 +78,7 @@ async fn main() {
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
         .route("/auth/me", get(auth_routes::me))
+        .route("/auth/profile", put(auth_routes::update_profile))
         .route("/auth/2fa/setup", post(auth_routes::setup_2fa))
         .route("/auth/2fa/enable", post(auth_routes::enable_2fa))
         .route("/auth/2fa/disable", post(auth_routes::disable_2fa))

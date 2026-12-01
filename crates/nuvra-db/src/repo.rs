@@ -175,6 +175,7 @@ impl Db {
     pub fn update_user(
         &self,
         id: &str,
+        username: Option<&str>,
         email: &str,
         first_name: &str,
         last_name: &str,
@@ -186,6 +187,9 @@ impl Db {
     ) -> DbResult<PanelUser> {
         let assigned_json = serde_json::to_string(assigned_sites)?;
         let conn = self.conn.lock().unwrap();
+        if let Some(u) = username {
+            conn.execute("UPDATE users SET username=?1 WHERE id=?2", params![u, id])?;
+        }
         conn.execute(
             "UPDATE users SET email=?1, first_name=?2, last_name=?3, role=?4, assigned_sites_json=?5, timezone=?6, active=?7 WHERE id=?8",
             params![
@@ -199,6 +203,34 @@ impl Db {
                 id
             ],
         )?;
+        if let Some(pw) = new_password {
+            if !pw.is_empty() {
+                let hash = hash_password(pw)?;
+                conn.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
+            }
+        }
+        drop(conn);
+        Ok(self.get_user_by_id(id)?.0)
+    }
+
+    pub fn update_profile(
+        &self,
+        id: &str,
+        username: &str,
+        email: &str,
+        first_name: &str,
+        last_name: &str,
+        timezone: &str,
+        new_password: Option<&str>,
+    ) -> DbResult<PanelUser> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE users SET username=?1, email=?2, first_name=?3, last_name=?4, timezone=?5 WHERE id=?6",
+            params![username, email, first_name, last_name, timezone, id],
+        )?;
+        if n == 0 {
+            return Err(DbError::NotFound(format!("User '{}' not found", id)));
+        }
         if let Some(pw) = new_password {
             if !pw.is_empty() {
                 let hash = hash_password(pw)?;

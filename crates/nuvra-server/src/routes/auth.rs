@@ -129,3 +129,83 @@ pub async fn disable_2fa(State(state): State<AppState>, auth: AuthUser) -> ApiRe
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "enabled": false })))
 }
+
+#[derive(Deserialize)]
+pub struct UpdateProfileReq {
+    pub username: String,
+    pub email: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub timezone: String,
+    pub current_password: Option<String>,
+    pub new_password: Option<String>,
+}
+
+pub async fn update_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<UpdateProfileReq>,
+) -> ApiResult<nuvra_core::models::PanelUser> {
+    let username = req.username.trim();
+    nuvra_core::validation::validate_username(username)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let email = req.email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err(err(StatusCode::BAD_REQUEST, "Valid email is required"));
+    }
+
+    let new_pw = req
+        .new_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(pw) = new_pw {
+        if pw.len() < 6 {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "New password must be at least 6 characters",
+            ));
+        }
+        let cur = req
+            .current_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Current password is required to set a new password"))?;
+        let (_, hash, _) = state
+            .db
+            .get_user_by_id(&auth.user.id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !verify_password(cur, &hash) {
+            return Err(err(StatusCode::UNAUTHORIZED, "Current password is incorrect"));
+        }
+    }
+
+    let timezone = req.timezone.trim();
+    let tz = if timezone.is_empty() { "UTC" } else { timezone };
+
+    let updated = state
+        .db
+        .update_profile(
+            &auth.user.id,
+            username,
+            email,
+            req.first_name.trim(),
+            req.last_name.trim(),
+            tz,
+            new_pw,
+        )
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &updated.username,
+        "auth.profile.update",
+        &updated.username,
+        "Updated own profile",
+        &auth.ip,
+    );
+
+    Ok(Json(updated))
+}

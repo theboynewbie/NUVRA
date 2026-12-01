@@ -62,6 +62,17 @@
   let totpSetup = $state<{ secret: string; otpauth_url: string } | null>(null);
   let totpVerifyCode = $state('');
 
+  // Edit Profile Modal
+  let showProfileModal = $state(false);
+  let profUsername = $state('');
+  let profEmail = $state('');
+  let profFirst = $state('');
+  let profLast = $state('');
+  let profTimezone = $state('UTC');
+  let profCurrentPassword = $state('');
+  let profNewPassword = $state('');
+  let savingProfile = $state(false);
+
   $effect(() => {
     document.documentElement.classList.toggle('dark', dark);
   });
@@ -280,6 +291,46 @@
     }
   }
 
+  function openProfileModal() {
+    if (!user) return;
+    profUsername = user.username || '';
+    profEmail = user.email || '';
+    profFirst = user.first_name || '';
+    profLast = user.last_name || '';
+    profTimezone = user.timezone || 'UTC';
+    profCurrentPassword = '';
+    profNewPassword = '';
+    showProfileModal = true;
+  }
+
+  async function saveProfile(e: Event) {
+    e.preventDefault();
+    savingProfile = true;
+    try {
+      const updated = await api('/auth/profile', {
+        method: 'PUT',
+        body: JSON.stringify({
+          username: profUsername,
+          email: profEmail,
+          first_name: profFirst,
+          last_name: profLast,
+          timezone: profTimezone,
+          current_password: profCurrentPassword || null,
+          new_password: profNewPassword || null,
+        }),
+      });
+      user = updated;
+      showProfileModal = false;
+      profCurrentPassword = '';
+      profNewPassword = '';
+      notify('Profile updated');
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      savingProfile = false;
+    }
+  }
+
   const latestMetric = $derived(metrics[metrics.length - 1] || null);
   const cpuSeries = $derived(metrics.map((m) => Number(m.cpu_percent || 0)));
   const ramSeries = $derived(metrics.map((m) => Number(m.ram_percent || 0)));
@@ -495,7 +546,10 @@
           </div>
 
           <div class="flex items-center gap-3 text-xs">
-            <span class="font-semibold text-slate-700 dark:text-slate-200">{user.username} ({user.role})</span>
+            <button type="button" onclick={openProfileModal} class="font-semibold text-slate-700 hover:text-teal-700 hover:underline dark:text-slate-200 dark:hover:text-teal-400">
+              {user.username} ({user.role})
+            </button>
+            <button type="button" onclick={openProfileModal} class="font-medium text-teal-700 hover:underline dark:text-teal-400">Profile</button>
             <button type="button" onclick={open2faSetup} class="font-medium text-teal-700 hover:underline dark:text-teal-400">2FA</button>
             <button type="button" onclick={() => (dark = !dark)} class="text-slate-600 hover:underline dark:text-slate-300">
               {dark ? 'Light' : 'Dark'}
@@ -913,6 +967,71 @@
               <button type="button" onclick={confirmEnable2fa} class="rounded-lg bg-teal-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-teal-800">Verify & Enable</button>
             </div>
           {/if}
+        </div>
+      </div>
+    {/if}
+
+    <!-- Edit Profile Modal -->
+    {#if showProfileModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
+        <div class="w-full max-w-lg rounded-xl border border-[#E2E8E9] bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between">
+            <h2 class="text-lg font-bold">Edit Profile</h2>
+            <button type="button" onclick={() => (showProfileModal = false)} class="text-sm text-slate-400 hover:text-slate-600">Close</button>
+          </div>
+          <form onsubmit={saveProfile} class="mt-4 space-y-3">
+            <div class="grid gap-3 md:grid-cols-2">
+              <div>
+                <label for="prof-username" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Username</label>
+                <input id="prof-username" type="text" required bind:value={profUsername} class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+              </div>
+              <div>
+                <label for="prof-email" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Email</label>
+                <input id="prof-email" type="email" required bind:value={profEmail} class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+              </div>
+              <div>
+                <label for="prof-first" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">First Name</label>
+                <input id="prof-first" type="text" bind:value={profFirst} class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+              </div>
+              <div>
+                <label for="prof-last" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Last Name</label>
+                <input id="prof-last" type="text" bind:value={profLast} class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+              </div>
+            </div>
+            <div>
+              <label for="prof-tz" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Timezone</label>
+              <input id="prof-tz" type="text" bind:value={profTimezone} class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div class="border-t border-[#E2E8E9] pt-3 dark:border-slate-800">
+              <p class="mb-2 text-xs font-semibold text-slate-500">Change Password (leave blank to keep current password)</p>
+              <div class="grid gap-3 md:grid-cols-2">
+                <div>
+                  <label for="prof-cur-pw" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Current Password</label>
+                  <PasswordInput
+                    id="prof-cur-pw"
+                    bind:value={profCurrentPassword}
+                    ariaLabel="Current Password"
+                    class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label for="prof-new-pw" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">New Password</label>
+                  <PasswordInput
+                    id="prof-new-pw"
+                    bind:value={profNewPassword}
+                    ariaLabel="New Password"
+                    class="w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </div>
+              </div>
+            </div>
+            <div class="flex justify-end gap-2 pt-2">
+              <button type="button" onclick={() => (showProfileModal = false)} class="rounded-lg border border-[#E2E8E9] px-4 py-2 text-sm dark:border-slate-700">Cancel</button>
+              <button type="submit" disabled={savingProfile} class="rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50">
+                {savingProfile ? 'Saving...' : 'Save Profile'}
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     {/if}

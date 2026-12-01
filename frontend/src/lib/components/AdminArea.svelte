@@ -31,6 +31,18 @@
   let uRole = $state<'admin' | 'site_manager' | 'user'>('site_manager');
   let uTimezone = $state('UTC');
 
+  // Edit User Modal
+  let editingUser = $state<any | null>(null);
+  let editUsername = $state('');
+  let editEmail = $state('');
+  let editFirst = $state('');
+  let editLast = $state('');
+  let editRole = $state<'admin' | 'site_manager' | 'user'>('site_manager');
+  let editTimezone = $state('UTC');
+  let editActive = $state(true);
+  let editPassword = $state('');
+  let savingUser = $state(false);
+
   // Events
   let events = $state<any[]>([]);
   let eventFilter = $state('');
@@ -151,6 +163,48 @@
       onNotify('User deleted');
     } catch (e: any) {
       onNotify(e.message, true);
+    }
+  }
+
+  function openEditUser(u: any) {
+    editingUser = u;
+    editUsername = u.username || '';
+    editEmail = u.email || '';
+    editFirst = u.first_name || '';
+    editLast = u.last_name || '';
+    editRole = u.role || 'site_manager';
+    editTimezone = u.timezone || 'UTC';
+    editActive = u.active !== false;
+    editPassword = '';
+  }
+
+  async function saveEditUser(e: Event) {
+    e.preventDefault();
+    if (!editingUser) return;
+    savingUser = true;
+    try {
+      await api(`/admin/users/${editingUser.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          username: editUsername,
+          email: editEmail,
+          first_name: editFirst,
+          last_name: editLast,
+          role: editRole,
+          assigned_sites: editingUser.assigned_sites || [],
+          timezone: editTimezone || 'UTC',
+          active: editActive,
+          password: editPassword || null,
+        }),
+      });
+      editingUser = null;
+      editPassword = '';
+      await loadSection('users');
+      onNotify('Panel user updated');
+    } catch (err: any) {
+      onNotify(err.message, true);
+    } finally {
+      savingUser = false;
     }
   }
 
@@ -380,7 +434,8 @@
                 <td class="p-3"><span class="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{u.role}</span></td>
                 <td class="p-3 text-xs">{u.totp_enabled ? 'Enabled' : 'Off'}</td>
                 <td class="p-3 text-xs">{u.active ? 'Active' : 'Disabled'}</td>
-                <td class="p-3 text-right">
+                <td class="p-3 text-right space-x-3">
+                  <button type="button" onclick={() => openEditUser(u)} class="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400">Edit</button>
                   <button type="button" onclick={() => deleteUser(u.id)} class="text-xs text-rose-600 hover:underline">Delete</button>
                 </td>
               </tr>
@@ -388,6 +443,68 @@
           </tbody>
         </table>
       </div>
+
+      {#if editingUser}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
+          <div class="w-full max-w-lg rounded-xl border border-[#E2E8E9] bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#11191D]">
+            <div class="flex items-center justify-between">
+              <h3 class="text-lg font-bold">Edit Panel User</h3>
+              <button type="button" onclick={() => (editingUser = null)} class="text-sm text-slate-400 hover:text-slate-600">Close</button>
+            </div>
+            <form onsubmit={saveEditUser} class="mt-4 space-y-3">
+              <div class="grid gap-3 md:grid-cols-2">
+                <div>
+                  <label for="edit-u-username" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Username</label>
+                  <input id="edit-u-username" type="text" required bind:value={editUsername} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div>
+                  <label for="edit-u-email" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Email</label>
+                  <input id="edit-u-email" type="email" required bind:value={editEmail} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div>
+                  <label for="edit-u-first" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">First Name</label>
+                  <input id="edit-u-first" type="text" bind:value={editFirst} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div>
+                  <label for="edit-u-last" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Last Name</label>
+                  <input id="edit-u-last" type="text" bind:value={editLast} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div>
+                  <label for="edit-u-role" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Role</label>
+                  <select id="edit-u-role" bind:value={editRole} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                    <option value="admin">Admin</option>
+                    <option value="site_manager">Site Manager</option>
+                    <option value="user">User</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="edit-u-tz" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Timezone</label>
+                  <input id="edit-u-tz" type="text" bind:value={editTimezone} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+              </div>
+              <div>
+                <label for="edit-u-pw" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">New Password (leave blank to keep current)</label>
+                <PasswordInput
+                  id="edit-u-pw"
+                  bind:value={editPassword}
+                  ariaLabel="New Password"
+                  class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                />
+              </div>
+              <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" bind:checked={editActive} />
+                <span>Active</span>
+              </label>
+              <div class="flex justify-end gap-2 pt-2">
+                <button type="button" onclick={() => (editingUser = null)} class="rounded border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">Cancel</button>
+                <button type="submit" disabled={savingUser} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50">
+                  {savingUser ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      {/if}
     </div>
 
   <!-- Events -->
