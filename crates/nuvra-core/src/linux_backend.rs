@@ -94,7 +94,11 @@ impl LinuxSystemBackend {
         } else {
             "useradd"
         };
-        Self::run_cmd(bin, &["-m", "-s", "/bin/bash", "-U", site_user])?;
+        if Self::run_cmd("getent", &["group", site_user]).is_ok() {
+            Self::run_cmd(bin, &["-m", "-s", "/bin/bash", "-g", site_user, site_user])?;
+        } else {
+            Self::run_cmd(bin, &["-m", "-s", "/bin/bash", "-U", site_user])?;
+        }
         Ok(())
     }
 
@@ -188,12 +192,19 @@ impl SystemBackend for LinuxSystemBackend {
             }
         }
         let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
+        let _ = Self::run_cmd("gpasswd", &["-d", "www-data", &site.site_user]);
         let userdel_bin = if Path::new("/usr/sbin/userdel").exists() {
             "/usr/sbin/userdel"
         } else {
             "userdel"
         };
-        let _ = Self::run_cmd(userdel_bin, &["-r", &site.site_user]);
+        let _ = Self::run_cmd(userdel_bin, &["-r", "-f", &site.site_user]);
+        let groupdel_bin = if Path::new("/usr/sbin/groupdel").exists() {
+            "/usr/sbin/groupdel"
+        } else {
+            "groupdel"
+        };
+        let _ = Self::run_cmd(groupdel_bin, &[&site.site_user]);
         Ok(())
     }
 
