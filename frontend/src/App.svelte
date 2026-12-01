@@ -3,6 +3,7 @@
   import MetricChart from './lib/components/MetricChart.svelte';
   import SiteDetail from './lib/components/SiteDetail.svelte';
   import AdminArea from './lib/components/AdminArea.svelte';
+  import PasswordInput from './lib/components/PasswordInput.svelte';
 
   let user = $state<any>(null);
   let authChecking = $state(true);
@@ -313,7 +314,7 @@
           </div>
           <div>
             <label for="lpass" class="block text-xs font-medium">Password</label>
-            <input id="lpass" type="password" required bind:value={loginPass} placeholder="••••••••" class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <PasswordInput id="lpass" required bind:value={loginPass} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
           {#if requires2fa}
             <div>
@@ -627,7 +628,7 @@
             </div>
             <div>
               <label for="npw" class="block text-xs font-medium">Site User Password</label>
-              <input id="npw" type="password" placeholder="StrongPassword123!" bind:value={newSitePass} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+              <PasswordInput id="npw" bind:value={newSitePass} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
             </div>
 
             {#if newSiteType === 'wordpress'}
@@ -650,7 +651,7 @@
                 </div>
                 <div>
                   <label for="wpadminpw" class="block text-xs font-medium">WP Admin Password</label>
-                  <input id="wpadminpw" type="password" bind:value={newWpAdminPass} placeholder="AdminPassword123!" class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  <PasswordInput id="wpadminpw" bind:value={newWpAdminPass} class="mt-1 w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
                 </div>
                 <div class="md:col-span-2">
                   <label for="wpemail" class="block text-xs font-medium">WP Admin Email</label>

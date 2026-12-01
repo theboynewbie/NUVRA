@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from '../api';
+  import PasswordInput from './PasswordInput.svelte';
 
   interface Props {
     serverInfo: any;
@@ -348,7 +349,7 @@
           <input type="email" placeholder="email@example.com" bind:value={uEmail} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="First Name" bind:value={uFirst} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="Last Name" bind:value={uLast} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="password" placeholder="Password" bind:value={uPassword} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={uPassword} ariaLabel="User Password" class="rounded border border-slate-300 px-3 py-2 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
           <select bind:value={uRole} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
             <option value="admin">Admin</option>
             <option value="site_manager">Site Manager</option>
@@ -607,7 +608,7 @@
           <input type="text" placeholder="Host" bind:value={dbsHost} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="number" placeholder="Port" bind:value={dbsPort} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="Master User" bind:value={dbsUser} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="password" placeholder="Password" bind:value={dbsPass} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={dbsPass} ariaLabel="Database Master Password" class="rounded border border-slate-300 px-2.5 py-1.5 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
         </div>
         <button type="button" onclick={addDbServer} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add External DB Server</button>
         {#each dbServers as ds}

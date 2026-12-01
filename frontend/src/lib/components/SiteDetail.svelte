@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, getToken } from '../api';
+  import PasswordInput from './PasswordInput.svelte';
 
   interface Props {
     site: any;
@@ -646,7 +647,7 @@
         <div class="mt-3 grid gap-3 md:grid-cols-4">
           <input type="text" placeholder="Database name" bind:value={newDbName} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="DB username" bind:value={newDbUser} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="password" placeholder="DB password" bind:value={newDbPass} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={newDbPass} ariaLabel="Database Password" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <button type="button" onclick={createDb} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Create Database</button>
         </div>
       </div>
@@ -681,7 +682,7 @@
               {#if addDbUserTarget === db.id}
                 <div class="mt-3 grid gap-2 border-t border-slate-200 pt-3 dark:border-slate-800 md:grid-cols-4">
                   <input type="text" placeholder="Username" bind:value={extraDbUsername} class="rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
-                  <input type="password" placeholder="Password" bind:value={extraDbPassword} class="rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                  <PasswordInput bind:value={extraDbPassword} ariaLabel="Database User Password" class="w-full rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
                   <select bind:value={extraDbPriv} class="rounded border border-slate-300 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
                     <option value="read_write">Read / Write</option>
                     <option value="read_only">Read Only</option>
@@ -733,7 +734,7 @@
       </label>
       <div class="grid gap-3 md:grid-cols-2">
         <input type="text" placeholder="Basic Auth Username" bind:value={secBasicUser} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-        <input type="password" placeholder="New Basic Auth Password" bind:value={secBasicPass} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <PasswordInput bind:value={secBasicPass} ariaLabel="Basic Auth Password" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
       </div>
       <div class="grid gap-4 md:grid-cols-2">
         <div>
@@ -755,7 +756,7 @@
         <h2 class="text-base font-semibold">SSH Users</h2>
         <div class="flex gap-2">
           <input type="text" placeholder="Username" bind:value={newSshUser} class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="password" placeholder="Password" bind:value={newSshPass} class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={newSshPass} ariaLabel="SSH User Password" class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <button type="button" onclick={addSshUser} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add</button>
         </div>
         {#each sshUsers as u}
@@ -779,7 +780,7 @@
         <h2 class="text-base font-semibold">FTP Users</h2>
         <div class="grid grid-cols-3 gap-2">
           <input type="text" placeholder="Username" bind:value={newFtpUser} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="password" placeholder="Password" bind:value={newFtpPass} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={newFtpPass} ariaLabel="FTP User Password" class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="/subdir" bind:value={newFtpDir} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
         </div>
         <button type="button" onclick={addFtpUser} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add FTP User</button>
