@@ -134,7 +134,7 @@ impl Default for PhpSettings {
             post_max_size: "64M".to_string(),
             upload_max_filesize: "64M".to_string(),
             additional_ini: String::new(),
-            fpm_settings: "pm = dynamic\npm.max_children = 10".to_string(),
+            fpm_settings: "pm = dynamic\npm.max_children = 10\npm.start_servers = 2\npm.min_spare_servers = 1\npm.max_spare_servers = 3".to_string(),
         }
     }
 }

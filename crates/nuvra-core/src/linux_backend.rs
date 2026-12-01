@@ -77,7 +77,7 @@ impl LinuxSystemBackend {
         if Path::new(&preferred_dir).exists() {
             return preferred.to_string();
         }
-        for ver in ["8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
+        for ver in ["8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
             if Path::new(&format!("/etc/php/{}/fpm/pool.d", ver)).exists() {
                 return ver.to_string();
             }
@@ -267,6 +267,7 @@ impl SystemBackend for LinuxSystemBackend {
     fn get_services_status(&self) -> Vec<ServiceStatus> {
         let candidates = [
             ("nginx", "NGINX Web Server"),
+            ("php8.5-fpm", "PHP 8.5 FPM"),
             ("php8.4-fpm", "PHP 8.4 FPM"),
             ("php8.3-fpm", "PHP 8.3 FPM"),
             ("php8.2-fpm", "PHP 8.2 FPM"),

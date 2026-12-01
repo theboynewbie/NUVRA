@@ -24,29 +24,29 @@ fi
 
 mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
 
-# Build from source if release binaries are not pre-built
-if [[ ! -f "./target/release/nuvra-server" ]]; then
+# Build from source whenever Cargo.toml is present so upgrades always compile latest code
+if [[ -f "./Cargo.toml" ]]; then
   if ! command -v cargo &>/dev/null; then
     curl https://sh.rustup.rs -sSf | sh -s -- -y
     export PATH="/root/.cargo/bin:${PATH}"
   fi
   if [[ -d "./frontend" ]]; then
-    if ! command -v npm &>/dev/null; then
-      apt-get install -y nodejs npm
-    fi
     (cd frontend && npm install && npm run build)
   fi
   cargo build --release --workspace
 fi
+
+# Stop running services before replacing binaries
+systemctl stop nuvra-server nuvra-agent 2>/dev/null || true
 
 install -m 0755 ./target/release/nuvra-server /usr/local/bin/nuvra-server
 install -m 0755 ./target/release/nuvra-agent /usr/local/bin/nuvra-agent
 install -m 0755 ./target/release/nuvractl /usr/local/bin/nuvractl
 
 # Enable core LEMP services
-systemctl enable --now mariadb nginx redis-server
+systemctl enable --now mariadb nginx redis-server || true
 for fpm in /lib/systemd/system/php*-fpm.service; do
-  [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")"
+  [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")" || true
 done
 
 cat <<'EOF' > /etc/systemd/system/nuvra-agent.service

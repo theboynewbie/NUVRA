@@ -48,7 +48,7 @@
           post_max_size: '64M',
           upload_max_filesize: '64M',
           additional_ini: '',
-          fpm_settings: 'pm = dynamic\npm.max_children = 10',
+          fpm_settings: 'pm = dynamic\npm.max_children = 10\npm.start_servers = 2\npm.min_spare_servers = 1\npm.max_spare_servers = 3',
         }
   );
 

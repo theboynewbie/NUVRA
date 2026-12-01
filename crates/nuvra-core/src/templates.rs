@@ -163,6 +163,16 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
 }
 
 pub fn render_php_fpm_pool(site_user: &str, php: &PhpSettings) -> String {
+    let mut fpm = php.fpm_settings.trim().to_string();
+    if fpm.contains("pm = dynamic") && !fpm.contains("pm.min_spare_servers") {
+        if !fpm.contains("pm.start_servers") {
+            fpm.push_str("\npm.start_servers = 2");
+        }
+        fpm.push_str("\npm.min_spare_servers = 1");
+        if !fpm.contains("pm.max_spare_servers") {
+            fpm.push_str("\npm.max_spare_servers = 3");
+        }
+    }
     format!(
         r#"[{site_user}]
 user = {site_user}
@@ -182,7 +192,7 @@ php_admin_value[upload_max_filesize] = {up_sz}
 "#,
         site_user = site_user,
         ver = php.version,
-        fpm = php.fpm_settings,
+        fpm = fpm,
         mem = php.memory_limit,
         exec_t = php.max_execution_time,
         input_t = php.max_input_time,
