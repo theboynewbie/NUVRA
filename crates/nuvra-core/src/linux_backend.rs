@@ -85,6 +85,19 @@ impl LinuxSystemBackend {
         preferred.to_string()
     }
 
+    fn ensure_linux_user(site_user: &str) -> BackendResult<()> {
+        if Self::run_cmd("id", &["-u", site_user]).is_ok() {
+            return Ok(());
+        }
+        let bin = if Path::new("/usr/sbin/useradd").exists() {
+            "/usr/sbin/useradd"
+        } else {
+            "useradd"
+        };
+        Self::run_cmd(bin, &["-m", "-s", "/bin/bash", "-U", site_user])?;
+        Ok(())
+    }
+
     fn chown_site(site_user: &str) {
         let owner = format!("{}:{}", site_user, site_user);
         let home = format!("/home/{}", site_user);
@@ -111,7 +124,7 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn init_site_filesystem(&self, site: &Site) -> BackendResult<()> {
-        let _ = Self::run_cmd("useradd", &["-m", "-s", "/bin/bash", &site.site_user]);
+        Self::ensure_linux_user(&site.site_user)?;
         let htdocs = Self::site_htdocs(site);
         fs::create_dir_all(&htdocs)?;
         fs::create_dir_all(format!("/home/{}/logs/nginx", site.site_user))?;
@@ -167,13 +180,20 @@ impl SystemBackend for LinuxSystemBackend {
         }
         let vhost = format!("/etc/nginx/sites-enabled/{}.conf", site.domain);
         let _ = fs::remove_file(vhost);
-        if let Some(php) = &site.php_settings {
-            let ver = Self::detect_php_version(&php.version);
-            let _ = fs::remove_file(format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user));
-            let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)]);
+        for ver in ["8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
+            let pool_file = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
+            if Path::new(&pool_file).exists() {
+                let _ = fs::remove_file(&pool_file);
+                let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)]);
+            }
         }
         let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
-        let _ = Self::run_cmd("userdel", &["-r", &site.site_user]);
+        let userdel_bin = if Path::new("/usr/sbin/userdel").exists() {
+            "/usr/sbin/userdel"
+        } else {
+            "userdel"
+        };
+        let _ = Self::run_cmd(userdel_bin, &["-r", &site.site_user]);
         Ok(())
     }
 
@@ -202,6 +222,7 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn write_php_pool(&self, site: &Site) -> BackendResult<()> {
         if let Some(php) = &site.php_settings {
+            Self::ensure_linux_user(&site.site_user)?;
             let ver = Self::detect_php_version(&php.version);
             let mut adjusted = php.clone();
             adjusted.version = ver.clone();
