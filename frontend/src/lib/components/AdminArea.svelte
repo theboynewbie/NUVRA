@@ -331,7 +331,7 @@
         aria-selected={active === s.id}
         onclick={() => (active = s.id)}
         class="rounded-md px-3 py-1.5 text-sm font-medium transition {active === s.id
-          ? 'bg-sky-600 text-white'
+          ? 'bg-teal-700 text-white'
           : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"
       >
         {s.label}
@@ -342,7 +342,7 @@
   <!-- Users RBAC -->
   {#if active === 'users'}
     <div class="space-y-4">
-      <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Add Panel User</h2>
         <div class="mt-3 grid gap-2 md:grid-cols-4">
           <input type="text" placeholder="Username" bind:value={uUsername} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
@@ -356,11 +356,11 @@
             <option value="user">User</option>
           </select>
           <input type="text" placeholder="Timezone (UTC)" bind:value={uTimezone} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={createUser} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Create User</button>
+          <button type="button" onclick={createUser} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Create User</button>
         </div>
       </div>
 
-      <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <div class="overflow-x-auto rounded-lg border border-[#E2E8E9] bg-white dark:border-slate-800 dark:bg-[#11191D]">
         <table class="w-full text-left text-sm">
           <thead>
             <tr class="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800">
@@ -392,7 +392,7 @@
 
   <!-- Events -->
   {:else if active === 'events'}
-    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <div class="flex items-center justify-between gap-2">
         <h2 class="text-base font-semibold">Audit Events</h2>
         <input type="text" placeholder="Filter by action, user, target..." bind:value={eventFilter} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
@@ -426,7 +426,7 @@
   <!-- Instance -->
   {:else if active === 'instance'}
     <div class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <div>
           <h2 class="text-base font-semibold">{serverInfo?.hostname || 'Server'}</h2>
           <p class="text-xs text-slate-500">
@@ -438,7 +438,7 @@
 
       <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
         {#each services as svc}
-          <div class="flex items-center justify-between rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div class="flex items-center justify-between rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
             <div>
               <div class="font-semibold text-sm">{svc.display_name}</div>
               <div class="text-xs text-slate-500">v{svc.version} — {svc.status}</div>
@@ -452,7 +452,7 @@
   <!-- Backups -->
   {:else if active === 'backups'}
     <div class="space-y-4">
-      <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-4 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex items-center justify-between">
           <h2 class="text-base font-semibold">Remote Automated Backups (rclone)</h2>
           <button type="button" onclick={runBackupNow} class="rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700">Run Backup Now</button>
@@ -491,10 +491,10 @@
             <textarea id="bexcl" rows="2" bind:value={backupExcludesText} class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
           </div>
         </div>
-        <button type="button" onclick={saveBackupCfg} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Save Backup Config</button>
+        <button type="button" onclick={saveBackupCfg} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Backup Config</button>
       </div>
 
-      <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h3 class="text-sm font-semibold">Backup History</h3>
         {#if backupRuns.length === 0}
           <p class="mt-2 text-xs text-slate-500">No backup runs recorded yet.</p>
@@ -514,7 +514,7 @@
   <!-- Security (UFW + Panel Basic Auth) -->
   {:else if active === 'security'}
     <div class="space-y-4">
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Firewall (UFW Inbound Rules)</h2>
         <div class="grid gap-2 md:grid-cols-5">
           <input type="text" placeholder="Port / Range (e.g. 8080)" bind:value={fwPort} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
@@ -528,7 +528,7 @@
             <option value="cloudflare">Cloudflare IPs</option>
           </select>
           <input type="text" placeholder="Description" bind:value={fwDesc} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={addFwRule} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Add Rule</button>
+          <button type="button" onclick={addFwRule} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Add Rule</button>
         </div>
         {#if fwSourceType === 'custom_ip'}
           <input type="text" placeholder="IP or CIDR (e.g. 203.0.113.10/32)" bind:value={fwSourceVal} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
@@ -560,14 +560,14 @@
         </table>
       </div>
 
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">NUVRA Panel Basic Authentication</h2>
         <div class="flex flex-wrap items-center gap-3">
           <label class="flex items-center gap-2 text-sm">
             <input type="checkbox" bind:checked={settings.panel_basic_auth_enabled} /> Enable Basic Auth in front of NUVRA
           </label>
           <input type="text" placeholder="Username" bind:value={settings.panel_basic_auth_user} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={saveSettings} class="rounded bg-sky-600 px-4 py-1.5 text-sm text-white">Save</button>
+          <button type="button" onclick={saveSettings} class="rounded bg-teal-700 px-4 py-1.5 text-sm text-white">Save</button>
         </div>
       </div>
     </div>
@@ -575,7 +575,7 @@
   <!-- Settings & DB Servers -->
   {:else if active === 'settings'}
     <div class="space-y-4">
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Panel Domain & General Settings</h2>
         <div class="grid gap-3 md:grid-cols-3">
           <div>
@@ -597,10 +597,10 @@
         <label class="flex items-center gap-2 text-sm">
           <input type="checkbox" bind:checked={settings.custom_domain_ssl} /> Auto-issue Let's Encrypt SSL for Custom Domain
         </label>
-        <button type="button" onclick={saveSettings} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Save Settings</button>
+        <button type="button" onclick={saveSettings} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Settings</button>
       </div>
 
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Database Servers (Local & External RDS)</h2>
         <div class="grid gap-2 md:grid-cols-6">
           <input type="text" placeholder="Name" bind:value={dbsName} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
@@ -610,7 +610,7 @@
           <input type="text" placeholder="Master User" bind:value={dbsUser} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <PasswordInput bind:value={dbsPass} ariaLabel="Database Master Password" class="rounded border border-slate-300 px-2.5 py-1.5 text-sm w-full dark:border-slate-700 dark:bg-slate-800" />
         </div>
-        <button type="button" onclick={addDbServer} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add External DB Server</button>
+        <button type="button" onclick={addDbServer} class="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Add External DB Server</button>
         {#each dbServers as ds}
           <div class="flex items-center justify-between rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
             <span><strong>{ds.name}</strong> ({ds.engine}) — {ds.host}:{ds.port} {ds.is_local ? '[Local]' : '[External]'}</span>
@@ -625,7 +625,7 @@
   <!-- Cloud & Cloudflare -->
   {:else if active === 'cloud'}
     <div class="grid gap-4 md:grid-cols-2">
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex items-center justify-between">
           <h2 class="text-base font-semibold">Cloudflare Integration</h2>
           <button type="button" onclick={syncCloudflare} class="rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">Sync Cloudflare IPs</button>
@@ -637,7 +637,7 @@
         </div>
       </div>
 
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Cloud Provider Features</h2>
         <select bind:value={cloudCfg.provider} class="w-full rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
           <option value="none">Generic VPS / Bare Metal</option>
@@ -652,7 +652,7 @@
           <input type="checkbox" bind:checked={cloudCfg.snapshots_enabled} /> Enable Automated Cloud Snapshots
         </label>
         <div class="flex gap-2">
-          <button type="button" onclick={saveCloud} class="rounded bg-sky-600 px-4 py-2 text-sm text-white">Save Provider</button>
+          <button type="button" onclick={saveCloud} class="rounded bg-teal-700 px-4 py-2 text-sm text-white">Save Provider</button>
           <button type="button" onclick={triggerSnapshot} class="rounded border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">Create Snapshot Now</button>
         </div>
       </div>

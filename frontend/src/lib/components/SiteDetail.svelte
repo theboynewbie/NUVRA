@@ -506,7 +506,7 @@
 <div class="space-y-4">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <button type="button" onclick={onBack} class="text-sm font-medium text-sky-600 hover:underline dark:text-sky-400">
+      <button type="button" onclick={onBack} class="text-sm font-medium text-teal-700 hover:underline dark:text-teal-400">
         Back to Sites
       </button>
       <h1 class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{site.domain}</h1>
@@ -525,7 +525,7 @@
         aria-selected={activeTab === t.id}
         onclick={() => (activeTab = t.id)}
         class="rounded-md px-3 py-1.5 text-sm font-medium transition {activeTab === t.id
-          ? 'bg-sky-600 text-white'
+          ? 'bg-teal-700 text-white'
           : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"
       >
         {t.label}
@@ -535,7 +535,7 @@
 
   <!-- Tab 1: Vhost -->
   {#if activeTab === 'vhost'}
-    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <div class="flex items-center justify-between">
         <h2 class="text-base font-semibold">NGINX Virtual Host Configuration</h2>
         <label class="flex items-center gap-2 text-sm">
@@ -551,7 +551,7 @@
         type="button"
         disabled={busy}
         onclick={saveVhost}
-        class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+        class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50"
       >
         {busy ? 'Validating & Reloading...' : 'Save & Reload NGINX'}
       </button>
@@ -559,7 +559,7 @@
 
   <!-- Tab 2: Settings -->
   {:else if activeTab === 'settings'}
-    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-4 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <h2 class="text-base font-semibold">Domain & Runtime Settings</h2>
       <div class="grid gap-4 md:grid-cols-2">
         <div>
@@ -634,7 +634,7 @@
         </div>
       {/if}
 
-      <button type="button" onclick={saveSettings} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">
+      <button type="button" onclick={saveSettings} class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">
         Save Settings
       </button>
     </div>
@@ -642,13 +642,13 @@
   <!-- Tab 3: Databases -->
   {:else if activeTab === 'databases'}
     <div class="space-y-4">
-      <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">Add Database</h2>
         <div class="mt-3 grid gap-3 md:grid-cols-4">
           <input type="text" placeholder="Database name" bind:value={newDbName} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="DB username" bind:value={newDbUser} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <PasswordInput bind:value={newDbPass} ariaLabel="Database Password" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={createDb} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Create Database</button>
+          <button type="button" onclick={createDb} class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Create Database</button>
         </div>
       </div>
 
@@ -659,7 +659,7 @@
       {:else}
         <div class="space-y-3">
           {#each databases as db}
-            <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span class="font-semibold text-slate-900 dark:text-white">{db.name}</span>
@@ -687,7 +687,7 @@
                     <option value="read_write">Read / Write</option>
                     <option value="read_only">Read Only</option>
                   </select>
-                  <button type="button" onclick={() => addDbUser(db.id)} class="rounded bg-sky-600 px-3 py-1.5 text-xs text-white">Save User</button>
+                  <button type="button" onclick={() => addDbUser(db.id)} class="rounded bg-teal-700 px-3 py-1.5 text-xs text-white">Save User</button>
                 </div>
               {/if}
             </div>
@@ -699,7 +699,7 @@
   <!-- Tab 4: SSL/TLS -->
   {:else if activeTab === 'ssl'}
     <div class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <div>
           <h2 class="text-base font-semibold">SSL/TLS Certificates</h2>
           <p class="text-xs text-slate-500">Issue free Let's Encrypt certificates or import custom PEM certificates.</p>
@@ -710,24 +710,24 @@
       </div>
 
       {#each certs as c}
-        <div class="rounded-lg border border-slate-200 bg-white p-4 text-sm dark:border-slate-800 dark:bg-slate-900">
+        <div class="rounded-lg border border-[#E2E8E9] bg-white p-4 text-sm dark:border-slate-800 dark:bg-[#11191D]">
           <div class="font-semibold">{c.issuer}</div>
           <div class="mt-1 text-xs text-slate-500">Valid: {c.valid_from} to {c.valid_until} | SANs: {(c.sans || []).join(', ')}</div>
         </div>
       {/each}
 
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h3 class="text-sm font-semibold">Import Custom Certificate</h3>
         <textarea rows="3" placeholder="-----BEGIN CERTIFICATE-----" bind:value={importCert} class="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
         <textarea rows="3" placeholder="-----BEGIN PRIVATE KEY-----" bind:value={importKey} class="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
         <textarea rows="2" placeholder="Certificate Chain (optional)" bind:value={importChain} class="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
-        <button type="button" onclick={importCustomSsl} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Import Certificate</button>
+        <button type="button" onclick={importCustomSsl} class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Import Certificate</button>
       </div>
     </div>
 
   <!-- Tab 5: Security -->
   {:else if activeTab === 'security'}
-    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-4 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <h2 class="text-base font-semibold">Site Security Controls</h2>
       <label class="flex items-center gap-2 text-sm font-medium">
         <input type="checkbox" bind:checked={secBasicEnabled} /> Enable NGINX Basic Authentication
@@ -746,44 +746,44 @@
           <textarea id="botblk" rows="4" bind:value={botBlockText} placeholder="BadBot" class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
         </div>
       </div>
-      <button type="button" onclick={saveSecurity} class="rounded-md bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Save Security Settings</button>
+      <button type="button" onclick={saveSecurity} class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Save Security Settings</button>
     </div>
 
   <!-- Tab 6: SSH / FTP -->
   {:else if activeTab === 'ssh'}
     <div class="grid gap-4 md:grid-cols-2">
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">SSH Users</h2>
         <div class="flex gap-2">
           <input type="text" placeholder="Username" bind:value={newSshUser} class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <PasswordInput bind:value={newSshPass} ariaLabel="SSH User Password" class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={addSshUser} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add</button>
+          <button type="button" onclick={addSshUser} class="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Add</button>
         </div>
         {#each sshUsers as u}
           <div class="rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
             <div class="flex items-center justify-between">
               <span class="font-semibold">{u.username}</span>
-              <button type="button" onclick={() => (keyTargetSshId = keyTargetSshId === u.id ? '' : u.id)} class="text-sky-600 hover:underline">+ SSH Key ({u.public_keys?.length || 0})</button>
+              <button type="button" onclick={() => (keyTargetSshId = keyTargetSshId === u.id ? '' : u.id)} class="text-teal-700 hover:underline">+ SSH Key ({u.public_keys?.length || 0})</button>
             </div>
             <div class="text-slate-500">{u.home_dir}</div>
             {#if keyTargetSshId === u.id}
               <div class="mt-2 flex gap-2">
                 <input type="text" placeholder="ssh-ed25519 AAAA..." bind:value={newSshKey} class="w-full rounded border border-slate-300 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
-                <button type="button" onclick={() => addSshKey(u.id)} class="rounded bg-sky-600 px-2 py-1 text-white">Save</button>
+                <button type="button" onclick={() => addSshKey(u.id)} class="rounded bg-teal-700 px-2 py-1 text-white">Save</button>
               </div>
             {/if}
           </div>
         {/each}
       </div>
 
-      <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">FTP Users</h2>
         <div class="grid grid-cols-3 gap-2">
           <input type="text" placeholder="Username" bind:value={newFtpUser} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <PasswordInput bind:value={newFtpPass} ariaLabel="FTP User Password" class="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <input type="text" placeholder="/subdir" bind:value={newFtpDir} class="rounded border border-slate-300 px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
         </div>
-        <button type="button" onclick={addFtpUser} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Add FTP User</button>
+        <button type="button" onclick={addFtpUser} class="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Add FTP User</button>
         {#each ftpUsers as f}
           <div class="flex items-center justify-between rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
             <span><strong>{f.username}</strong> ({f.directory})</span>
@@ -794,10 +794,10 @@
 
   <!-- Tab 7: File Manager -->
   {:else if activeTab === 'files'}
-    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2 text-sm">
-          <button type="button" onclick={() => openDir('')} class="font-medium text-sky-600 hover:underline">root</button>
+          <button type="button" onclick={() => openDir('')} class="font-medium text-teal-700 hover:underline">root</button>
           {#if currentDir}
             <span>/ {currentDir}</span>
           {/if}
@@ -807,7 +807,7 @@
           <button type="button" onclick={createFolder} class="rounded border border-slate-300 px-2.5 py-1 text-xs dark:border-slate-700">+ Folder</button>
           <input type="text" placeholder="New file" bind:value={newFileName} class="rounded border border-slate-300 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
           <button type="button" onclick={createEmptyFile} class="rounded border border-slate-300 px-2.5 py-1 text-xs dark:border-slate-700">+ File</button>
-          <label class="rounded bg-sky-600 px-2.5 py-1 text-xs text-white">
+          <label class="rounded bg-teal-700 px-2.5 py-1 text-xs text-white">
             Upload <input type="file" multiple class="hidden" onchange={uploadFiles} />
           </label>
         </div>
@@ -820,7 +820,7 @@
             <button type="button" onclick={() => (editingFile = null)} class="text-slate-500 hover:underline">Close</button>
           </div>
           <textarea rows="14" bind:value={editingFile.content} class="w-full rounded border border-slate-300 bg-slate-950 p-3 font-mono text-xs text-slate-100 dark:border-slate-700"></textarea>
-          <button type="button" onclick={saveEditingFile} class="rounded bg-sky-600 px-4 py-1.5 text-xs font-medium text-white">Save File</button>
+          <button type="button" onclick={saveEditingFile} class="rounded bg-teal-700 px-4 py-1.5 text-xs font-medium text-white">Save File</button>
         </div>
       {:else}
         <div class="overflow-x-auto">
@@ -838,7 +838,7 @@
                 <tr class="border-b border-slate-100 dark:border-slate-800/60">
                   <td class="py-2 font-medium">
                     {#if item.is_dir}
-                      <button type="button" onclick={() => openDir(item.path)} class="text-sky-600 hover:underline dark:text-sky-400">[{item.name}]</button>
+                      <button type="button" onclick={() => openDir(item.path)} class="text-teal-700 hover:underline dark:text-teal-400">[{item.name}]</button>
                     {:else}
                       <button type="button" onclick={() => openFile(item.path)} class="hover:underline">{item.name}</button>
                     {/if}
@@ -847,7 +847,7 @@
                   <td class="py-2 font-mono">{item.permissions}</td>
                   <td class="py-2 text-right space-x-2">
                     {#if !item.is_dir}
-                      <a href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(item.path)}&token=${getToken()}`} class="text-sky-600 hover:underline">Download</a>
+                      <a href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(item.path)}&token=${getToken()}`} class="text-teal-700 hover:underline">Download</a>
                     {/if}
                     <button type="button" onclick={() => compressItem(item.path)} class="text-slate-600 hover:underline dark:text-slate-300">Zip</button>
                     {#if item.name.endsWith('.zip') || item.name.endsWith('.tar.gz')}
@@ -865,7 +865,7 @@
 
   <!-- Tab 8: Cron Jobs -->
   {:else if activeTab === 'crons'}
-    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-4 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <h2 class="text-base font-semibold">Cron Jobs</h2>
       <div class="grid gap-2 md:grid-cols-4">
         <select bind:value={cronPreset} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
@@ -877,7 +877,7 @@
         </select>
         <input type="text" placeholder="Schedule expression" bind:value={cronPreset} class="rounded border border-slate-300 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
         <input type="text" placeholder="Command (e.g. php artisan schedule:run)" bind:value={cronCommand} class="rounded border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-        <button type="button" onclick={addCron} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Add Cron Job</button>
+        <button type="button" onclick={addCron} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Add Cron Job</button>
       </div>
       {#each crons as c}
         <div class="flex items-center justify-between rounded border border-slate-200 p-3 text-sm dark:border-slate-800">
@@ -892,7 +892,7 @@
 
   <!-- Tab 9: Varnish Cache -->
   {:else if activeTab === 'varnish'}
-    <div class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-4 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="text-base font-semibold">Varnish Cache</h2>
         <div class="flex gap-2">
@@ -917,12 +917,12 @@
           <textarea id="vexcl" rows="3" bind:value={varnishExcludesText} class="mt-1 w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
         </div>
       </div>
-      <button type="button" onclick={saveVarnish} class="rounded bg-sky-600 px-4 py-2 text-sm font-medium text-white">Save Varnish Settings</button>
+      <button type="button" onclick={saveVarnish} class="rounded bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Varnish Settings</button>
     </div>
 
   <!-- Tab 10: Logs -->
   {:else if activeTab === 'logs'}
-    <div class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="space-y-3 rounded-lg border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
       <div class="flex flex-wrap items-center gap-2">
         <select bind:value={logType} onchange={() => loadTabData('logs')} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800">
           <option value="nginx_access">NGINX Access Log</option>
@@ -930,7 +930,7 @@
           <option value="php_error">PHP-FPM Error Log</option>
         </select>
         <input type="text" placeholder="Filter log lines..." bind:value={logFilter} class="rounded border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-        <button type="button" onclick={() => loadTabData('logs')} class="rounded bg-sky-600 px-3 py-1.5 text-sm text-white">Refresh</button>
+        <button type="button" onclick={() => loadTabData('logs')} class="rounded bg-teal-700 px-3 py-1.5 text-sm text-white">Refresh</button>
       </div>
       <pre class="max-h-96 overflow-auto rounded bg-slate-950 p-3 font-mono text-xs text-slate-200">{logContent || 'No log entries recorded yet.'}</pre>
     </div>
