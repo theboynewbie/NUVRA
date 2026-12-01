@@ -334,6 +334,16 @@
   const latestMetric = $derived(metrics[metrics.length - 1] || null);
   const cpuSeries = $derived(metrics.map((m) => Number(m.cpu_percent || 0)));
   const ramSeries = $derived(metrics.map((m) => Number(m.ram_percent || 0)));
+  const activeServicesCount = $derived(services.filter((s) => s.status === 'active').length);
+
+  const quickDeployStacks = [
+    { type: 'wordpress', name: 'WordPress', desc: 'Managed WP + PHP-FPM + MySQL' },
+    { type: 'php', name: 'PHP App', desc: 'Laravel, Symfony, or custom PHP' },
+    { type: 'nodejs', name: 'Node.js', desc: 'Express, Next.js, or PM2 daemon' },
+    { type: 'python', name: 'Python', desc: 'Django, FastAPI, or Gunicorn' },
+    { type: 'static_html', name: 'Static HTML', desc: 'Zero-overhead Nginx static host' },
+    { type: 'reverse_proxy', name: 'Reverse Proxy', desc: 'Forward traffic to local ports' },
+  ] as const;
 
   const breadcrumb = $derived.by(() => {
     if (view === 'dashboard') return 'Overview / Server Dashboard';
@@ -350,11 +360,11 @@
   }
 </script>
 
-<div class="min-h-screen bg-[#F5F7F7] text-slate-900 dark:bg-[#0B1114] dark:text-slate-100">
+<div class="min-h-screen bg-[#F4F7F8] text-slate-900 dark:bg-[#0A1014] dark:text-slate-100">
   {#if toast}
     <div
       role="status"
-      class="fixed bottom-4 right-4 z-50 rounded-lg border px-4 py-3 text-sm font-medium text-white shadow-lg {toast.isError
+      class="fixed bottom-5 right-5 z-50 rounded-xl border px-5 py-3.5 text-sm font-medium text-white shadow-xl {toast.isError
         ? 'border-rose-700 bg-rose-600'
         : 'border-teal-800 bg-teal-700'}"
     >
@@ -363,87 +373,89 @@
   {/if}
 
   {#if authChecking}
-    <div class="flex min-h-screen items-center justify-center text-sm text-slate-500">Loading NUVRA...</div>
+    <div class="flex min-h-screen items-center justify-center text-base text-slate-500">Loading NUVRA...</div>
   {:else if !user}
     <main class="flex min-h-screen items-center justify-center p-4">
-      <div class="w-full max-w-md rounded-xl border border-[#E2E8E9] bg-white p-7 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="w-full max-w-md rounded-2xl border border-slate-200/80 bg-white p-8 shadow-lg shadow-slate-900/5 dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2.5">
-            <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-700 text-sm font-bold text-white">N</div>
+          <div class="flex items-center gap-3">
+            <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-teal-500 to-teal-700 text-base font-bold text-white shadow-sm">N</div>
             <div>
-              <h1 class="text-xl font-bold tracking-tight text-slate-900 dark:text-white">NUVRA</h1>
-              <p class="text-xs text-slate-500 dark:text-slate-400">Calm Cloud Server Console</p>
+              <h1 class="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">NUVRA</h1>
+              <p class="text-sm text-slate-500 dark:text-slate-400">Calm Cloud Server Console</p>
             </div>
           </div>
           <button
             type="button"
             onclick={() => (dark = !dark)}
-            class="rounded-md border border-[#E2E8E9] px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            class="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             {dark ? 'Light' : 'Dark'}
           </button>
         </div>
 
-        <form class="mt-6 space-y-4" onsubmit={handleLogin}>
+        <form class="mt-7 space-y-4" onsubmit={handleLogin}>
           <div>
-            <label for="luser" class="block text-xs font-medium text-slate-700 dark:text-slate-300">Username</label>
+            <label for="luser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Username</label>
             <input
               id="luser"
               type="text"
               required
               bind:value={loginUser}
               placeholder="admin"
-              class="mt-1 w-full rounded-lg border border-[#E2E8E9] bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
             />
           </div>
           <div>
-            <label for="lpass" class="block text-xs font-medium text-slate-700 dark:text-slate-300">Password</label>
+            <label for="lpass" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Password</label>
             <PasswordInput
               id="lpass"
               required
               bind:value={loginPass}
-              class="mt-1 w-full rounded-lg border border-[#E2E8E9] bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
             />
           </div>
           {#if requires2fa}
             <div>
-              <label for="ltotp" class="block text-xs font-medium text-slate-700 dark:text-slate-300">2FA Authenticator Code</label>
+              <label for="ltotp" class="block text-sm font-medium text-slate-700 dark:text-slate-300">2FA Authenticator Code</label>
               <input
                 id="ltotp"
                 type="text"
                 required
                 bind:value={loginTotp}
                 placeholder="123456"
-                class="mt-1 w-full rounded-lg border border-[#E2E8E9] bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-900"
+                class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-base dark:border-slate-700 dark:bg-slate-900"
               />
             </div>
           {/if}
           <button
             type="submit"
             disabled={loginBusy}
-            class="w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
+            class="w-full rounded-xl bg-teal-700 px-4 py-3 text-base font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
           >
             {loginBusy ? 'Signing in...' : 'Sign in to NUVRA'}
           </button>
         </form>
-        <p class="mt-5 text-center text-xs text-slate-500">
+        <p class="mt-5 text-center text-sm text-slate-500">
           Default first-run credentials: <code class="font-mono">admin</code> / <code class="font-mono">nuvra1234</code>
         </p>
       </div>
     </main>
   {:else}
     <div class="flex min-h-screen">
-      <!-- Sidebar -->
+      <!-- Obsidian Sidebar -->
       <aside
-        class="fixed inset-y-0 left-0 z-40 flex flex-col border-r border-[#E2E8E9] bg-white transition-all dark:border-slate-800 dark:bg-[#11191D] md:static {sidebarCollapsed
-          ? 'w-16'
-          : 'w-60'} {mobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}"
+        class="fixed inset-y-0 left-0 z-40 flex flex-col border-r border-slate-800/80 bg-[#0C1418] text-slate-200 transition-all md:static {sidebarCollapsed
+          ? 'w-20'
+          : 'w-64'} {mobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}"
       >
-        <div class="flex h-14 items-center justify-between border-b border-[#E2E8E9] px-4 dark:border-slate-800">
-          <div class="flex items-center gap-2.5">
-            <div class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-teal-700 text-xs font-bold text-white">N</div>
+        <div class="flex h-16 items-center justify-between border-b border-slate-800/80 px-4">
+          <div class="flex items-center gap-3">
+            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-teal-400 to-teal-700 text-base font-extrabold text-white shadow-sm">
+              N
+            </div>
             {#if !sidebarCollapsed}
-              <span class="text-base font-bold tracking-tight text-slate-900 dark:text-white">NUVRA</span>
+              <span class="text-lg font-bold tracking-tight text-white">NUVRA</span>
             {/if}
           </div>
           <button
@@ -451,17 +463,19 @@
             aria-label="Toggle sidebar"
             aria-expanded={!sidebarCollapsed}
             onclick={() => (sidebarCollapsed = !sidebarCollapsed)}
-            class="hidden rounded p-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 md:inline-block"
+            class="hidden rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white md:inline-flex"
           >
-            {sidebarCollapsed ? '>>' : '<<'}
+            <svg class="h-4 w-4 transition-transform {sidebarCollapsed ? 'rotate-180' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+            </svg>
           </button>
-          <button type="button" onclick={() => (mobileMenuOpen = false)} class="text-xs text-slate-500 md:hidden">Close</button>
+          <button type="button" onclick={() => (mobileMenuOpen = false)} class="text-sm text-slate-400 hover:text-white md:hidden">Close</button>
         </div>
 
-        <nav class="flex-1 space-y-5 p-3" aria-label="Primary">
+        <nav class="flex-1 space-y-6 p-3.5" aria-label="Primary">
           <div>
             {#if !sidebarCollapsed}
-              <div class="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Overview</div>
+              <div class="px-3 pb-2 text-xs font-semibold uppercase tracking-widest text-slate-500">Overview</div>
             {/if}
             <button
               type="button"
@@ -470,17 +484,25 @@
                 selectedSite = null;
                 mobileMenuOpen = false;
               }}
-              class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition {view === 'dashboard'
-                ? 'border border-teal-200/80 bg-teal-50/90 font-semibold text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/60 dark:text-teal-300'
-                : 'text-slate-600 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/70'}"
+              class="flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium transition {view === 'dashboard'
+                ? 'bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30'
+                : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'}"
             >
-              <span>{sidebarCollapsed ? 'D' : 'Dashboard'}</span>
+              <svg class="h-5 w-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="3" y="3" width="7" height="9" rx="1.5" />
+                <rect x="14" y="3" width="7" height="5" rx="1.5" />
+                <rect x="14" y="12" width="7" height="9" rx="1.5" />
+                <rect x="3" y="16" width="7" height="5" rx="1.5" />
+              </svg>
+              {#if !sidebarCollapsed}
+                <span>Dashboard</span>
+              {/if}
             </button>
           </div>
 
           <div>
             {#if !sidebarCollapsed}
-              <div class="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hosting</div>
+              <div class="px-3 pb-2 text-xs font-semibold uppercase tracking-widest text-slate-500">Hosting</div>
             {/if}
             <button
               type="button"
@@ -489,18 +511,24 @@
                 selectedSite = null;
                 mobileMenuOpen = false;
               }}
-              class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition {view === 'sites'
-                ? 'border border-teal-200/80 bg-teal-50/90 font-semibold text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/60 dark:text-teal-300'
-                : 'text-slate-600 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/70'}"
+              class="flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium transition {view === 'sites'
+                ? 'bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30'
+                : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'}"
             >
-              <span>{sidebarCollapsed ? 'S' : 'Sites'}</span>
+              <svg class="h-5 w-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+              </svg>
+              {#if !sidebarCollapsed}
+                <span>Sites</span>
+              {/if}
             </button>
           </div>
 
           {#if user.role === 'admin'}
             <div>
               {#if !sidebarCollapsed}
-                <div class="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">System</div>
+                <div class="px-3 pb-2 text-xs font-semibold uppercase tracking-widest text-slate-500">System</div>
               {/if}
               <button
                 type="button"
@@ -509,114 +537,252 @@
                   selectedSite = null;
                   mobileMenuOpen = false;
                 }}
-                class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition {view === 'admin'
-                  ? 'border border-teal-200/80 bg-teal-50/90 font-semibold text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/60 dark:text-teal-300'
-                  : 'text-slate-600 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/70'}"
+                class="flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[15px] font-medium transition {view === 'admin'
+                  ? 'bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30'
+                  : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'}"
               >
-                <span>{sidebarCollapsed ? 'A' : 'Admin Area'}</span>
+                <svg class="h-5 w-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z" />
+                </svg>
+                {#if !sidebarCollapsed}
+                  <span>Admin Area</span>
+                {/if}
               </button>
             </div>
           {/if}
         </nav>
+
+        {#if !sidebarCollapsed && serverInfo}
+          <div class="m-3.5 rounded-xl border border-slate-800 bg-slate-900/70 p-3.5">
+            <div class="flex items-center justify-between">
+              <span class="text-sm font-semibold text-white">{serverInfo.hostname}</span>
+              <span class="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400">
+                <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                Online
+              </span>
+            </div>
+            <div class="mt-1 font-mono text-xs text-slate-400">{serverInfo.ip_address}</div>
+          </div>
+        {/if}
       </aside>
 
       <!-- Main content -->
       <div class="flex min-w-0 flex-1 flex-col">
-        <header class="flex h-14 items-center justify-between gap-4 border-b border-[#E2E8E9] bg-white px-4 dark:border-slate-800 dark:bg-[#11191D] md:px-6">
+        <header class="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/85 px-5 backdrop-blur-md dark:border-slate-800 dark:bg-[#0E161A]/85 md:px-8">
           <div class="flex items-center gap-3">
-            <button type="button" onclick={() => (mobileMenuOpen = true)} class="rounded border border-[#E2E8E9] px-2.5 py-1 text-xs dark:border-slate-700 md:hidden">
+            <button type="button" onclick={() => (mobileMenuOpen = true)} class="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium dark:border-slate-700 md:hidden">
               Menu
             </button>
-            <span class="text-xs font-medium text-slate-500 dark:text-slate-400">{breadcrumb}</span>
+            <span class="text-sm font-semibold text-slate-700 dark:text-slate-200">{breadcrumb}</span>
           </div>
 
-          <div class="hidden max-w-sm flex-1 md:block">
-            <input
-              bind:this={quickSearchInput}
-              type="text"
-              placeholder="Search sites... (Ctrl+K)"
-              bind:value={siteSearch}
-              oninput={() => {
-                view = 'sites';
-                selectedSite = null;
-                loadSites();
-              }}
-              class="w-full rounded-lg border border-[#E2E8E9] bg-[#F5F7F7] px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-teal-700 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            />
+          <div class="hidden max-w-md flex-1 md:block">
+            <div class="relative flex items-center">
+              <svg class="pointer-events-none absolute left-3.5 h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path stroke-linecap="round" d="M20 20l-3.5-3.5" />
+              </svg>
+              <input
+                bind:this={quickSearchInput}
+                type="text"
+                placeholder="Search sites..."
+                bind:value={siteSearch}
+                oninput={() => {
+                  view = 'sites';
+                  selectedSite = null;
+                  loadSites();
+                }}
+                class="h-10 w-full rounded-xl border border-slate-200 bg-slate-100/80 pl-10 pr-16 text-sm text-slate-800 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+              <kbd class="pointer-events-none absolute right-2.5 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-400 dark:border-slate-700 dark:bg-slate-800">
+                Ctrl+K
+              </kbd>
+            </div>
           </div>
 
-          <div class="flex items-center gap-3 text-xs">
-            <button type="button" onclick={openProfileModal} class="font-semibold text-slate-700 hover:text-teal-700 hover:underline dark:text-slate-200 dark:hover:text-teal-400">
-              {user.username} ({user.role})
+          <div class="flex items-center gap-2.5 text-sm">
+            <button
+              type="button"
+              onclick={openProfileModal}
+              class="flex items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-1.5 font-medium text-slate-800 transition hover:border-teal-600/40 hover:bg-teal-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:bg-slate-800"
+            >
+              <span class="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-teal-500 to-teal-700 text-xs font-bold text-white uppercase">
+                {user.username.slice(0, 1)}
+              </span>
+              <span class="font-semibold">{user.username}</span>
+              <span class="rounded-md bg-slate-200/70 px-1.5 py-0.5 text-xs text-slate-600 dark:bg-slate-700 dark:text-slate-300">{user.role}</span>
             </button>
-            <button type="button" onclick={openProfileModal} class="font-medium text-teal-700 hover:underline dark:text-teal-400">Profile</button>
-            <button type="button" onclick={open2faSetup} class="font-medium text-teal-700 hover:underline dark:text-teal-400">2FA</button>
-            <button type="button" onclick={() => (dark = !dark)} class="text-slate-600 hover:underline dark:text-slate-300">
+            <button type="button" onclick={openProfileModal} class="hidden rounded-lg px-2.5 py-1.5 font-medium text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-slate-800 sm:inline-block">Profile</button>
+            <button type="button" onclick={open2faSetup} class="rounded-lg px-2.5 py-1.5 font-medium text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-slate-800">2FA</button>
+            <button type="button" onclick={() => (dark = !dark)} class="rounded-lg px-2.5 py-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">
               {dark ? 'Light' : 'Dark'}
             </button>
-            <button type="button" onclick={handleLogout} class="font-medium text-rose-600 hover:underline">Logout</button>
+            <button type="button" onclick={handleLogout} class="rounded-lg px-2.5 py-1.5 font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40">Logout</button>
           </div>
         </header>
 
-        <main class="mx-auto w-full max-w-7xl flex-1 p-4 md:p-6">
+        <main class="mx-auto w-full max-w-[1440px] flex-1 p-5 md:p-7 lg:p-8">
           {#if view === 'dashboard'}
-            <div class="space-y-5">
-              <!-- Server Health Strip -->
-              <div class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E2E8E9] bg-white p-4 dark:border-slate-800 dark:bg-[#11191D]">
-                <div class="space-y-1">
-                  <div class="flex flex-wrap items-center gap-2.5">
-                    <h1 class="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-                      {serverInfo?.hostname || 'Server'}
-                    </h1>
+            <div class="space-y-6">
+              <!-- Luxury Hero Server Banner -->
+              <div class="rounded-2xl bg-gradient-to-br from-[#0B1F24] via-[#0F2D33] to-[#114247] p-6 text-white shadow-lg shadow-slate-900/10 lg:p-7">
+                <div class="flex flex-wrap items-start justify-between gap-5">
+                  <div class="space-y-2">
+                    <div class="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-teal-300">
+                      <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-400"></span>
+                      Server Online
+                    </div>
+                    <div class="flex flex-wrap items-center gap-3">
+                      <h1 class="text-2xl font-bold tracking-tight text-white lg:text-3xl">
+                        {serverInfo?.hostname || 'Server'}
+                      </h1>
+                      {#if serverInfo}
+                        <span class="rounded-lg bg-white/10 px-3 py-1 font-mono text-sm font-medium text-teal-100 ring-1 ring-white/15">
+                          {serverInfo.ip_address}
+                        </span>
+                      {/if}
+                    </div>
                     {#if serverInfo}
-                      <span class="rounded-md bg-[#F5F7F7] px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                        {serverInfo.ip_address}
-                      </span>
-                      <span class="text-xs text-slate-500 dark:text-slate-400">
+                      <p class="text-sm text-slate-300">
                         {serverInfo.os_name} · Uptime {formatUptime(serverInfo.uptime_seconds)} · NUVRA v{serverInfo.nuvra_version}
-                      </span>
+                      </p>
                     {/if}
                   </div>
-                  {#if services.length > 0}
-                    <div class="flex flex-wrap items-center gap-3 pt-1">
-                      {#each services as svc}
-                        <span class="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
-                          <span class="h-1.5 w-1.5 rounded-full {svc.status === 'active' ? 'bg-emerald-500' : 'bg-slate-400'}"></span>
-                          {svc.display_name}
-                        </span>
+
+                  <div class="flex flex-wrap items-center gap-3">
+                    <div class="flex gap-1 rounded-xl bg-white/10 p-1 ring-1 ring-white/15">
+                      {#each ['30m', '3h', '24h', '7d', '30d'] as r}
+                        <button
+                          type="button"
+                          onclick={() => changeRange(r as any)}
+                          class="rounded-lg px-3 py-1.5 text-sm font-medium transition {metricsRange === r
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-200 hover:bg-white/10 hover:text-white'}"
+                        >
+                          {r}
+                        </button>
                       {/each}
                     </div>
-                  {/if}
-                </div>
-
-                <div class="flex flex-wrap items-center gap-2">
-                  <div class="flex gap-1 rounded-lg border border-[#E2E8E9] bg-[#F5F7F7] p-1 dark:border-slate-800 dark:bg-slate-900">
-                    {#each ['30m', '3h', '24h', '7d', '30d'] as r}
+                    {#if user.role !== 'user'}
                       <button
                         type="button"
-                        onclick={() => changeRange(r as any)}
-                        class="rounded-md px-2.5 py-1 text-xs font-medium transition {metricsRange === r
-                          ? 'bg-white text-teal-800 shadow-2xs dark:bg-slate-800 dark:text-teal-300'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
+                        onclick={() => (showAddSite = true)}
+                        class="rounded-xl bg-teal-400 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-md transition hover:bg-teal-300"
                       >
-                        {r}
+                        + Add Site
                       </button>
+                    {/if}
+                  </div>
+                </div>
+
+                {#if services.length > 0}
+                  <div class="mt-5 flex flex-wrap items-center gap-2.5 border-t border-white/10 pt-4">
+                    {#each services as svc}
+                      <span class="inline-flex items-center gap-2 rounded-lg bg-white/10 px-3 py-1.5 text-sm text-slate-100">
+                        <span class="h-2 w-2 rounded-full {svc.status === 'active' ? 'bg-emerald-400' : 'bg-slate-400'}"></span>
+                        {svc.display_name}
+                      </span>
                     {/each}
                   </div>
-                  {#if user.role !== 'user'}
-                    <button
-                      type="button"
-                      onclick={() => (showAddSite = true)}
-                      class="rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-teal-800"
-                    >
-                      + Add Site
-                    </button>
-                  {/if}
+                {/if}
+              </div>
+
+              <!-- 4-Column KPI Stat Cards -->
+              <div class="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
+                <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm font-medium text-slate-500 dark:text-slate-400">CPU Load</span>
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-400">
+                      <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <rect x="6" y="6" width="12" height="12" rx="2" />
+                        <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="mt-3 font-mono text-3xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white">
+                    {latestMetric ? `${latestMetric.cpu_percent.toFixed(1)}%` : '--'}
+                  </div>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                    {latestMetric ? `${serverInfo?.cpu_cores || '-'} cores · Load ${latestMetric.load_1m.toFixed(2)}` : 'Collecting metrics...'}
+                  </p>
+                  <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div class="h-full rounded-full bg-teal-600 transition-all" style={`width: ${Math.max(2, Math.min(100, latestMetric?.cpu_percent || 0)).toFixed(1)}%`}></div>
+                  </div>
+                </div>
+
+                <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Memory Usage</span>
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-50 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-400">
+                      <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <rect x="3" y="7" width="18" height="10" rx="2" />
+                        <path d="M7 11v2M11 11v2M15 11v2M19 11v2" />
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="mt-3 font-mono text-3xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white">
+                    {latestMetric ? `${latestMetric.ram_percent.toFixed(1)}%` : '--'}
+                  </div>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                    {latestMetric ? `${latestMetric.ram_used_mb} / ${latestMetric.ram_total_mb} MB RAM` : 'Collecting metrics...'}
+                  </p>
+                  <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div class="h-full rounded-full bg-cyan-600 transition-all" style={`width: ${Math.max(2, Math.min(100, latestMetric?.ram_percent || 0)).toFixed(1)}%`}></div>
+                  </div>
+                </div>
+
+                <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Disk Storage</span>
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+                      <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <ellipse cx="12" cy="6" rx="8" ry="3" />
+                        <path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" />
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="mt-3 font-mono text-3xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white">
+                    {latestMetric ? `${latestMetric.disk_percent.toFixed(1)}%` : '--'}
+                  </div>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                    {latestMetric ? `${latestMetric.disk_used_gb.toFixed(1)} / ${latestMetric.disk_total_gb.toFixed(1)} GB used` : 'Collecting metrics...'}
+                  </p>
+                  <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div class="h-full rounded-full bg-emerald-600 transition-all" style={`width: ${Math.max(2, Math.min(100, latestMetric?.disk_percent || 0)).toFixed(1)}%`}></div>
+                  </div>
+                </div>
+
+                <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Hosted Sites</span>
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-400">
+                      <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18" />
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="mt-3 font-mono text-3xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white">
+                    {sites.length}
+                  </div>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                    {activeServicesCount}/{services.length} services running
+                  </p>
+                  <button
+                    type="button"
+                    onclick={() => {
+                      view = 'sites';
+                      selectedSite = null;
+                    }}
+                    class="mt-3 inline-flex items-center text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400"
+                  >
+                    Manage Sites →
+                  </button>
                 </div>
               </div>
 
-              <!-- Two Wide Telemetry Cards -->
-              <div class="grid gap-4 lg:grid-cols-2">
+              <!-- Two Wide Telemetry Charts -->
+              <div class="grid gap-6 lg:grid-cols-2">
                 <MetricChart
                   title="CPU & Load Average"
                   currentValue={latestMetric ? `${latestMetric.cpu_percent.toFixed(1)}%` : '--'}
@@ -631,7 +797,7 @@
                   currentValue={latestMetric ? `${latestMetric.ram_percent.toFixed(1)}%` : '--'}
                   subtitle={latestMetric ? `${latestMetric.ram_used_mb} / ${latestMetric.ram_total_mb} MB RAM` : ''}
                   points={ramSeries}
-                  strokeColor="#0D9488"
+                  strokeColor="#0EA5A4"
                   progressPercent={latestMetric ? latestMetric.disk_percent : null}
                   progressLabel={latestMetric
                     ? `${latestMetric.disk_used_gb.toFixed(1)} / ${latestMetric.disk_total_gb.toFixed(1)} GB (${latestMetric.disk_percent.toFixed(1)}%)`
@@ -639,40 +805,64 @@
                 />
               </div>
 
-              <!-- Hosted Sites Overview Table -->
-              <div class="rounded-xl border border-[#E2E8E9] bg-white dark:border-slate-800 dark:bg-[#11191D]">
-                <div class="flex items-center justify-between border-b border-[#E2E8E9] px-5 py-3.5 dark:border-slate-800">
-                  <h2 class="text-sm font-semibold text-slate-900 dark:text-white">Hosted Sites ({sites.length})</h2>
+              <!-- Hosted Sites & Quick Deploy -->
+              <div class="rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                <div class="flex items-center justify-between border-b border-slate-200/80 px-6 py-4 dark:border-slate-800">
+                  <div class="flex items-center gap-3">
+                    <h2 class="text-lg font-semibold text-slate-900 dark:text-white">Hosted Sites</h2>
+                    <span class="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      {sites.length}
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onclick={() => {
                       view = 'sites';
                       selectedSite = null;
                     }}
-                    class="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400"
+                    class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400"
                   >
-                    View All Sites
+                    View All Sites →
                   </button>
                 </div>
                 {#if sites.length === 0}
-                  <div class="p-8 text-center text-sm text-slate-500">
-                    No sites deployed yet. Click <strong class="text-teal-700 dark:text-teal-400">+ Add Site</strong> to deploy WordPress, PHP, Node.js, Python, or Static sites.
+                  <div class="p-6">
+                    <p class="text-base text-slate-600 dark:text-slate-300">
+                      No sites deployed yet. Choose a stack below to launch your first application:
+                    </p>
+                    <div class="mt-4 grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {#each quickDeployStacks as stack}
+                        <button
+                          type="button"
+                          onclick={() => {
+                            if (user.role !== 'user') {
+                              newSiteType = stack.type;
+                              showAddSite = true;
+                            }
+                          }}
+                          class="flex flex-col items-start rounded-xl border border-slate-200/80 bg-slate-50/60 p-4 text-left transition hover:border-teal-600/50 hover:bg-teal-50/40 dark:border-slate-800 dark:bg-slate-900/50 dark:hover:border-teal-500/40 dark:hover:bg-teal-950/30"
+                        >
+                          <span class="text-base font-semibold text-slate-900 dark:text-white">{stack.name}</span>
+                          <span class="mt-1 text-sm text-slate-500 dark:text-slate-400">{stack.desc}</span>
+                        </button>
+                      {/each}
+                    </div>
                   </div>
                 {:else}
                   <div class="overflow-x-auto">
-                    <table class="w-full text-left text-sm">
+                    <table class="w-full text-left text-[15px]">
                       <thead>
-                        <tr class="border-b border-[#E2E8E9] text-xs text-slate-500 dark:border-slate-800">
-                          <th class="px-5 py-2.5 font-medium">Domain</th>
-                          <th class="px-5 py-2.5 font-medium">Stack</th>
-                          <th class="px-5 py-2.5 font-medium">System User</th>
-                          <th class="px-5 py-2.5 text-right font-medium">Action</th>
+                        <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                          <th class="px-6 py-3.5">Domain</th>
+                          <th class="px-6 py-3.5">Stack</th>
+                          <th class="px-6 py-3.5">System User</th>
+                          <th class="px-6 py-3.5 text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody>
                         {#each sites.slice(0, 6) as s}
-                          <tr class="border-b border-slate-100 last:border-b-0 dark:border-slate-800/60">
-                            <td class="px-5 py-3 font-medium">
+                          <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
+                            <td class="px-6 py-4 font-semibold">
                               <button
                                 type="button"
                                 onclick={() => {
@@ -684,22 +874,22 @@
                                 {s.domain}
                               </button>
                             </td>
-                            <td class="px-5 py-3">
-                              <span class="rounded-md bg-[#F5F7F7] px-2 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            <td class="px-6 py-4">
+                              <span class="rounded-lg bg-slate-100 px-2.5 py-1 text-sm font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                                 {s.site_type} · {s.vhost_template}
                               </span>
                             </td>
-                            <td class="px-5 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">{s.site_user}</td>
-                            <td class="px-5 py-3 text-right">
+                            <td class="px-6 py-4 font-mono text-sm text-slate-600 dark:text-slate-300">{s.site_user}</td>
+                            <td class="px-6 py-4 text-right">
                               <button
                                 type="button"
                                 onclick={() => {
                                   selectedSite = s;
                                   view = 'sites';
                                 }}
-                                class="text-xs font-medium text-teal-700 hover:underline dark:text-teal-400"
+                                class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400"
                               >
-                                Manage
+                                Manage →
                               </button>
                             </td>
                           </tr>
