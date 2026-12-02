@@ -1,8 +1,9 @@
 #[cfg(unix)]
 use crate::backend::{
-    fetch_cloudflare_ips_live, fs_compress_paths, fs_copy_path, fs_delete_path, fs_extract_archive,
-    fs_list_files, fs_mkdir, fs_read_file, fs_read_log, fs_rename_path, fs_write_file,
-    write_starter_files, BackendError, BackendResult, LocalSandboxBackend, SystemBackend,
+    fetch_cloudflare_ips_live, fs_chmod_path, fs_compress_paths, fs_copy_path, fs_delete_path,
+    fs_extract_archive, fs_list_files, fs_mkdir, fs_read_file, fs_read_file_bytes, fs_read_log,
+    fs_rename_path, fs_write_file, write_starter_files, BackendError, BackendResult,
+    LocalSandboxBackend, SystemBackend,
 };
 #[cfg(unix)]
 use crate::models::{
@@ -12,7 +13,7 @@ use crate::models::{
 #[cfg(unix)]
 use crate::templates::{render_php_fpm_pool, render_varnish_vcl};
 #[cfg(unix)]
-use crate::validation::validate_db_name;
+use crate::validation::{validate_db_name, validate_username};
 #[cfg(unix)]
 use crate::wordpress;
 #[cfg(unix)]
