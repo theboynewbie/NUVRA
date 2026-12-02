@@ -524,11 +524,37 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)> {
-        let _ = Self::run_cmd(
-            "rclone",
-            &["sync", "/home", &format!("{:?}:nuvra-backups", config.provider)],
-        )?;
-        Ok((0, "rclone backup completed".to_string()))
+        crate::backup::run_full_backup(config, &[], &[])
+    }
+
+    fn test_backup_destination(&self, config: &BackupConfig, target: &str) -> BackendResult<String> {
+        crate::backup::test_backup_destination(config, target)
+    }
+
+    fn run_full_backup(
+        &self,
+        config: &BackupConfig,
+        sites: &[Site],
+        db_records: &[crate::models::Database],
+    ) -> BackendResult<(u64, String)> {
+        crate::backup::run_full_backup(config, sites, db_records)
+    }
+
+    fn list_backup_snapshots(
+        &self,
+        config: &BackupConfig,
+    ) -> BackendResult<Vec<crate::models::BackupSnapshotInfo>> {
+        crate::backup::list_backup_snapshots(config)
+    }
+
+    fn restore_backup_snapshot(
+        &self,
+        config: &BackupConfig,
+        source: &str,
+        snapshot_name: &str,
+        target_domain: Option<&str>,
+    ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
+        crate::backup::restore_backup_snapshot(self, config, source, snapshot_name, target_domain)
     }
 
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {

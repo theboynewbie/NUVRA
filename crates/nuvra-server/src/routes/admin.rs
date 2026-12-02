@@ -1,12 +1,15 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
+    response::Html,
     Json,
 };
 use chrono::Utc;
 use nuvra_core::models::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 use crate::auth::{require_admin, AuthUser};
@@ -156,7 +159,37 @@ pub async fn reboot_instance(State(state): State<AppState>, auth: AuthUser) -> A
     Ok(Json(json!({ "message": msg })))
 }
 
-// --- Backups (rclone) ---
+// --- Backups (rclone FTP / SFTP / Google Drive + Restore) ---
+static BACKUP_PROGRESS: OnceLock<Mutex<(bool, u8, String)>> = OnceLock::new();
+static GDRIVE_OAUTH_STATES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn set_backup_progress(running: bool, percent: u8, msg: &str) {
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new())));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (running, percent, msg.to_string());
+    }
+}
+
+#[derive(Serialize)]
+pub struct BackupProgressResp {
+    pub running: bool,
+    pub percent: u8,
+    pub message: String,
+}
+
+pub async fn get_backup_progress(_auth: AuthUser) -> Json<BackupProgressResp> {
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new())));
+    let (running, percent, message) = lock
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or((false, 0, String::new()));
+    Json(BackupProgressResp {
+        running,
+        percent,
+        message,
+    })
+}
+
 pub async fn get_backup_config(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupConfig> {
     require_admin(&auth)?;
     Ok(Json(state.db.get_kv::<BackupConfig>("backup_config").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
@@ -170,8 +203,33 @@ pub async fn update_backup_config(
     require_admin(&auth)?;
     cfg.updated_at = Utc::now().to_rfc3339();
     state.db.set_kv("backup_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.config", "backup_config", &format!("Updated backup schedule ({:?})", cfg.provider), &auth.ip);
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.config", "backup_config", "Updated backup configuration", &auth.ip);
     Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+pub struct TestBackupReq {
+    pub target: String,
+    pub config: Option<BackupConfig>,
+}
+
+pub async fn test_backup_destination(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<TestBackupReq>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let cfg = match req.config {
+        Some(c) => c,
+        None => state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default(),
+    };
+    let backend = state.backend.clone();
+    let target = req.target.clone();
+    let msg = tokio::task::spawn_blocking(move || backend.test_backup_destination(&cfg, &target))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "message": msg })))
 }
 
 pub async fn list_backup_runs(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<BackupRun>> {
@@ -179,26 +237,276 @@ pub async fn list_backup_runs(State(state): State<AppState>, auth: AuthUser) -> 
     Ok(Json(state.db.list_backup_runs().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
 }
 
+pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, String> {
+    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let sites = state.db.list_sites().map_err(|e| e.to_string())?;
+    let mut db_records = Vec::new();
+    for s in &sites {
+        if let Ok(mut dbs) = state.db.list_site_databases(&s.id) {
+            db_records.append(&mut dbs);
+        }
+    }
+
+    let mut dests = Vec::new();
+    if cfg.ftp_enabled {
+        dests.push(cfg.ftp_protocol.to_uppercase());
+    }
+    if cfg.gdrive_enabled {
+        dests.push("Google Drive".to_string());
+    }
+    let provider_label = if dests.is_empty() {
+        format!("{:?}", cfg.provider)
+    } else {
+        dests.join(" + ")
+    };
+
+    let started = Utc::now().to_rfc3339();
+    set_backup_progress(true, 15, &format!("Archiving {} site(s) & databases...", sites.len()));
+    let backend = state.backend.clone();
+    let cfg_clone = cfg.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        backend.run_full_backup(&cfg_clone, &sites, &db_records)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    match res {
+        Ok((size_bytes, message)) => {
+            set_backup_progress(false, 100, &message);
+            let run = BackupRun {
+                id: Uuid::new_v4().to_string(),
+                provider: provider_label,
+                status: "success".to_string(),
+                size_bytes,
+                message,
+                started_at: started,
+                finished_at: Utc::now().to_rfc3339(),
+            };
+            let _ = state.db.insert_backup_run(&run);
+            Ok(run)
+        }
+        Err(e) => {
+            let err_msg = e.to_string();
+            set_backup_progress(false, 0, &err_msg);
+            let run = BackupRun {
+                id: Uuid::new_v4().to_string(),
+                provider: provider_label,
+                status: "failed".to_string(),
+                size_bytes: 0,
+                message: err_msg.clone(),
+                started_at: started,
+                finished_at: Utc::now().to_rfc3339(),
+            };
+            let _ = state.db.insert_backup_run(&run);
+            Err(err_msg)
+        }
+    }
+}
+
 pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupRun> {
     require_admin(&auth)?;
-    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
-    let started = Utc::now().to_rfc3339();
-    let (size_bytes, message) = state
-        .backend
-        .run_backup(&cfg)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let run = BackupRun {
-        id: Uuid::new_v4().to_string(),
-        provider: format!("{:?}", cfg.provider),
-        status: "success".to_string(),
-        size_bytes,
-        message,
-        started_at: started,
-        finished_at: Utc::now().to_rfc3339(),
-    };
-    let _ = state.db.insert_backup_run(&run);
+    let run = execute_full_backup_job(&state)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.run", &run.provider, &run.message, &auth.ip);
     Ok(Json(run))
+}
+
+pub async fn list_backup_snapshots(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<BackupSnapshotInfo>> {
+    require_admin(&auth)?;
+    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let backend = state.backend.clone();
+    let list = tokio::task::spawn_blocking(move || backend.list_backup_snapshots(&cfg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+pub struct RestoreBackupReq {
+    pub source: String,
+    pub snapshot_name: String,
+    pub target_domain: Option<String>,
+}
+
+pub async fn restore_backup_snapshot(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<RestoreBackupReq>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    set_backup_progress(true, 20, &format!("Downloading & restoring {}...", req.snapshot_name));
+
+    let backend = state.backend.clone();
+    let source = req.source.clone();
+    let snapshot_name = req.snapshot_name.clone();
+    let target_domain = req.target_domain.clone();
+    let restored = tokio::task::spawn_blocking(move || {
+        backend.restore_backup_snapshot(&cfg, &source, &snapshot_name, target_domain.as_deref())
+    })
+    .await
+    .map_err(|e| {
+        set_backup_progress(false, 0, &e.to_string());
+        err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    })?
+    .map_err(|e| {
+        set_backup_progress(false, 0, &e.to_string());
+        err(StatusCode::BAD_GATEWAY, e.to_string())
+    })?;
+
+    let existing_sites = state.db.list_sites().unwrap_or_default();
+    let mut restored_domains = Vec::new();
+    for entry in restored {
+        restored_domains.push(entry.site.domain.clone());
+        let already_exists = existing_sites
+            .iter()
+            .any(|s| s.domain.eq_ignore_ascii_case(&entry.site.domain));
+        if !already_exists {
+            let _ = state.db.insert_site(&entry.site);
+            if let Some(ref db_name) = entry.db_name {
+                let _ = state.db.create_database(
+                    &entry.site.id,
+                    None,
+                    db_name,
+                    "utf8mb4",
+                    entry.db_user.as_deref(),
+                    entry.db_pass.as_deref(),
+                );
+            }
+            let _ = state.db.create_ssh_user(
+                &entry.site.id,
+                &entry.site.site_user,
+                entry.db_pass.as_deref().unwrap_or("ChangeMe123!"),
+                &entry.site.root_dir,
+            );
+        }
+    }
+
+    let msg = format!(
+        "Restored {} site(s) from {}",
+        restored_domains.len(),
+        req.snapshot_name
+    );
+    set_backup_progress(false, 100, &msg);
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "admin.backup.restore",
+        &req.snapshot_name,
+        &msg,
+        &auth.ip,
+    );
+    Ok(Json(json!({
+        "message": msg,
+        "restored_sites": restored_domains
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct GdriveAuthStartReq {
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+}
+
+pub async fn gdrive_oauth_start(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<GdriveAuthStartReq>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    if req.client_id.trim().is_empty() || req.client_secret.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client ID and Client Secret are required"));
+    }
+    let mut cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    cfg.gdrive_auth_mode = "oauth".to_string();
+    cfg.gdrive_client_id = req.client_id.trim().to_string();
+    cfg.gdrive_client_secret = req.client_secret.trim().to_string();
+    cfg.updated_at = Utc::now().to_rfc3339();
+    state
+        .db
+        .set_kv("backup_config", &cfg)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let state_token = Uuid::new_v4().simple().to_string();
+    let map = GDRIVE_OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(state_token.clone(), req.redirect_uri.trim().to_string());
+    }
+
+    let auth_url = nuvra_core::backup::gdrive_oauth_authorize_url(
+        &cfg.gdrive_client_id,
+        req.redirect_uri.trim(),
+        &state_token,
+    );
+    Ok(Json(json!({ "auth_url": auth_url })))
+}
+
+#[derive(Deserialize)]
+pub struct GdriveCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+pub async fn gdrive_oauth_callback(
+    State(state): State<AppState>,
+    Query(q): Query<GdriveCallbackQuery>,
+) -> Html<String> {
+    if let Some(err_str) = q.error {
+        return Html(format!(
+            "<html><body style='font-family:sans-serif;padding:24px'><h2>Google Drive Authorization Failed</h2><p>{}</p></body></html>",
+            err_str
+        ));
+    }
+    let Some(code) = q.code else {
+        return Html("<html><body><h2>Missing authorization code</h2></body></html>".into());
+    };
+    let Some(st) = q.state else {
+        return Html("<html><body><h2>Missing OAuth state</h2></body></html>".into());
+    };
+    let redirect_uri = {
+        let map = GDRIVE_OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+        map.lock().ok().and_then(|mut g| g.remove(&st))
+    };
+    let Some(redirect_uri) = redirect_uri else {
+        return Html("<html><body><h2>Invalid or expired OAuth state</h2></body></html>".into());
+    };
+
+    let mut cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let cid = cfg.gdrive_client_id.clone();
+    let csec = cfg.gdrive_client_secret.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        nuvra_core::backup::gdrive_oauth_exchange_code(&cid, &csec, &redirect_uri, &code)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(token_json)) => {
+            cfg.gdrive_token_json = token_json;
+            cfg.gdrive_enabled = true;
+            cfg.gdrive_auth_mode = "oauth".to_string();
+            cfg.updated_at = Utc::now().to_rfc3339();
+            let _ = state.db.set_kv("backup_config", &cfg);
+            Html(
+                "<html><body style='font-family:sans-serif;padding:24px;text-align:center'>\
+                 <h2>Google Drive Connected!</h2>\
+                 <p>You can close this window and return to NUVRA.</p>\
+                 <script>if(window.opener){window.opener.postMessage({type:'nuvra-gdrive-connected'},'*');}setTimeout(()=>window.close(),1000);</script>\
+                 </body></html>".into(),
+            )
+        }
+        Ok(Err(e)) => Html(format!(
+            "<html><body style='font-family:sans-serif;padding:24px'><h2>Token Exchange Failed</h2><p>{}</p></body></html>",
+            e
+        )),
+        Err(e) => Html(format!(
+            "<html><body style='font-family:sans-serif;padding:24px'><h2>Internal Error</h2><p>{}</p></body></html>",
+            e
+        )),
+    }
 }
 
 // --- Firewall & Security ---

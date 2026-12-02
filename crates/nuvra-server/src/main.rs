@@ -92,6 +92,54 @@ async fn main() {
         data_dir,
     };
 
+    // Background scheduled backup runner (checks every 60s)
+    let sched_state = app_state.clone();
+    tokio::spawn(async move {
+        use chrono::{Datelike, Timelike};
+        let mut last_ran_minute: Option<(u32, u32, u32)> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let cfg = sched_state
+                .db
+                .get_kv::<nuvra_core::models::BackupConfig>("backup_config")
+                .unwrap_or_default();
+            if !cfg.enabled {
+                continue;
+            }
+            let now = chrono::Local::now();
+            let cur_key = (now.ordinal(), now.hour(), now.minute());
+            if last_ran_minute == Some(cur_key) {
+                continue;
+            }
+            let parts: Vec<&str> = cfg.schedule.split_whitespace().collect();
+            if parts.len() != 5 {
+                continue;
+            }
+            let field_matches = |expr: &str, val: u32| -> bool {
+                if expr == "*" {
+                    return true;
+                }
+                if let Some(step_str) = expr.strip_prefix("*/") {
+                    if let Ok(step) = step_str.parse::<u32>() {
+                        return step > 0 && val % step == 0;
+                    }
+                }
+                expr.split(',')
+                    .any(|p| p.trim().parse::<u32>().map(|n| n == val).unwrap_or(false))
+            };
+            let dow = now.weekday().num_days_from_sunday();
+            if field_matches(parts[0], now.minute())
+                && field_matches(parts[1], now.hour())
+                && field_matches(parts[2], now.day())
+                && field_matches(parts[3], now.month())
+                && (field_matches(parts[4], dow) || (dow == 0 && field_matches(parts[4], 7)))
+            {
+                last_ran_minute = Some(cur_key);
+                let _ = routes::admin::execute_full_backup_job(&sched_state).await;
+            }
+        }
+    });
+
     let api = Router::new()
         .route("/health", get(dashboard::health))
         .route("/auth/setup-status", get(auth_routes::setup_status))
@@ -155,6 +203,12 @@ async fn main() {
         .route("/admin/backups/config", get(admin::get_backup_config).put(admin::update_backup_config))
         .route("/admin/backups/runs", get(admin::list_backup_runs))
         .route("/admin/backups/run", post(admin::run_backup_now))
+        .route("/admin/backups/progress", get(admin::get_backup_progress))
+        .route("/admin/backups/test", post(admin::test_backup_destination))
+        .route("/admin/backups/snapshots", get(admin::list_backup_snapshots))
+        .route("/admin/backups/restore", post(admin::restore_backup_snapshot))
+        .route("/admin/backups/gdrive/auth-url", post(admin::gdrive_oauth_start))
+        .route("/admin/backups/gdrive/callback", get(admin::gdrive_oauth_callback))
         .route("/admin/firewall", get(admin::list_firewall).post(admin::create_firewall_rule))
         .route("/admin/firewall/:id", delete(admin::delete_firewall_rule))
         .route("/admin/settings", get(admin::get_settings).put(admin::update_settings))

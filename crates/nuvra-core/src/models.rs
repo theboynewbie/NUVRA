@@ -446,6 +446,7 @@ pub enum BackupProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackupConfig {
     pub enabled: bool,
     pub provider: BackupProvider,
@@ -454,20 +455,78 @@ pub struct BackupConfig {
     pub excludes: Vec<String>,
     pub remote_config: HashMap<String, String>,
     pub updated_at: String,
+    // Multi-destination FTP/FTPS/SFTP
+    pub ftp_enabled: bool,
+    pub ftp_protocol: String,
+    pub ftp_host: String,
+    pub ftp_port: u16,
+    pub ftp_user: String,
+    pub ftp_password: String,
+    pub ftp_path: String,
+    // Google Drive (rclone token OR OAuth Client ID/Secret)
+    pub gdrive_enabled: bool,
+    pub gdrive_auth_mode: String,
+    pub gdrive_client_id: String,
+    pub gdrive_client_secret: String,
+    pub gdrive_token_json: String,
+    pub gdrive_path: String,
+    // Snapshot options
+    pub include_databases: bool,
+    pub include_configs: bool,
 }
 
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            provider: BackupProvider::AmazonS3,
+            provider: BackupProvider::GoogleDrive,
             schedule: "0 2 * * *".to_string(),
             retention_days: 7,
             excludes: vec!["*/cache/*".into(), "*/node_modules/*".into()],
             remote_config: HashMap::new(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            ftp_enabled: false,
+            ftp_protocol: "ftp".to_string(),
+            ftp_host: String::new(),
+            ftp_port: 21,
+            ftp_user: String::new(),
+            ftp_password: String::new(),
+            ftp_path: "/nuvra-backups".to_string(),
+            gdrive_enabled: false,
+            gdrive_auth_mode: "rclone_token".to_string(),
+            gdrive_client_id: String::new(),
+            gdrive_client_secret: String::new(),
+            gdrive_token_json: String::new(),
+            gdrive_path: "nuvra-backups".to_string(),
+            include_databases: true,
+            include_configs: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSnapshotInfo {
+    pub name: String,
+    pub source: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSiteManifestEntry {
+    pub site: Site,
+    pub db_name: Option<String>,
+    pub db_user: Option<String>,
+    pub db_pass: Option<String>,
+    pub has_db_dump: bool,
+    pub has_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub created_at: String,
+    pub nuvra_version: String,
+    pub sites: Vec<BackupSiteManifestEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

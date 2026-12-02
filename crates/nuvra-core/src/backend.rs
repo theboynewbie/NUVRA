@@ -50,6 +50,35 @@ pub trait SystemBackend: Send + Sync {
     fn restart_service(&self, service_name: &str) -> BackendResult<String>;
     fn reboot_server(&self) -> BackendResult<String>;
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)>;
+    fn test_backup_destination(&self, _config: &BackupConfig, target: &str) -> BackendResult<String> {
+        Ok(format!("Sandbox: {} connection OK", target))
+    }
+    fn run_full_backup(
+        &self,
+        config: &BackupConfig,
+        _sites: &[Site],
+        _db_records: &[crate::models::Database],
+    ) -> BackendResult<(u64, String)> {
+        self.run_backup(config)
+    }
+    fn list_backup_snapshots(
+        &self,
+        _config: &BackupConfig,
+    ) -> BackendResult<Vec<crate::models::BackupSnapshotInfo>> {
+        Ok(Vec::new())
+    }
+    fn restore_backup_snapshot(
+        &self,
+        _config: &BackupConfig,
+        source: &str,
+        snapshot_name: &str,
+        _target_domain: Option<&str>,
+    ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
+        Err(BackendError::CommandFailed(format!(
+            "Restore from {} ({}) is only available on Linux production servers",
+            source, snapshot_name
+        )))
+    }
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>>;
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String>;
     fn apply_panel_settings(&self, settings: &ServerSettings) -> BackendResult<String>;

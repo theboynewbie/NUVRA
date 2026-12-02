@@ -53,15 +53,36 @@
   // Backups
   let backupCfg = $state<any>({
     enabled: false,
-    provider: 'amazon_s3',
+    provider: 'google_drive',
     schedule: '0 2 * * *',
     retention_days: 7,
     excludes: ['*/cache/*', '*/node_modules/*'],
     remote_config: {},
+    ftp_enabled: false,
+    ftp_protocol: 'ftp',
+    ftp_host: '',
+    ftp_port: 21,
+    ftp_user: '',
+    ftp_password: '',
+    ftp_path: '/nuvra-backups',
+    gdrive_enabled: false,
+    gdrive_auth_mode: 'rclone_token',
+    gdrive_client_id: '',
+    gdrive_client_secret: '',
+    gdrive_token_json: '',
+    gdrive_path: 'nuvra-backups',
+    include_databases: true,
+    include_configs: true,
   });
   let backupExcludesText = $state('*/cache/*\n*/node_modules/*');
-  let backupBucket = $state('');
   let backupRuns = $state<any[]>([]);
+  let backupSnapshots = $state<any[]>([]);
+  let backupBusy = $state(false);
+  let backupProgress = $state(0);
+  let backupStatusMsg = $state('');
+  let testingTarget = $state<string | null>(null);
+  let loadingSnapshots = $state(false);
+  let restoringName = $state<string | null>(null);
 
   // Security (UFW + Basic Auth)
   let firewallRules = $state<any[]>([]);
@@ -115,8 +136,10 @@
       } else if (sec === 'backups') {
         backupCfg = await api('/admin/backups/config');
         backupExcludesText = (backupCfg.excludes || []).join('\n');
-        backupBucket = backupCfg.remote_config?.bucket || '';
         backupRuns = await api('/admin/backups/runs');
+        if (backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
+          refreshSnapshots();
+        }
       } else if (sec === 'security') {
         firewallRules = await api('/admin/firewall');
         settings = await api('/admin/settings');
@@ -229,17 +252,20 @@
     }
   }
 
+  function buildBackupPayload() {
+    return {
+      ...backupCfg,
+      ftp_port: Number(backupCfg.ftp_port) || (backupCfg.ftp_protocol === 'sftp' ? 22 : 21),
+      retention_days: Number(backupCfg.retention_days) || 7,
+      excludes: backupExcludesText.split('\n').map((s) => s.trim()).filter(Boolean),
+    };
+  }
+
   async function saveBackupCfg() {
     try {
-      const payload = {
-        ...backupCfg,
-        retention_days: Number(backupCfg.retention_days),
-        excludes: backupExcludesText.split('\n').map((s) => s.trim()).filter(Boolean),
-        remote_config: { ...backupCfg.remote_config, bucket: backupBucket },
-      };
       backupCfg = await api('/admin/backups/config', {
         method: 'PUT',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(buildBackupPayload()),
       });
       onNotify('Backup configuration saved');
     } catch (e: any) {
@@ -247,13 +273,123 @@
     }
   }
 
-  async function runBackupNow() {
+  async function testBackupDest(target: 'ftp' | 'gdrive') {
+    testingTarget = target;
     try {
-      await api('/admin/backups/run', { method: 'POST' });
-      await loadSection('backups');
-      onNotify('Backup job completed');
+      const res = await api('/admin/backups/test', {
+        method: 'POST',
+        body: JSON.stringify({ target, config: buildBackupPayload() }),
+      });
+      onNotify(res.message || `${target.toUpperCase()} connection OK`);
     } catch (e: any) {
       onNotify(e.message, true);
+    } finally {
+      testingTarget = null;
+    }
+  }
+
+  async function connectGoogleDriveOAuth() {
+    try {
+      const redirectUri = `${window.location.origin}/api/admin/backups/gdrive/callback`;
+      const res = await api('/admin/backups/gdrive/auth-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          client_id: backupCfg.gdrive_client_id,
+          client_secret: backupCfg.gdrive_client_secret,
+          redirect_uri: redirectUri,
+        }),
+      });
+      const onMsg = async (ev: MessageEvent) => {
+        if (ev.data?.type === 'nuvra-gdrive-connected') {
+          window.removeEventListener('message', onMsg);
+          backupCfg = await api('/admin/backups/config');
+          onNotify('Google Drive connected successfully!');
+          refreshSnapshots();
+        }
+      };
+      window.addEventListener('message', onMsg);
+      window.open(res.auth_url, 'nuvra-gdrive-oauth', 'width=540,height=680');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function refreshSnapshots() {
+    loadingSnapshots = true;
+    try {
+      backupSnapshots = await api('/admin/backups/snapshots');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    } finally {
+      loadingSnapshots = false;
+    }
+  }
+
+  async function runBackupNow() {
+    backupBusy = true;
+    backupProgress = 10;
+    backupStatusMsg = 'Preparing full backup...';
+    const timer = setInterval(async () => {
+      try {
+        const p = await api('/admin/backups/progress');
+        if (p && typeof p.percent === 'number' && p.percent > 0) {
+          backupProgress = p.percent;
+          if (p.message) backupStatusMsg = p.message;
+        }
+      } catch {}
+    }, 500);
+    try {
+      await api('/admin/backups/config', {
+        method: 'PUT',
+        body: JSON.stringify(buildBackupPayload()),
+      });
+      await api('/admin/backups/run', { method: 'POST' });
+      backupProgress = 100;
+      backupStatusMsg = 'Backup completed!';
+      await loadSection('backups');
+      onNotify('Full backup completed');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    } finally {
+      clearInterval(timer);
+      backupBusy = false;
+    }
+  }
+
+  async function restoreSnapshot(snap: any) {
+    if (!confirm(`Restore ALL websites & databases from "${snap.name}" (${snap.source.toUpperCase()})? Existing files/databases with matching names will be overwritten.`)) {
+      return;
+    }
+    restoringName = snap.name;
+    backupBusy = true;
+    backupProgress = 15;
+    backupStatusMsg = `Downloading & restoring ${snap.name}...`;
+    const timer = setInterval(async () => {
+      try {
+        const p = await api('/admin/backups/progress');
+        if (p && typeof p.percent === 'number' && p.percent > 0) {
+          backupProgress = p.percent;
+          if (p.message) backupStatusMsg = p.message;
+        }
+      } catch {}
+    }, 500);
+    try {
+      const res = await api('/admin/backups/restore', {
+        method: 'POST',
+        body: JSON.stringify({
+          source: snap.source,
+          snapshot_name: snap.name,
+        }),
+      });
+      backupProgress = 100;
+      backupStatusMsg = res.message || 'Restore completed!';
+      onNotify(res.message || 'Restore completed');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    } finally {
+      clearInterval(timer);
+      restoringName = null;
+      backupBusy = false;
     }
   }
 
@@ -593,48 +729,210 @@
   <!-- Backups -->
   {:else if active === 'backups'}
     <div class="space-y-4">
+      <!-- Header & Schedule -->
       <div class="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-        <div class="flex items-center justify-between">
-          <h2 class="text-base font-semibold">Remote Automated Backups (rclone)</h2>
-          <button type="button" onclick={runBackupNow} class="rounded bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700">Run Backup Now</button>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold">Disaster Recovery Backups & Restore (rclone)</h2>
+            <p class="mt-0.5 text-xs text-slate-500">Full snapshots of all websites, MariaDB databases, and NGINX/PHP configs to FTP/SFTP and/or Google Drive.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick={saveBackupCfg} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">Save Config</button>
+            <button type="button" disabled={backupBusy} onclick={runBackupNow} class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50">
+              {backupBusy ? `Running (${backupProgress}%)...` : 'Run Full Backup Now'}
+            </button>
+          </div>
         </div>
-        <div class="grid gap-3 md:grid-cols-3">
-          <label class="flex items-center gap-2 text-sm">
+
+        {#if backupBusy}
+          <div class="rounded-xl border border-teal-200/80 bg-teal-50/70 p-3.5 dark:border-teal-800/60 dark:bg-teal-950/30">
+            <div class="mb-1.5 flex items-center justify-between text-xs font-semibold text-teal-800 dark:text-teal-300">
+              <span>{backupStatusMsg || 'Processing...'}</span>
+              <span class="tabular-nums">{backupProgress}%</span>
+            </div>
+            <div class="h-2 w-full overflow-hidden rounded-full bg-teal-100 dark:bg-teal-900/60">
+              <div class="h-full rounded-full bg-gradient-to-r from-teal-600 to-emerald-500 transition-all duration-300" style="width: {backupProgress}%"></div>
+            </div>
+          </div>
+        {/if}
+
+        <div class="grid gap-3 md:grid-cols-4">
+          <label class="flex items-center gap-2 text-sm font-medium">
             <input type="checkbox" bind:checked={backupCfg.enabled} /> Enable Scheduled Backups
           </label>
-          <div>
-            <label for="bprov" class="block text-xs font-medium">Destination Provider</label>
-            <select id="bprov" bind:value={backupCfg.provider} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
-              <option value="amazon_s3">Amazon S3</option>
-              <option value="wasabi">Wasabi</option>
-              <option value="digital_ocean_spaces">DigitalOcean Spaces</option>
-              <option value="cloudflare_r2">Cloudflare R2</option>
-              <option value="s3_compatible">S3-Compatible</option>
-              <option value="dropbox">Dropbox</option>
-              <option value="google_drive">Google Drive</option>
-              <option value="sftp">SFTP</option>
-            </select>
-          </div>
-          <div>
-            <label for="bbucket" class="block text-xs font-medium">Bucket / Remote Path</label>
-            <input id="bbucket" type="text" bind:value={backupBucket} placeholder="nuvra-backups" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          </div>
+          <label class="flex items-center gap-2 text-sm font-medium">
+            <input type="checkbox" bind:checked={backupCfg.include_databases} /> Include MariaDB SQL Dumps
+          </label>
           <div>
             <label for="bsched" class="block text-xs font-medium">Cron Schedule</label>
-            <input id="bsched" type="text" bind:value={backupCfg.schedule} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <input id="bsched" type="text" bind:value={backupCfg.schedule} placeholder="0 2 * * *" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
           <div>
             <label for="bret" class="block text-xs font-medium">Retention (Days)</label>
-            <input id="bret" type="number" bind:value={backupCfg.retention_days} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          </div>
-          <div>
-            <label for="bexcl" class="block text-xs font-medium">Excluded Directories</label>
-            <textarea id="bexcl" rows="2" bind:value={backupExcludesText} class="mt-1 w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+            <input id="bret" type="number" min="1" bind:value={backupCfg.retention_days} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
         </div>
-        <button type="button" onclick={saveBackupCfg} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white">Save Backup Config</button>
+
+        <div>
+          <label for="bexcl" class="block text-xs font-medium">Excluded Directories (one per line)</label>
+          <textarea id="bexcl" rows="2" bind:value={backupExcludesText} class="mt-1 w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+        </div>
       </div>
 
+      <!-- Destinations: FTP/SFTP & Google Drive -->
+      <div class="grid gap-4 lg:grid-cols-2">
+        <!-- FTP / FTPS / SFTP -->
+        <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between">
+            <label class="flex items-center gap-2 text-sm font-semibold">
+              <input type="checkbox" bind:checked={backupCfg.ftp_enabled} />
+              FTP / FTPS / SFTP Destination
+            </label>
+            <button type="button" disabled={testingTarget === 'ftp'} onclick={() => testBackupDest('ftp')} class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+              {testingTarget === 'ftp' ? 'Testing...' : 'Test Connection'}
+            </button>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label for="fproto" class="block text-xs font-medium">Protocol</label>
+              <select
+                id="fproto"
+                bind:value={backupCfg.ftp_protocol}
+                onchange={() => {
+                  if (backupCfg.ftp_protocol === 'sftp' && backupCfg.ftp_port === 21) backupCfg.ftp_port = 22;
+                  else if (backupCfg.ftp_protocol !== 'sftp' && backupCfg.ftp_port === 22) backupCfg.ftp_port = 21;
+                }}
+                class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+              >
+                <option value="ftp">FTP</option>
+                <option value="ftps">FTPS (TLS)</option>
+                <option value="sftp">SFTP (SSH)</option>
+              </select>
+            </div>
+            <div>
+              <label for="fhost" class="block text-xs font-medium">Host / IP</label>
+              <input id="fhost" type="text" bind:value={backupCfg.ftp_host} placeholder="backup.example.com" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+            <div>
+              <label for="fport" class="block text-xs font-medium">Port</label>
+              <input id="fport" type="number" bind:value={backupCfg.ftp_port} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label for="fuser" class="block text-xs font-medium">Username</label>
+              <input id="fuser" type="text" bind:value={backupCfg.ftp_user} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+            <div>
+              <label for="fpass" class="block text-xs font-medium">Password</label>
+              <PasswordInput id="fpass" bind:value={backupCfg.ftp_password} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+          </div>
+          <div>
+            <label for="fpath" class="block text-xs font-medium">Remote Directory</label>
+            <input id="fpath" type="text" bind:value={backupCfg.ftp_path} placeholder="/nuvra-backups" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+        </div>
+
+        <!-- Google Drive (rclone Token OR OAuth Client ID/Secret) -->
+        <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between">
+            <label class="flex items-center gap-2 text-sm font-semibold">
+              <input type="checkbox" bind:checked={backupCfg.gdrive_enabled} />
+              Google Drive Destination
+              {#if backupCfg.gdrive_token_json?.trim()}
+                <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">Token Ready</span>
+              {/if}
+            </label>
+            <button type="button" disabled={testingTarget === 'gdrive'} onclick={() => testBackupDest('gdrive')} class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+              {testingTarget === 'gdrive' ? 'Testing...' : 'Test Connection'}
+            </button>
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              onclick={() => (backupCfg.gdrive_auth_mode = 'rclone_token')}
+              class="rounded-lg px-3 py-1.5 text-xs font-medium {backupCfg.gdrive_auth_mode !== 'oauth' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
+            >
+              rclone Token JSON
+            </button>
+            <button
+              type="button"
+              onclick={() => (backupCfg.gdrive_auth_mode = 'oauth')}
+              class="rounded-lg px-3 py-1.5 text-xs font-medium {backupCfg.gdrive_auth_mode === 'oauth' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
+            >
+              Google Cloud OAuth2 (Client ID)
+            </button>
+          </div>
+
+          {#if backupCfg.gdrive_auth_mode === 'oauth'}
+            <div class="grid gap-2 sm:grid-cols-2">
+              <div>
+                <label for="gcid" class="block text-xs font-medium">OAuth Client ID</label>
+                <input id="gcid" type="text" bind:value={backupCfg.gdrive_client_id} placeholder="xxxx.apps.googleusercontent.com" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" />
+              </div>
+              <div>
+                <label for="gcsec" class="block text-xs font-medium">OAuth Client Secret</label>
+                <PasswordInput id="gcsec" bind:value={backupCfg.gdrive_client_secret} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" />
+              </div>
+            </div>
+            <div class="rounded-xl bg-slate-50 p-2.5 text-[11px] text-slate-600 dark:bg-slate-900 dark:text-slate-400">
+              Add this Authorized Redirect URI in Google Cloud Console:<br />
+              <code class="select-all font-mono text-teal-700 dark:text-teal-300">{typeof window !== 'undefined' ? window.location.origin : ''}/api/admin/backups/gdrive/callback</code>
+            </div>
+            <button type="button" onclick={connectGoogleDriveOAuth} class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700">
+              Connect Google Drive via Browser
+            </button>
+          {:else}
+            <p class="text-[11px] text-slate-500">
+              Run <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">rclone authorize "drive"</code> on your PC, then paste the JSON token below:
+            </p>
+            <textarea rows="3" bind:value={backupCfg.gdrive_token_json} placeholder={'{"access_token":"...","refresh_token":"..."}'} class="w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+          {/if}
+
+          <div>
+            <label for="gpath" class="block text-xs font-medium">Google Drive Folder</label>
+            <input id="gpath" type="text" bind:value={backupCfg.gdrive_path} placeholder="nuvra-backups" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Remote Snapshots & Restore -->
+      <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <div class="flex items-center justify-between">
+          <div>
+            <h3 class="text-sm font-semibold">Remote Snapshots & Restore</h3>
+            <p class="text-xs text-slate-500">Restore all websites and databases from FTP/SFTP or Google Drive after server failure or migration.</p>
+          </div>
+          <button type="button" disabled={loadingSnapshots} onclick={refreshSnapshots} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+            {loadingSnapshots ? 'Scanning...' : 'Refresh Snapshots'}
+          </button>
+        </div>
+        {#if backupSnapshots.length === 0}
+          <p class="mt-3 text-xs text-slate-500">No remote backup snapshots found yet.</p>
+        {:else}
+          <div class="mt-3 divide-y divide-slate-100 dark:divide-slate-800">
+            {#each backupSnapshots as snap}
+              <div class="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
+                <div class="flex items-center gap-2">
+                  <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-slate-800">{snap.source}</span>
+                  <span class="font-mono font-medium">{snap.name}</span>
+                  <span class="text-slate-500">({(snap.size_bytes / 1048576).toFixed(2)} MB)</span>
+                </div>
+                <div class="flex items-center gap-3">
+                  <span class="text-slate-500">{snap.modified_at}</span>
+                  <button type="button" disabled={backupBusy} onclick={() => restoreSnapshot(snap)} class="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50">
+                    {restoringName === snap.name ? 'Restoring...' : 'Restore All Sites'}
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <!-- Backup History -->
       <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h3 class="text-sm font-semibold">Backup History</h3>
         {#if backupRuns.length === 0}
@@ -643,7 +941,13 @@
           <div class="mt-2 space-y-2">
             {#each backupRuns as r}
               <div class="flex items-center justify-between border-b border-slate-100 pb-2 text-xs dark:border-slate-800">
-                <span><strong>{r.provider}</strong> — {r.message}</span>
+                <span class="flex items-center gap-2">
+                  <span class="rounded px-1.5 py-0.5 text-[10px] font-semibold {r.status === 'success' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'}">{r.status}</span>
+                  <strong>{r.provider}</strong> — {r.message}
+                  {#if r.size_bytes > 0}
+                    <span class="text-slate-400">({(r.size_bytes / 1048576).toFixed(2)} MB)</span>
+                  {/if}
+                </span>
                 <span class="text-slate-500">{r.finished_at}</span>
               </div>
             {/each}
