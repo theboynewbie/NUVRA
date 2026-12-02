@@ -673,7 +673,7 @@ impl SystemBackend for LinuxSystemBackend {
         let url = format!("http://{}", site.domain);
         if Path::new("/usr/local/bin/wp").exists() || Path::new("/usr/bin/wp").exists() {
             let path_arg = format!("--path={}", htdocs_str);
-            if Self::run_cmd(
+            Self::run_cmd(
                 "wp",
                 &[
                     "core",
@@ -685,15 +685,14 @@ impl SystemBackend for LinuxSystemBackend {
                     &format!("--admin_password={}", wp_admin_pass),
                     &format!("--admin_email={}", wp_admin_email),
                     "--skip-email",
+                    "--skip-plugins",
+                    "--skip-themes",
                     "--allow-root",
                 ],
-            )
-            .is_ok()
-            {
-                if let Some(local_zip) = wordpress::cached_redis_plugin_zip(&cache_dir) {
-                    let zip_str = local_zip.to_string_lossy().to_string();
-                    let _ = Self::run_cmd("wp", &["plugin", "install", &zip_str, "--activate", &path_arg, "--allow-root"]);
-                }
+            )?;
+            if let Some(local_zip) = wordpress::cached_redis_plugin_zip(&cache_dir) {
+                let zip_str = local_zip.to_string_lossy().to_string();
+                let _ = Self::run_cmd("wp", &["plugin", "install", &zip_str, "--activate", &path_arg, "--allow-root"]);
             }
         }
         Self::chown_site(&site.site_user);
@@ -707,6 +706,8 @@ impl SystemBackend for LinuxSystemBackend {
             let cache_dir = self.data_dir.join("cache");
             wordpress::download_and_extract_wordpress(&htdocs, &cache_dir)?;
         }
+        let _ = fs::remove_file(htdocs.join(".maintenance"));
+        let _ = fs::remove_file(htdocs.join("wp-content/object-cache.php"));
         let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
         fs::write(htdocs.join("wp-config.php"), wp_config)?;
         let htdocs_str = htdocs.to_string_lossy().to_string();
@@ -715,7 +716,7 @@ impl SystemBackend for LinuxSystemBackend {
             let url = format!("http://{}", site.domain);
             let title = site.wp_title.as_deref().unwrap_or(&site.domain);
             let admin_email = format!("admin@{}", site.domain);
-            let _ = Self::run_cmd(
+            Self::run_cmd(
                 "wp",
                 &[
                     "core",
@@ -727,9 +728,11 @@ impl SystemBackend for LinuxSystemBackend {
                     &format!("--admin_password={}", db_pass),
                     &format!("--admin_email={}", admin_email),
                     "--skip-email",
+                    "--skip-plugins",
+                    "--skip-themes",
                     "--allow-root",
                 ],
-            );
+            )?;
         }
         Self::chown_site(&site.site_user);
         Ok(())

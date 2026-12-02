@@ -236,6 +236,11 @@ pub async fn delete_site(
         return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
     }
     let site = load_site_checked(&state, &auth, &id)?;
+    if let Ok(dbs) = state.db.list_site_databases(&site.id) {
+        for db in dbs {
+            let _ = state.backend.drop_db(&db.name);
+        }
+    }
     let _ = state.backend.delete_site_filesystem(&site);
     state
         .db
