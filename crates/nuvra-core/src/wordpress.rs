@@ -9,7 +9,6 @@ use std::time::Duration;
 use tar::Archive;
 
 const WP_TARBALL_URL: &str = "https://wordpress.org/latest.tar.gz";
-const REDIS_PLUGIN_URL: &str = "https://downloads.wordpress.org/plugin/redis-cache.latest-stable.zip";
 static WP_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn extract_tarball_to_dir(tarball: &Path, dest_dir: &Path) -> BackendResult<()> {
@@ -114,52 +113,7 @@ pub fn ensure_wordpress_cache(cache_dir: &Path) -> BackendResult<PathBuf> {
     }
 
     unpack_to_cache_dir(cache_dir, &cached_tarball, &unpacked_dir)?;
-    cache_redis_plugin_zip(cache_dir);
     Ok(unpacked_dir)
-}
-
-fn cache_redis_plugin_zip(cache_dir: &Path) {
-    let dest = cache_dir.join("redis-cache.zip");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .build();
-    if let Ok(resp) = agent.get(REDIS_PLUGIN_URL).call() {
-        let tmp = cache_dir.join("redis-cache.zip.tmp");
-        if let Ok(mut out) = File::create(&tmp) {
-            let mut reader = resp.into_reader();
-            let mut buf = [0u8; 32 * 1024];
-            let mut ok = true;
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if out.write_all(&buf[..n]).is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok && out.flush().is_ok() {
-                let _ = fs::rename(&tmp, &dest);
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
-        }
-    }
-}
-
-pub fn cached_redis_plugin_zip(cache_dir: &Path) -> Option<PathBuf> {
-    let p = cache_dir.join("redis-cache.zip");
-    if p.exists() && fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 10_000 {
-        Some(p)
-    } else {
-        None
-    }
 }
 
 /// Refreshes the cached WordPress tarball & unpacked directory if missing or older than `max_age_days`.
@@ -190,7 +144,6 @@ pub fn refresh_wordpress_cache_if_stale(cache_dir: &Path, max_age_days: u64) -> 
     let cached_tarball = cache_dir.join("wordpress-latest.tar.gz");
     download_tarball_to(cache_dir, &cached_tarball)?;
     unpack_to_cache_dir(cache_dir, &cached_tarball, &unpacked_dir)?;
-    cache_redis_plugin_zip(cache_dir);
     Ok(true)
 }
 
@@ -271,8 +224,6 @@ define( 'NONCE_SALT',       '{}' );
 $table_prefix = 'wp_';
 
 define( 'WP_DEBUG', false );
-define( 'WP_REDIS_HOST', '127.0.0.1' );
-define( 'WP_REDIS_PORT', 6379 );
 
 if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && strpos( $_SERVER['HTTP_X_FORWARDED_PROTO'], 'https' ) !== false ) {{
     $_SERVER['HTTPS'] = 'on';

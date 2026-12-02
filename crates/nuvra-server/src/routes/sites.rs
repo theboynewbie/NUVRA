@@ -113,6 +113,14 @@ pub async fn create_site(
     set_job_progress(job_id.as_deref(), 5, "Validating domain & user configuration...");
     validate_domain(&req.domain).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     validate_username(&req.site_user).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if state
+        .db
+        .list_sites()
+        .map(|list| list.into_iter().any(|s| s.domain.eq_ignore_ascii_case(&req.domain)))
+        .unwrap_or(false)
+    {
+        return Err(err(StatusCode::CONFLICT, format!("Site '{}' already exists", req.domain)));
+    }
 
     let vhost_template = req.vhost_template.clone().unwrap_or_else(|| match req.site_type {
         SiteType::WordPress => VhostTemplate::WordPress,
@@ -123,13 +131,18 @@ pub async fn create_site(
         SiteType::ReverseProxy => VhostTemplate::ReverseProxy,
     });
 
+    set_job_progress(job_id.as_deref(), 15, "Checking PHP runtime...");
     let php_settings = match req.site_type {
         SiteType::WordPress | SiteType::Php => {
             let mut p = PhpSettings::default();
             if let Some(v) = &req.php_version {
                 p.version = v.clone();
             }
-            p.version = state.backend.resolve_php_version(&p.version);
+            let php_backend = state.backend.clone();
+            let req_ver = p.version.clone();
+            p.version = tokio::task::spawn_blocking(move || php_backend.resolve_php_version(&req_ver))
+                .await
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Some(p)
         }
         _ => None,
@@ -223,10 +236,11 @@ pub async fn create_site(
             return Err(err(StatusCode::BAD_GATEWAY, format!("WordPress installation failed: {}", e)));
         }
 
-        state
-            .db
-            .insert_site(&site)
-            .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+        if let Err(e) = state.db.insert_site(&site) {
+            let _ = state.backend.drop_db(&db_name);
+            let _ = state.backend.delete_site_filesystem(&site);
+            return Err(err(StatusCode::CONFLICT, e.to_string()));
+        }
         let _ = state.db.create_database(
             &site.id,
             None,
@@ -236,10 +250,10 @@ pub async fn create_site(
             Some(&ssh_pw),
         );
     } else {
-        state
-            .db
-            .insert_site(&site)
-            .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+        if let Err(e) = state.db.insert_site(&site) {
+            let _ = state.backend.delete_site_filesystem(&site);
+            return Err(err(StatusCode::CONFLICT, e.to_string()));
+        }
     }
 
     let _ = state.db.create_ssh_user(&site.id, &site.site_user, &ssh_pw, &site.root_dir);

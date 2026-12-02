@@ -690,10 +690,6 @@ impl SystemBackend for LinuxSystemBackend {
                     "--allow-root",
                 ],
             )?;
-            if let Some(local_zip) = wordpress::cached_redis_plugin_zip(&cache_dir) {
-                let zip_str = local_zip.to_string_lossy().to_string();
-                let _ = Self::run_cmd("wp", &["plugin", "install", &zip_str, "--activate", &path_arg, "--allow-root"]);
-            }
         }
         Self::chown_site(&site.site_user);
 
@@ -745,12 +741,14 @@ impl SystemBackend for LinuxSystemBackend {
             if !u.is_empty() {
                 let escaped_p = p.replace('\'', "\\'");
                 sql.push_str(&format!(
-                    "CREATE USER IF NOT EXISTS '{}'@'localhost' IDENTIFIED BY '{}';\n\
-                     CREATE USER IF NOT EXISTS '{}'@'127.0.0.1' IDENTIFIED BY '{}';\n\
-                     GRANT ALL PRIVILEGES ON `{}`.* TO '{}'@'localhost';\n\
-                     GRANT ALL PRIVILEGES ON `{}`.* TO '{}'@'127.0.0.1';\n\
+                    "CREATE USER IF NOT EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
+                     CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
+                     ALTER USER IF EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
+                     ALTER USER IF EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
+                     GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'localhost';\n\
+                     GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'127.0.0.1';\n\
                      FLUSH PRIVILEGES;\n",
-                    u, escaped_p, u, escaped_p, db_name, u, db_name, u
+                    u = u, p = escaped_p, db = db_name
                 ));
             }
         }

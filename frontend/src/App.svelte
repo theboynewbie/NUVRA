@@ -70,6 +70,7 @@
   let creatingSite = $state(false);
   let createProgress = $state(0);
   let createStatus = $state('');
+  let createError = $state('');
 
   // 2FA Modal
   let showUserMenu = $state(false);
@@ -289,6 +290,7 @@
       }
       const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       payload.job_id = jobId;
+      createError = '';
       createProgress = 5;
       createStatus = 'Starting deployment...';
       const pollTimer = setInterval(async () => {
@@ -328,7 +330,8 @@
         clearInterval(pollTimer);
       }
     } catch (err: any) {
-      notify(err.message, true);
+      createError = err?.message || 'Site deployment failed';
+      notify(createError, true);
     } finally {
       creatingSite = false;
       createProgress = 0;
@@ -483,7 +486,7 @@
   {#if toast}
     <div
       role="status"
-      class="fixed bottom-5 right-5 z-50 rounded-xl border px-5 py-3.5 text-sm font-medium text-white shadow-xl {toast.isError
+      class="fixed bottom-5 right-5 z-[100] rounded-xl border px-5 py-3.5 text-sm font-medium text-white shadow-xl {toast.isError
         ? 'border-rose-700 bg-rose-600'
         : 'border-teal-800 bg-teal-700'}"
     >
@@ -1623,6 +1626,12 @@
                 <div>
                   <label for="rpurl" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Reverse Proxy Target URL</label>
                   <input id="rpurl" type="text" bind:value={newProxyUrl} placeholder="http://127.0.0.1:8080" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                </div>
+              {/if}
+
+              {#if createError}
+                <div class="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300">
+                  {createError}
                 </div>
               {/if}
 
