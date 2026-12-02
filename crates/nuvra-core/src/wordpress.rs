@@ -16,13 +16,15 @@ fn extract_tarball_to_dir(tarball: &Path, dest_dir: &Path) -> BackendResult<()> 
 
     #[cfg(unix)]
     {
+        let tarball_str = tarball.to_string_lossy();
+        let dest_str = dest_dir.to_string_lossy();
         if let Ok(status) = std::process::Command::new("tar")
             .args([
                 "-xzf",
-                &tarball.to_string_lossy(),
+                tarball_str.as_ref(),
                 "--strip-components=1",
                 "-C",
-                &dest_dir.to_string_lossy(),
+                dest_str.as_ref(),
             ])
             .status()
         {
