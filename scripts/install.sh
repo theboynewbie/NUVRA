@@ -17,7 +17,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
   ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common \
-  nginx mariadb-server redis-server \
+  nginx mariadb-server redis-server varnish \
   nodejs npm python3 python3-venv python3-pip \
   ufw rclone certbot python3-certbot-nginx
 
@@ -177,7 +177,7 @@ if ! install_from_release; then
 fi
 
 # Enable core LEMP services
-systemctl enable --now mariadb nginx redis-server || true
+systemctl enable --now mariadb nginx redis-server varnish || true
 for fpm in /lib/systemd/system/php*-fpm.service /usr/lib/systemd/system/php*-fpm.service; do
   [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")" || true
 done

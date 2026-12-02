@@ -211,6 +211,7 @@
   async function restartService(name: string) {
     try {
       const res = await api(`/admin/services/${name}/restart`, { method: 'POST' });
+      await loadSection('instance');
       onNotify(res.message);
     } catch (e: any) {
       onNotify(e.message, true);
@@ -218,6 +219,7 @@
   }
 
   async function rebootServer() {
+    if (!confirm('Reboot server now? All active connections will be temporarily interrupted.')) return;
     try {
       const res = await api('/admin/instance/reboot', { method: 'POST' });
       onNotify(res.message);
@@ -562,10 +564,15 @@
         {#each services as svc}
           <div class="flex items-center justify-between rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
             <div>
-              <div class="font-semibold text-sm">{svc.display_name}</div>
-              <div class="text-xs text-slate-500">v{svc.version} — {svc.status}</div>
+              <div class="flex items-center gap-2 font-semibold text-sm">
+                <span class="h-2.5 w-2.5 rounded-full {svc.status === 'active' ? 'bg-emerald-500' : 'bg-slate-400'}"></span>
+                <span>{svc.display_name}</span>
+              </div>
+              <div class="mt-1 font-mono text-xs text-slate-500">
+                {svc.version === 'not installed' ? 'not installed' : `v${svc.version}`} — {svc.status}
+              </div>
             </div>
-            <button type="button" onclick={() => restartService(svc.name)} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Restart</button>
+            <button type="button" onclick={() => restartService(svc.name)} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Restart</button>
           </div>
         {/each}
       </div>

@@ -321,6 +321,44 @@ impl SystemBackend for LinuxSystemBackend {
         Ok("UFW rules synchronized".to_string())
     }
 
+    fn detect_service_version(svc: &str) -> String {
+        let out = if svc == "nginx" {
+            Command::new("nginx").arg("-v").output().ok()
+        } else if let Some(ver) = svc.strip_prefix("php").and_then(|s| s.strip_suffix("-fpm")) {
+            Command::new(format!("php{}", ver))
+                .args(["-r", "echo PHP_VERSION;"])
+                .output()
+                .ok()
+        } else if svc == "mariadb" {
+            Command::new("mariadb").arg("--version").output().ok()
+        } else if svc == "redis-server" {
+            Command::new("redis-server").arg("--version").output().ok()
+        } else if svc == "varnish" {
+            Command::new("varnishd").arg("-V").output().ok()
+        } else {
+            None
+        };
+
+        if let Some(o) = out {
+            let combined = format!(
+                "{} {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            for token in combined.split(|c: char| !c.is_ascii_digit() && c != '.') {
+                let t = token.trim_matches('.');
+                if t.contains('.') && t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    return t.to_string();
+                }
+            }
+        }
+        if Self::run_cmd("systemctl", &["cat", svc]).is_ok() {
+            "installed".to_string()
+        } else {
+            "not installed".to_string()
+        }
+    }
+
     fn get_services_status(&self) -> Vec<ServiceStatus> {
         let candidates = [
             ("nginx", "NGINX Web Server"),
@@ -343,20 +381,39 @@ impl SystemBackend for LinuxSystemBackend {
                     name: (*svc).to_string(),
                     display_name: (*label).to_string(),
                     status: active,
-                    version: "system".to_string(),
+                    version: Self::detect_service_version(svc),
                 }
             })
             .collect()
     }
 
     fn restart_service(&self, service_name: &str) -> BackendResult<String> {
+        let allowed = [
+            "nginx",
+            "php8.6-fpm",
+            "php8.5-fpm",
+            "php8.4-fpm",
+            "php8.3-fpm",
+            "php8.2-fpm",
+            "mariadb",
+            "redis-server",
+            "varnish",
+        ];
+        if !allowed.contains(&service_name) {
+            return Err(BackendError::Validation(format!(
+                "Unsupported service: {}",
+                service_name
+            )));
+        }
         Self::run_cmd("systemctl", &["restart", service_name])?;
         Ok(format!("Restarted {}", service_name))
     }
 
     fn reboot_server(&self) -> BackendResult<String> {
-        Self::run_cmd("systemctl", &["reboot"])?;
-        Ok("Server rebooting".to_string())
+        Command::new("sh")
+            .args(["-c", "sleep 2 && systemctl reboot"])
+            .spawn()?;
+        Ok("Server rebooting in 2 seconds...".to_string())
     }
 
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)> {
