@@ -72,10 +72,17 @@ async fn main() {
         }
     });
 
-    // Pre-warm WordPress cache in background so first WordPress site creation is instant
+    // Pre-warm WordPress cache on startup and refresh weekly in background
     let wp_cache_dir = data_dir.join("cache");
-    tokio::task::spawn_blocking(move || {
-        let _ = nuvra_core::wordpress::ensure_wordpress_cache(&wp_cache_dir);
+    tokio::spawn(async move {
+        loop {
+            let dir = wp_cache_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = nuvra_core::wordpress::refresh_wordpress_cache_if_stale(&dir, 7);
+            })
+            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+        }
     });
 
     let app_state = AppState {

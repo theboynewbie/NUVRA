@@ -58,6 +58,44 @@ fn extract_tarball_to_dir(tarball: &Path, dest_dir: &Path) -> BackendResult<()> 
     Ok(())
 }
 
+fn download_tarball_to(cache_dir: &Path, cached_tarball: &Path) -> BackendResult<()> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .build();
+    let resp = agent
+        .get(WP_TARBALL_URL)
+        .call()
+        .map_err(|e| BackendError::CommandFailed(format!("Failed to download WordPress: {}", e)))?;
+
+    let tmp_tarball = cache_dir.join("wordpress-latest.tar.gz.tmp");
+    let mut reader = resp.into_reader();
+    let mut out = File::create(&tmp_tarball)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    fs::rename(&tmp_tarball, cached_tarball)?;
+    Ok(())
+}
+
+fn unpack_to_cache_dir(cache_dir: &Path, cached_tarball: &Path, unpacked_dir: &Path) -> BackendResult<()> {
+    let tmp_unpacked = cache_dir.join("wordpress-unpacked.tmp");
+    if tmp_unpacked.exists() {
+        let _ = fs::remove_dir_all(&tmp_unpacked);
+    }
+    extract_tarball_to_dir(cached_tarball, &tmp_unpacked)?;
+    if unpacked_dir.exists() {
+        let _ = fs::remove_dir_all(unpacked_dir);
+    }
+    fs::rename(&tmp_unpacked, unpacked_dir)?;
+    Ok(())
+}
+
 /// Ensures `cache_dir/wordpress-unpacked` exists and is ready for instant cloning.
 pub fn ensure_wordpress_cache(cache_dir: &Path) -> BackendResult<PathBuf> {
     let lock = WP_CACHE_LOCK.get_or_init(|| Mutex::new(()));
@@ -71,39 +109,42 @@ pub fn ensure_wordpress_cache(cache_dir: &Path) -> BackendResult<PathBuf> {
 
     let cached_tarball = cache_dir.join("wordpress-latest.tar.gz");
     if !cached_tarball.exists() || fs::metadata(&cached_tarball).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(60))
-            .build();
-        let resp = agent
-            .get(WP_TARBALL_URL)
-            .call()
-            .map_err(|e| BackendError::CommandFailed(format!("Failed to download WordPress: {}", e)))?;
-
-        let tmp_tarball = cache_dir.join("wordpress-latest.tar.gz.tmp");
-        let mut reader = resp.into_reader();
-        let mut out = File::create(&tmp_tarball)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-        }
-        out.flush()?;
-        fs::rename(&tmp_tarball, &cached_tarball)?;
+        download_tarball_to(cache_dir, &cached_tarball)?;
     }
 
-    let tmp_unpacked = cache_dir.join("wordpress-unpacked.tmp");
-    if tmp_unpacked.exists() {
-        let _ = fs::remove_dir_all(&tmp_unpacked);
-    }
-    extract_tarball_to_dir(&cached_tarball, &tmp_unpacked)?;
-    if unpacked_dir.exists() {
-        let _ = fs::remove_dir_all(&unpacked_dir);
-    }
-    fs::rename(&tmp_unpacked, &unpacked_dir)?;
+    unpack_to_cache_dir(cache_dir, &cached_tarball, &unpacked_dir)?;
     Ok(unpacked_dir)
+}
+
+/// Refreshes the cached WordPress tarball & unpacked directory if missing or older than `max_age_days`.
+/// Returns `Ok(true)` if refreshed, `Ok(false)` if still fresh.
+pub fn refresh_wordpress_cache_if_stale(cache_dir: &Path, max_age_days: u64) -> BackendResult<bool> {
+    let lock = WP_CACHE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
+
+    fs::create_dir_all(cache_dir)?;
+    let unpacked_dir = cache_dir.join("wordpress-unpacked");
+    let marker = unpacked_dir.join("wp-settings.php");
+
+    let is_stale = match fs::metadata(&marker).and_then(|m| m.modified()) {
+        Ok(mtime) => {
+            let max_age = Duration::from_secs(max_age_days * 86_400);
+            std::time::SystemTime::now()
+                .duration_since(mtime)
+                .map(|age| age >= max_age)
+                .unwrap_or(true)
+        }
+        Err(_) => true,
+    };
+
+    if !is_stale {
+        return Ok(false);
+    }
+
+    let cached_tarball = cache_dir.join("wordpress-latest.tar.gz");
+    download_tarball_to(cache_dir, &cached_tarball)?;
+    unpack_to_cache_dir(cache_dir, &cached_tarball, &unpacked_dir)?;
+    Ok(true)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> BackendResult<()> {
@@ -183,6 +224,8 @@ define( 'NONCE_SALT',       '{}' );
 $table_prefix = 'wp_';
 
 define( 'WP_DEBUG', false );
+define( 'WP_REDIS_HOST', '127.0.0.1' );
+define( 'WP_REDIS_PORT', 6379 );
 
 if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && strpos( $_SERVER['HTTP_X_FORWARDED_PROTO'], 'https' ) !== false ) {{
     $_SERVER['HTTPS'] = 'on';

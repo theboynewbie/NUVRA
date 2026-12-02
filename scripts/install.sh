@@ -183,6 +183,7 @@ if (( need_install == 1 )); then
         "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl"
         "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml"
         "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath"
+        "php${php_ver}-redis"
       )
     fi
   done
@@ -268,6 +269,23 @@ if [[ -f /etc/vsftpd.conf ]]; then
   grep -q '^allow_writeable_chroot=' /etc/vsftpd.conf || echo 'allow_writeable_chroot=YES' >> /etc/vsftpd.conf
 fi
 systemctl enable --now mariadb nginx redis-server varnish vsftpd || true
+
+# Safe MariaDB InnoDB performance tuning scaled to server RAM (applied once)
+if [[ -d /etc/mysql/mariadb.conf.d ]] && [[ ! -f /etc/mysql/mariadb.conf.d/99-nuvra-perf.cnf ]]; then
+  total_mb="$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)"
+  pool_mb=$(( total_mb / 4 ))
+  (( pool_mb < 128 )) && pool_mb=128
+  (( pool_mb > 2048 )) && pool_mb=2048
+  cat <<EOF > /etc/mysql/mariadb.conf.d/99-nuvra-perf.cnf
+[mysqld]
+innodb_buffer_pool_size = ${pool_mb}M
+innodb_flush_log_at_trx_commit = 2
+innodb_flush_method = O_DIRECT
+tmp_table_size = 64M
+max_heap_table_size = 64M
+EOF
+  systemctl restart mariadb || true
+fi
 for fpm in /lib/systemd/system/php*-fpm.service /usr/lib/systemd/system/php*-fpm.service; do
   [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")" || true
 done

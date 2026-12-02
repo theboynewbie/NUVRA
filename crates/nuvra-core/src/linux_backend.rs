@@ -657,12 +657,13 @@ impl SystemBackend for LinuxSystemBackend {
         let htdocs_str = htdocs.to_string_lossy().to_string();
         let url = format!("http://{}", site.domain);
         if Path::new("/usr/local/bin/wp").exists() || Path::new("/usr/bin/wp").exists() {
-            let _ = Self::run_cmd(
+            let path_arg = format!("--path={}", htdocs_str);
+            if Self::run_cmd(
                 "wp",
                 &[
                     "core",
                     "install",
-                    &format!("--path={}", htdocs_str),
+                    &path_arg,
                     &format!("--url={}", url),
                     &format!("--title={}", wp_title),
                     &format!("--admin_user={}", wp_admin_user),
@@ -671,7 +672,14 @@ impl SystemBackend for LinuxSystemBackend {
                     "--skip-email",
                     "--allow-root",
                 ],
-            );
+            )
+            .is_ok()
+            {
+                // Best-effort Redis Object Cache activation (non-fatal if offline)
+                if Self::run_cmd("wp", &["plugin", "install", "redis-cache", "--activate", &path_arg, "--allow-root"]).is_ok() {
+                    let _ = Self::run_cmd("wp", &["redis", "enable", &path_arg, "--allow-root"]);
+                }
+            }
         }
         Self::chown_site(&site.site_user);
 

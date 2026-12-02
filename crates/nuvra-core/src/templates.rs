@@ -65,6 +65,12 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
             r#"  index index.html index.htm;
   location / {
     try_files $uri $uri/ /index.html;
+  }
+  location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
+    expires 30d;
+    add_header Cache-Control "public, no-transform";
+    access_log off;
+    try_files $uri =404;
   }"#
         }
         (_, VhostTemplate::Laravel | VhostTemplate::Symfony | VhostTemplate::CodeIgniter | VhostTemplate::CakePhp | VhostTemplate::Yii | VhostTemplate::Contao | VhostTemplate::Laminas | VhostTemplate::Neos | VhostTemplate::Slim | VhostTemplate::Typo3 | VhostTemplate::Drupal) => {
@@ -95,6 +101,12 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
             r#"  index index.php index.html;
   location / {
     try_files $uri $uri/ /index.php?$args;
+  }
+  location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
+    expires 30d;
+    add_header Cache-Control "public, no-transform";
+    access_log off;
+    try_files $uri /index.php?$args;
   }
   location ~ \.php$ {
     include fastcgi_params;
@@ -165,6 +177,12 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
   access_log /home/{{{{ site_user }}}}/logs/nginx/access.log;
   error_log /home/{{{{ site_user }}}}/logs/nginx/error.log;
 
+  gzip on;
+  gzip_vary on;
+  gzip_comp_level 5;
+  gzip_min_length 256;
+  gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript image/svg+xml;
+
 {{% if basic_auth %}}
   auth_basic "Restricted Area";
   auth_basic_user_file /home/{{{{ site_user }}}}/.htpasswd;
@@ -223,6 +241,13 @@ php_admin_value[max_input_time] = {input_t}
 php_admin_value[max_input_vars] = {input_v}
 php_admin_value[post_max_size] = {post_sz}
 php_admin_value[upload_max_filesize] = {up_sz}
+php_admin_value[opcache.enable] = 1
+php_admin_value[opcache.memory_consumption] = 128
+php_admin_value[opcache.interned_strings_buffer] = 16
+php_admin_value[opcache.max_accelerated_files] = 10000
+php_admin_value[opcache.revalidate_freq] = 2
+php_admin_value[realpath_cache_size] = 4096K
+php_admin_value[realpath_cache_ttl] = 600
 {extra}
 "#,
         site_user = site_user,
