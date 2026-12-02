@@ -7,13 +7,13 @@ use crate::backend::{
 };
 #[cfg(unix)]
 use crate::models::{
-    BackupConfig, CronJob, FileEntry, FirewallRule, FirewallSourceType, ServiceStatus, Site,
-    SiteType, SslCertificate,
+    BackupConfig, CronJob, FileEntry, FirewallRule, FirewallSourceType, ServerSettings,
+    ServiceStatus, Site, SiteType, SslCertificate,
 };
 #[cfg(unix)]
 use crate::templates::{render_php_fpm_pool, render_varnish_vcl};
 #[cfg(unix)]
-use crate::validation::{validate_db_name, validate_username};
+use crate::validation::{validate_db_name, validate_domain, validate_username};
 #[cfg(unix)]
 use crate::wordpress;
 #[cfg(unix)]
