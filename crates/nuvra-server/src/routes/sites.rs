@@ -511,8 +511,18 @@ pub async fn open_phpmyadmin(
     Path((id, db_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let _site = load_site_checked(&state, &auth, &id)?;
-    let token = Uuid::new_v4().simple().to_string();
-    Ok(Json(json!({ "url": format!("/phpmyadmin/?db={}&sso_token={}", db_id, token) })))
+    let db_name = state
+        .db
+        .list_site_databases(&id)
+        .ok()
+        .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id).map(|d| d.name))
+        .unwrap_or_default();
+    let url = if db_name.is_empty() {
+        "/phpmyadmin/".to_string()
+    } else {
+        format!("/phpmyadmin/?db={}", db_name)
+    };
+    Ok(Json(json!({ "url": url })))
 }
 
 // 4. SSL/TLS

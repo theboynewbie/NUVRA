@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod dashboard;
+pub mod phpmyadmin;
 pub mod sites;
 
 use axum::{http::StatusCode, Json};

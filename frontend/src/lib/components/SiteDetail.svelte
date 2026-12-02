@@ -269,7 +269,7 @@
   async function openPhpMyAdmin(dbId: string) {
     try {
       const res = await api(`/sites/${site.id}/databases/${dbId}/phpmyadmin`, { method: 'POST' });
-      onNotify(`phpMyAdmin SSO ready: ${res.url}`);
+      window.open(res.url, '_blank', 'noopener');
     } catch (e: any) {
       onNotify(e.message, true);
     }

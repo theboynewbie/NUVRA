@@ -4,7 +4,7 @@ mod routes;
 mod state;
 
 use axum::{
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
     Router,
 };
 use nuvra_core::{create_backend, SystemBackend};
@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
-use crate::routes::{admin, auth as auth_routes, dashboard, sites};
+use crate::routes::{admin, auth as auth_routes, dashboard, phpmyadmin, sites};
 use crate::state::AppState;
 
 #[tokio::main]
@@ -144,6 +144,9 @@ async fn main() {
 
     let app = Router::new()
         .nest("/api", api)
+        .route("/phpmyadmin", any(phpmyadmin::proxy_phpmyadmin))
+        .route("/phpmyadmin/", any(phpmyadmin::proxy_phpmyadmin))
+        .route("/phpmyadmin/*path", any(phpmyadmin::proxy_phpmyadmin))
         .fallback(embed::static_handler)
         .layer(CorsLayer::permissive())
         .with_state(app_state);

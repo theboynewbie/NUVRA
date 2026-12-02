@@ -182,6 +182,70 @@ for fpm in /lib/systemd/system/php*-fpm.service /usr/lib/systemd/system/php*-fpm
   [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")" || true
 done
 
+# Install & configure phpMyAdmin on internal 127.0.0.1:8449 (proxied by nuvra-server at /phpmyadmin/)
+PMA_DIR="/usr/share/nuvra-phpmyadmin"
+if [[ ! -f "${PMA_DIR}/index.php" ]]; then
+  echo "Installing phpMyAdmin..."
+  pma_tmp="$(mktemp -d)"
+  if curl -fsSL -o "${pma_tmp}/pma.tar.gz" "https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-english.tar.gz"; then
+    rm -rf "$PMA_DIR"
+    mkdir -p "$PMA_DIR"
+    tar -xzf "${pma_tmp}/pma.tar.gz" -C "$PMA_DIR" --strip-components=1
+  fi
+  rm -rf "$pma_tmp"
+fi
+
+if [[ -f "${PMA_DIR}/index.php" ]]; then
+  mkdir -p "${PMA_DIR}/tmp"
+  chown -R www-data:www-data "${PMA_DIR}/tmp"
+  chmod 0770 "${PMA_DIR}/tmp"
+  if [[ ! -f "${PMA_DIR}/config.inc.php" ]]; then
+    pma_secret="$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 32 || echo 'nuvraphpmyadminsecretkey1234567890')"
+    cat <<EOF > "${PMA_DIR}/config.inc.php"
+<?php
+\$cfg['blowfish_secret'] = '${pma_secret}';
+\$i = 0;
+\$i++;
+\$cfg['Servers'][\$i]['auth_type'] = 'cookie';
+\$cfg['Servers'][\$i]['host'] = '127.0.0.1';
+\$cfg['Servers'][\$i]['compress'] = false;
+\$cfg['Servers'][\$i]['AllowNoPassword'] = false;
+\$cfg['PmaAbsoluteUri'] = '/phpmyadmin/';
+\$cfg['TempDir'] = '${PMA_DIR}/tmp';
+EOF
+  fi
+
+  pma_sock=""
+  for v in 8.5 8.4 8.3 8.2; do
+    if [[ -S "/run/php/php${v}-fpm.sock" ]]; then
+      pma_sock="/run/php/php${v}-fpm.sock"
+      break
+    fi
+  done
+  if [[ -n "$pma_sock" ]]; then
+    cat <<EOF > /etc/nginx/conf.d/nuvra-phpmyadmin.conf
+server {
+  listen 127.0.0.1:8449;
+  server_name localhost;
+  root ${PMA_DIR};
+  index index.php;
+  client_max_body_size 128M;
+
+  location / {
+    try_files \$uri \$uri/ /index.php?\$args;
+  }
+
+  location ~ \.php\$ {
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+    fastcgi_pass unix:${pma_sock};
+  }
+}
+EOF
+    nginx -t && systemctl reload nginx || true
+  fi
+fi
+
 cat <<'EOF' > /etc/systemd/system/nuvra-agent.service
 [Unit]
 Description=NUVRA Privileged System Agent
