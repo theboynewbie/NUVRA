@@ -14,61 +14,92 @@ NUVRA_FROM_SOURCE="${NUVRA_FROM_SOURCE:-0}"
 ARCH="$(uname -m)"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y --no-install-recommends \
-  ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common \
-  nginx mariadb-server redis-server varnish vsftpd \
-  nodejs npm python3 python3-venv python3-pip \
+
+BASE_PKGS=(
+  ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common
+  nginx mariadb-server redis-server varnish vsftpd
+  nodejs npm python3 python3-venv python3-pip
   ufw rclone certbot python3-certbot-nginx
+)
 
-# Install Multi-Python versions (3.12, 3.13, 3.14 where available)
-if [[ -f /etc/os-release ]]; then
-  . /etc/os-release
-  if [[ "${ID:-}" == "ubuntu" ]]; then
-    add-apt-repository -y ppa:deadsnakes/ppa || true
-    apt-get update -y || true
-  fi
-fi
-
-for py_ver in 3.12 3.13 3.14; do
-  if apt-cache show "python${py_ver}" >/dev/null 2>&1; then
-    echo "Installing Python ${py_ver}..."
-    apt-get install -y --no-install-recommends "python${py_ver}" "python${py_ver}-venv" || true
+# Check if core packages are already installed so re-runs/updates are near-instant
+need_apt_update=0
+missing_pkgs=()
+for pkg in "${BASE_PKGS[@]}"; do
+  if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+    missing_pkgs+=("$pkg")
   fi
 done
 
-# Configure Multi-PHP repository (Ubuntu: ppa:ondrej/php, Debian: packages.sury.org)
+if (( ${#missing_pkgs[@]} > 0 )); then
+  apt-get update -y
+  apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+  need_apt_update=1
+fi
+
+# Configure Multi-Python & Multi-PHP repositories once, then run a single apt-get update + install
+ppa_added=0
 if [[ -f /etc/os-release ]]; then
   . /etc/os-release
   if [[ "${ID:-}" == "ubuntu" ]]; then
-    add-apt-repository -y ppa:ondrej/php || true
-    apt-get update -y || true
+    if ! ls /etc/apt/sources.list.d/*deadsnakes* >/dev/null 2>&1; then
+      add-apt-repository -n -y ppa:deadsnakes/ppa || true
+      ppa_added=1
+    fi
+    if ! ls /etc/apt/sources.list.d/*ondrej*php* >/dev/null 2>&1; then
+      add-apt-repository -n -y ppa:ondrej/php || true
+      ppa_added=1
+    fi
   elif [[ "${ID:-}" == "debian" ]]; then
-    mkdir -p /etc/apt/keyrings
-    curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg || true
-    echo "deb [signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/sury-php.list
-    apt-get update -y || true
+    if [[ ! -f /etc/apt/sources.list.d/sury-php.list ]]; then
+      mkdir -p /etc/apt/keyrings
+      curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg || true
+      echo "deb [signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/sury-php.list
+      ppa_added=1
+    fi
   fi
 fi
 
-# Install Multi-PHP versions (8.2 through 8.6 where available)
-for php_ver in 8.2 8.3 8.4 8.5 8.6; do
-  if apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
-    echo "Installing PHP ${php_ver} FPM & extensions..."
-    apt-get install -y --no-install-recommends \
-      "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl" \
-      "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml" \
-      "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath" || true
+if (( ppa_added == 1 )); then
+  apt-get update -y || true
+fi
+
+# Collect all missing Multi-Python and Multi-PHP packages into a single apt-get install call
+runtime_pkgs=()
+for py_ver in 3.12 3.13 3.14; do
+  if ! dpkg -s "python${py_ver}" >/dev/null 2>&1 && apt-cache show "python${py_ver}" >/dev/null 2>&1; then
+    runtime_pkgs+=("python${py_ver}" "python${py_ver}-venv")
   fi
 done
 
-# Install WP-CLI for automated WordPress core install
-if ! command -v wp &>/dev/null; then
-  curl -sSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
-  chmod +x /usr/local/bin/wp
+for php_ver in 8.2 8.3 8.4 8.5 8.6; do
+  if ! dpkg -s "php${php_ver}-fpm" >/dev/null 2>&1 && apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
+    runtime_pkgs+=(
+      "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl"
+      "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml"
+      "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath"
+    )
+  fi
+done
+
+if (( ${#runtime_pkgs[@]} > 0 )); then
+  if (( ppa_added == 0 && need_apt_update == 0 )); then
+    apt-get update -y || true
+  fi
+  echo "Installing Python & PHP runtime packages (${#runtime_pkgs[@]} packages)..."
+  apt-get install -y --no-install-recommends "${runtime_pkgs[@]}" || true
 fi
 
-# Install Multi-Node.js versions (20, 22, 24) into /usr/local/nuvra-node/<major>
+# Download WP-CLI and Multi-Node.js versions (20, 22, 24) in parallel
+bg_pids=()
+if ! command -v wp &>/dev/null; then
+  (
+    curl -sSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+    chmod +x /usr/local/bin/wp
+  ) &
+  bg_pids+=($!)
+fi
+
 NODE_ARCH=""
 case "$ARCH" in
   x86_64|amd64) NODE_ARCH="linux-x64" ;;
@@ -79,24 +110,34 @@ if [[ -n "$NODE_ARCH" ]]; then
   mkdir -p /usr/local/nuvra-node
   for node_major in 20 22 24; do
     if [[ ! -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
-      echo "Installing Node.js v${node_major} (${NODE_ARCH})..."
-      node_tar="$(curl -fsSL "https://nodejs.org/dist/latest-v${node_major}.x/SHASUMS256.txt" 2>/dev/null | awk "/${NODE_ARCH}\\.tar\\.xz\$/ {print \$2; exit}")" || true
-      if [[ -n "$node_tar" ]]; then
-        node_tmp="$(mktemp -d)"
-        if curl -fsSL -o "${node_tmp}/${node_tar}" "https://nodejs.org/dist/latest-v${node_major}.x/${node_tar}"; then
-          rm -rf "/usr/local/nuvra-node/${node_major}"
-          mkdir -p "/usr/local/nuvra-node/${node_major}"
-          tar -xJf "${node_tmp}/${node_tar}" -C "/usr/local/nuvra-node/${node_major}" --strip-components=1
+      (
+        echo "Installing Node.js v${node_major} (${NODE_ARCH})..."
+        node_tar="$(curl -fsSL "https://nodejs.org/dist/latest-v${node_major}.x/SHASUMS256.txt" 2>/dev/null | awk "/${NODE_ARCH}\\.tar\\.xz\$/ {print \$2; exit}")" || true
+        if [[ -n "$node_tar" ]]; then
+          node_tmp="$(mktemp -d)"
+          if curl -fsSL -o "${node_tmp}/${node_tar}" "https://nodejs.org/dist/latest-v${node_major}.x/${node_tar}"; then
+            rm -rf "/usr/local/nuvra-node/${node_major}"
+            mkdir -p "/usr/local/nuvra-node/${node_major}"
+            tar -xJf "${node_tmp}/${node_tar}" -C "/usr/local/nuvra-node/${node_major}" --strip-components=1
+          fi
+          rm -rf "$node_tmp"
         fi
-        rm -rf "$node_tmp"
-      fi
-    fi
-    if [[ -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
+        if [[ -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
+          ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
+          ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
+        fi
+      ) &
+      bg_pids+=($!)
+    else
       ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
       ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
     fi
   done
 fi
+
+for pid in "${bg_pids[@]}"; do
+  wait "$pid" || true
+done
 
 mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
 
@@ -140,13 +181,17 @@ install_from_release() {
 
 install_from_source() {
   local src_dir="."
-  local cleanup_dir=""
 
   if [[ ! -f "./Cargo.toml" ]]; then
-    cleanup_dir="$(mktemp -d)"
-    src_dir="${cleanup_dir}/NUVRA"
-    echo "Cloning NUVRA source into ${src_dir}..."
-    git clone --depth 1 "${REPO_URL}.git" "$src_dir"
+    src_dir="/opt/nuvra-src"
+    if [[ -d "${src_dir}/.git" ]]; then
+      echo "Updating cached NUVRA source in ${src_dir}..."
+      git -C "$src_dir" fetch --depth 1 origin main
+      git -C "$src_dir" reset --hard origin/main
+    else
+      echo "Cloning NUVRA source into ${src_dir}..."
+      git clone --depth 1 "${REPO_URL}.git" "$src_dir"
+    fi
   fi
 
   if ! command -v cargo &>/dev/null; then
@@ -166,10 +211,6 @@ install_from_source() {
     install -m 0755 ./target/release/nuvra-agent /usr/local/bin/nuvra-agent
     install -m 0755 ./target/release/nuvractl /usr/local/bin/nuvractl
   )
-
-  if [[ -n "$cleanup_dir" ]]; then
-    rm -rf "$cleanup_dir"
-  fi
 }
 
 if ! install_from_release; then
