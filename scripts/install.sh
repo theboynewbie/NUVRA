@@ -16,11 +16,35 @@ ARCH="$(uname -m)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
-  ca-certificates curl git tar unzip \
+  ca-certificates curl git tar unzip gnupg2 lsb-release software-properties-common \
   nginx mariadb-server redis-server \
-  php-fpm php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath \
   nodejs npm python3 python3-venv python3-pip \
   ufw rclone certbot python3-certbot-nginx
+
+# Configure Multi-PHP repository (Ubuntu: ppa:ondrej/php, Debian: packages.sury.org)
+if [[ -f /etc/os-release ]]; then
+  . /etc/os-release
+  if [[ "${ID:-}" == "ubuntu" ]]; then
+    add-apt-repository -y ppa:ondrej/php || true
+    apt-get update -y || true
+  elif [[ "${ID:-}" == "debian" ]]; then
+    mkdir -p /etc/apt/keyrings
+    curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg || true
+    echo "deb [signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/sury-php.list
+    apt-get update -y || true
+  fi
+fi
+
+# Install Multi-PHP versions (8.2 through 8.6 where available)
+for php_ver in 8.2 8.3 8.4 8.5 8.6; do
+  if apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
+    echo "Installing PHP ${php_ver} FPM & extensions..."
+    apt-get install -y --no-install-recommends \
+      "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl" \
+      "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml" \
+      "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath" || true
+  fi
+done
 
 # Install WP-CLI for automated WordPress core install
 if ! command -v wp &>/dev/null; then
@@ -108,7 +132,7 @@ fi
 
 # Enable core LEMP services
 systemctl enable --now mariadb nginx redis-server || true
-for fpm in /lib/systemd/system/php*-fpm.service; do
+for fpm in /lib/systemd/system/php*-fpm.service /usr/lib/systemd/system/php*-fpm.service; do
   [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")" || true
 done
 

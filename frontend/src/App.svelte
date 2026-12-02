@@ -1258,7 +1258,7 @@
                 <div>
                   <label for="wppver" class="block text-xs font-medium">PHP Version</label>
                   <select id="wppver" bind:value={newPhpVersion} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
-                    {#each ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5'] as v}
+                    {#each ['8.2', '8.3', '8.4', '8.5', '8.6'] as v}
                       <option value={v}>PHP {v}</option>
                     {/each}
                   </select>
@@ -1297,7 +1297,7 @@
                 <div>
                   <label for="pver" class="block text-xs font-medium">PHP Version</label>
                   <select id="pver" bind:value={newPhpVersion} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
-                    {#each ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5'] as v}
+                    {#each ['8.2', '8.3', '8.4', '8.5', '8.6'] as v}
                       <option value={v}>PHP {v}</option>
                     {/each}
                   </select>

@@ -77,7 +77,7 @@ impl LinuxSystemBackend {
         if Path::new(&preferred_dir).exists() {
             return preferred.to_string();
         }
-        for ver in ["8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
+        for ver in ["8.6", "8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
             if Path::new(&format!("/etc/php/{}/fpm/pool.d", ver)).exists() {
                 return ver.to_string();
             }
@@ -184,7 +184,7 @@ impl SystemBackend for LinuxSystemBackend {
         }
         let vhost = format!("/etc/nginx/sites-enabled/{}.conf", site.domain);
         let _ = fs::remove_file(vhost);
-        for ver in ["8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
+        for ver in ["8.6", "8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
             let pool_file = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
             if Path::new(&pool_file).exists() {
                 let _ = fs::remove_file(&pool_file);
@@ -300,6 +300,7 @@ impl SystemBackend for LinuxSystemBackend {
     fn get_services_status(&self) -> Vec<ServiceStatus> {
         let candidates = [
             ("nginx", "NGINX Web Server"),
+            ("php8.6-fpm", "PHP 8.6 FPM"),
             ("php8.5-fpm", "PHP 8.5 FPM"),
             ("php8.4-fpm", "PHP 8.4 FPM"),
             ("php8.3-fpm", "PHP 8.3 FPM"),

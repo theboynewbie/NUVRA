@@ -5,7 +5,7 @@
 ## Key Features
 
 - **Real-Time Server Dashboard**: Live CPU, RAM, Disk, and Load Average streaming via Server-Sent Events (SSE) with `30m`, `3h`, `24h`, `7d`, and `30d` history.
-- **Multi-Type Sites & Add Site Wizard**: WordPress (1-click), PHP (Laravel, Symfony, Magento, Drupal, Joomla, CodeIgniter, PrestaShop, Shopware, Yii, CakePHP, Generic PHP + Multi-PHP 7.4–8.5), Node.js, Static HTML, Python, and Reverse Proxy.
+- **Multi-Type Sites & Add Site Wizard**: WordPress (1-click), PHP (Laravel, Symfony, Magento, Drupal, Joomla, CodeIgniter, PrestaShop, Shopware, Yii, CakePHP, Generic PHP + Multi-PHP 8.2–8.6), Node.js, Static HTML, Python, and Reverse Proxy.
 - **10 Per-Site Management Tabs**:
   1. **Vhost**: NGINX Virtual Host editor with syntax validation, HTTP/2 & HTTP/3 QUIC, and atomic reload/rollback.
   2. **Settings**: Domain aliases, PHP version & `php.ini` / PHP-FPM tuning, PageSpeed, App Port / Proxy URL.
