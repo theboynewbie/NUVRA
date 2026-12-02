@@ -603,4 +603,5 @@ pub struct FileEntry {
     pub size: u64,
     pub modified: String,
     pub permissions: String,
+    pub owner: String,
 }

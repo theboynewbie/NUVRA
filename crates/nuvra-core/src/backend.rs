@@ -92,11 +92,13 @@ pub trait SystemBackend: Send + Sync {
     // File Manager operations
     fn list_files(&self, site: &Site, rel: &str) -> BackendResult<Vec<FileEntry>>;
     fn read_file(&self, site: &Site, rel: &str) -> BackendResult<String>;
+    fn read_file_bytes(&self, site: &Site, rel: &str) -> BackendResult<Vec<u8>>;
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()>;
     fn mkdir(&self, site: &Site, rel: &str) -> BackendResult<()>;
     fn delete_path(&self, site: &Site, rel: &str) -> BackendResult<()>;
     fn rename_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()>;
     fn copy_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()>;
+    fn chmod_path(&self, site: &Site, rel: &str, mode: u32, recursive: bool) -> BackendResult<()>;
     fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()>;
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()>;
 }
@@ -263,6 +265,22 @@ pub fn fs_read_log(path: &Path, filter: Option<&str>) -> BackendResult<String> {
     Ok(raw)
 }
 
+#[cfg(unix)]
+fn resolve_unix_name(file: &str, target_id: u32) -> String {
+    if let Ok(content) = fs::read_to_string(file) {
+        let id_str = target_id.to_string();
+        for line in content.lines() {
+            let mut parts = line.split(':');
+            if let (Some(name), Some(_), Some(id)) = (parts.next(), parts.next(), parts.next()) {
+                if id == id_str {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    target_id.to_string()
+}
+
 pub fn fs_list_files(root: &Path, rel: &str) -> BackendResult<Vec<FileEntry>> {
     fs::create_dir_all(root)?;
     let target = safe_join_path(root, rel)?;
@@ -284,13 +302,27 @@ pub fn fs_list_files(root: &Path, rel: &str) -> BackendResult<Vec<FileEntry>> {
                 dt.to_rfc3339()
             })
             .unwrap_or_default();
+        #[cfg(unix)]
+        let (permissions, owner) = {
+            use std::os::unix::fs::MetadataExt;
+            let mode = meta.mode() & 0o7777;
+            let u = resolve_unix_name("/etc/passwd", meta.uid());
+            let g = resolve_unix_name("/etc/group", meta.gid());
+            (format!("{:04o}", mode), format!("{}:{}", u, g))
+        };
+        #[cfg(not(unix))]
+        let (permissions, owner) = (
+            if meta.is_dir() { "0755".into() } else { "0644".into() },
+            "www-data:www-data".into(),
+        );
         entries.push(FileEntry {
             name,
             path: rel_entry,
             is_dir: meta.is_dir(),
             size: meta.len(),
             modified,
-            permissions: if meta.is_dir() { "0755".into() } else { "0644".into() },
+            permissions,
+            owner,
         });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
@@ -300,6 +332,11 @@ pub fn fs_list_files(root: &Path, rel: &str) -> BackendResult<Vec<FileEntry>> {
 pub fn fs_read_file(root: &Path, rel: &str) -> BackendResult<String> {
     let target = safe_join_path(root, rel)?;
     Ok(fs::read_to_string(target)?)
+}
+
+pub fn fs_read_file_bytes(root: &Path, rel: &str) -> BackendResult<Vec<u8>> {
+    let target = safe_join_path(root, rel)?;
+    Ok(fs::read(target)?)
 }
 
 pub fn fs_write_file(root: &Path, rel: &str, content: &[u8]) -> BackendResult<()> {
@@ -337,6 +374,9 @@ pub fn fs_rename_path(root: &Path, from_rel: &str, to_rel: &str) -> BackendResul
 pub fn fs_copy_path(root: &Path, from_rel: &str, to_rel: &str) -> BackendResult<()> {
     let from = safe_join_path(root, from_rel)?;
     let to = safe_join_path(root, to_rel)?;
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
     if from.is_dir() {
         for entry in WalkDir::new(&from) {
             let entry = entry.map_err(|e| BackendError::Archive(e.to_string()))?;
@@ -350,6 +390,33 @@ pub fn fs_copy_path(root: &Path, from_rel: &str, to_rel: &str) -> BackendResult<
         }
     } else {
         fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+pub fn fs_chmod_path(root: &Path, rel: &str, mode: u32, recursive: bool) -> BackendResult<()> {
+    let target = safe_join_path(root, rel)?;
+    if !target.exists() {
+        return Err(BackendError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Target path not found",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if recursive && target.is_dir() {
+            for entry in WalkDir::new(&target) {
+                let entry = entry.map_err(|e| BackendError::Archive(e.to_string()))?;
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode))?;
+            }
+        } else {
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (mode, recursive);
     }
     Ok(())
 }
@@ -743,6 +810,9 @@ impl SystemBackend for LocalSandboxBackend {
     fn read_file(&self, site: &Site, rel: &str) -> BackendResult<String> {
         fs_read_file(&self.site_htdocs(site), rel)
     }
+    fn read_file_bytes(&self, site: &Site, rel: &str) -> BackendResult<Vec<u8>> {
+        fs_read_file_bytes(&self.site_htdocs(site), rel)
+    }
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()> {
         fs_write_file(&self.site_htdocs(site), rel, content)
     }
@@ -757,6 +827,9 @@ impl SystemBackend for LocalSandboxBackend {
     }
     fn copy_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
         fs_copy_path(&self.site_htdocs(site), from_rel, to_rel)
+    }
+    fn chmod_path(&self, site: &Site, rel: &str, mode: u32, recursive: bool) -> BackendResult<()> {
+        fs_chmod_path(&self.site_htdocs(site), rel, mode, recursive)
     }
     fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()> {
         fs_compress_paths(&self.site_htdocs(site), rel_paths, dest_rel, format)

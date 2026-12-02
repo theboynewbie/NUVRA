@@ -910,8 +910,8 @@ pub async fn download_file(
 ) -> Result<impl IntoResponse, ApiError> {
     let site = load_site_checked(&state, &auth, &id)?;
     let rel = q.path.unwrap_or_default();
-    let content = state.backend.read_file(&site, &rel).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let filename = rel.split('/').last().unwrap_or("download.txt").to_string();
+    let content = state.backend.read_file_bytes(&site, &rel).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let filename = rel.split('/').last().unwrap_or("download.bin").to_string();
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -949,6 +949,45 @@ pub async fn copy_file(
     state.backend.copy_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.copy", &format!("{} -> {}", req.from, req.to), &site.domain, &auth.ip);
     Ok(Json(json!({ "copied": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ChmodFileReq {
+    pub path: String,
+    pub mode: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+pub async fn chmod_file(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<ChmodFileReq>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let cleaned = req.mode.trim().trim_start_matches('0');
+    let parsed = if cleaned.is_empty() {
+        0u32
+    } else {
+        u32::from_str_radix(cleaned, 8).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid octal permission mode (e.g. 0755)"))?
+    };
+    if parsed > 0o7777 {
+        return Err(err(StatusCode::BAD_REQUEST, "Permission mode out of range (0000 - 7777)"));
+    }
+    state
+        .backend
+        .chmod_path(&site, &req.path, parsed, req.recursive)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "file.chmod",
+        &format!("{} ({:04o}{})", req.path, parsed, if req.recursive { " -R" } else { "" }),
+        &site.domain,
+        &auth.ip,
+    );
+    Ok(Json(json!({ "updated": true, "mode": format!("{:04o}", parsed) })))
 }
 
 pub async fn delete_file(

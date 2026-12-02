@@ -101,6 +101,8 @@
   // 7. File Manager
   let currentDir = $state('');
   let fileEntries = $state<any[]>([]);
+  let fileSearch = $state('');
+  let selectedFilePath = $state<string | null>(null);
   let editingFile = $state<{ path: string; content: string } | null>(null);
   let showAddMenu = $state(false);
   let showNewFileModal = $state(false);
@@ -110,11 +112,43 @@
   let newFolderName = $state('');
   let newFileName = $state('');
 
+  // Tree state
+  let treeDirs = $state<Record<string, any[]>>({});
+  let expandedDirs = $state<Record<string, boolean>>({ '': true });
+
+  // Context menu & clipboard
+  let contextMenu = $state<{ x: number; y: number; item: any | null } | null>(null);
+  let fileClipboard = $state<{ mode: 'copy' | 'cut'; item: any } | null>(null);
+
+  // Modals: Rename, Chmod, Delete
+  let renameModal = $state<{ item: any; newName: string } | null>(null);
+  let chmodModal = $state<{ item: any; mode: string; recursive: boolean } | null>(null);
+  let deleteModal = $state<{ item: any } | null>(null);
+
+  let filteredFileEntries = $derived(
+    fileSearch.trim()
+      ? fileEntries.filter((e) => e.name.toLowerCase().includes(fileSearch.trim().toLowerCase()))
+      : fileEntries
+  );
+
   function formatBytes(bytes: number): string {
     if (!bytes || bytes < 1024) return `${bytes || 0} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatFileDate(iso: string): string {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
   }
 
   // 8. Crons
@@ -151,7 +185,7 @@
         sshUsers = await api(`/sites/${site.id}/ssh`);
         ftpUsers = await api(`/sites/${site.id}/ftp`);
       } else if (tab === 'files') {
-        fileEntries = await api(`/sites/${site.id}/files?path=${encodeURIComponent(currentDir)}`);
+        await refreshFiles();
       } else if (tab === 'crons') {
         crons = await api(`/sites/${site.id}/crons`);
       } else if (tab === 'logs') {
@@ -383,9 +417,47 @@
     }
   }
 
+  async function fetchDirList(dirPath: string): Promise<any[]> {
+    const list = await api(`/sites/${site.id}/files?path=${encodeURIComponent(dirPath)}`);
+    treeDirs = { ...treeDirs, [dirPath]: list.filter((e: any) => e.is_dir) };
+    return list;
+  }
+
+  async function refreshFiles() {
+    const list = await fetchDirList(currentDir);
+    fileEntries = list;
+    if (currentDir !== '' && !treeDirs['']) {
+      await fetchDirList('');
+    }
+  }
+
+  async function toggleTreeDir(dirPath: string) {
+    const next = !expandedDirs[dirPath];
+    expandedDirs = { ...expandedDirs, [dirPath]: next };
+    if (next && !treeDirs[dirPath]) {
+      try {
+        await fetchDirList(dirPath);
+      } catch (e: any) {
+        onNotify(e.message, true);
+      }
+    }
+  }
+
   async function openDir(path: string) {
     currentDir = path;
+    selectedFilePath = null;
     editingFile = null;
+    contextMenu = null;
+    if (path) {
+      const parts = path.split('/');
+      let acc = '';
+      const nextExpanded: Record<string, boolean> = { ...expandedDirs, '': true };
+      for (const p of parts) {
+        acc = acc ? `${acc}/${p}` : p;
+        nextExpanded[acc] = true;
+      }
+      expandedDirs = nextExpanded;
+    }
     await loadTabData('files');
   }
 
@@ -393,6 +465,7 @@
     try {
       const res = await api(`/sites/${site.id}/files/content?path=${encodeURIComponent(path)}`);
       editingFile = { path: res.path, content: res.content };
+      contextMenu = null;
     } catch (e: any) {
       onNotify(e.message, true);
     }
@@ -407,7 +480,7 @@
       });
       onNotify(`Saved ${editingFile.path}`);
       editingFile = null;
-      await loadTabData('files');
+      await refreshFiles();
     } catch (e: any) {
       onNotify(e.message, true);
     }
@@ -421,7 +494,7 @@
       await api(`/sites/${site.id}/files/mkdir`, { method: 'POST', body: JSON.stringify({ path: p }) });
       newFolderName = '';
       showNewFolderModal = false;
-      await loadTabData('files');
+      await refreshFiles();
       onNotify('Folder created');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -436,7 +509,7 @@
       await api(`/sites/${site.id}/files/content`, { method: 'PUT', body: JSON.stringify({ path: p, content: '' }) });
       newFileName = '';
       showNewFileModal = false;
-      await loadTabData('files');
+      await refreshFiles();
       onNotify('File created');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -454,7 +527,7 @@
         method: 'POST',
         body: form,
       });
-      await loadTabData('files');
+      await refreshFiles();
       onNotify('File uploaded');
     } catch (err: any) {
       onNotify(err.message, true);
@@ -464,22 +537,173 @@
     }
   }
 
-  async function removeFile(path: string) {
+  function openContextMenu(e: MouseEvent, item: any | null) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (item) selectedFilePath = item.path;
+    const menuW = 224;
+    const menuH = item ? 320 : 180;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
+    contextMenu = { x: Math.max(8, x), y: Math.max(8, y), item };
+  }
+
+  function copyItem(item: any) {
+    fileClipboard = { mode: 'copy', item };
+    contextMenu = null;
+    onNotify(`Copied "${item.name}" to clipboard`);
+  }
+
+  function cutItem(item: any) {
+    fileClipboard = { mode: 'cut', item };
+    contextMenu = null;
+    onNotify(`Cut "${item.name}" to clipboard`);
+  }
+
+  async function pasteItem() {
+    if (!fileClipboard) return;
+    const { mode, item } = fileClipboard;
+    contextMenu = null;
+    const baseName = item.name;
+    let targetPath = currentDir ? `${currentDir}/${baseName}` : baseName;
+
+    if (mode === 'copy') {
+      if (targetPath === item.path || fileEntries.some((e) => e.path === targetPath)) {
+        const dot = baseName.lastIndexOf('.');
+        const copyName = !item.is_dir && dot > 0
+          ? `${baseName.slice(0, dot)}_copy${baseName.slice(dot)}`
+          : `${baseName}_copy`;
+        targetPath = currentDir ? `${currentDir}/${copyName}` : copyName;
+      }
+      try {
+        await api(`/sites/${site.id}/files/copy`, {
+          method: 'POST',
+          body: JSON.stringify({ from: item.path, to: targetPath }),
+        });
+        await refreshFiles();
+        onNotify(`Pasted copy as "${targetPath.split('/').pop()}"`);
+      } catch (e: any) {
+        onNotify(e.message, true);
+      }
+    } else {
+      if (targetPath === item.path) {
+        onNotify('Item is already in this folder');
+        return;
+      }
+      try {
+        await api(`/sites/${site.id}/files/rename`, {
+          method: 'POST',
+          body: JSON.stringify({ from: item.path, to: targetPath }),
+        });
+        fileClipboard = null;
+        await refreshFiles();
+        onNotify(`Moved "${baseName}"`);
+      } catch (e: any) {
+        onNotify(e.message, true);
+      }
+    }
+  }
+
+  function openRenameModal(item: any) {
+    contextMenu = null;
+    renameModal = { item, newName: item.name };
+  }
+
+  async function submitRename(e?: Event) {
+    e?.preventDefault();
+    if (!renameModal || !renameModal.newName.trim()) return;
+    const { item, newName } = renameModal;
+    const trimmed = newName.trim();
+    if (trimmed === item.name) {
+      renameModal = null;
+      return;
+    }
+    const parent = item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : '';
+    const to = parent ? `${parent}/${trimmed}` : trimmed;
     try {
-      await api(`/sites/${site.id}/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
-      await loadTabData('files');
+      await api(`/sites/${site.id}/files/rename`, {
+        method: 'POST',
+        body: JSON.stringify({ from: item.path, to }),
+      });
+      renameModal = null;
+      await refreshFiles();
+      onNotify(`Renamed to "${trimmed}"`);
+    } catch (err: any) {
+      onNotify(err.message, true);
+    }
+  }
+
+  function openChmodModal(item: any) {
+    contextMenu = null;
+    const raw = (item.permissions || (item.is_dir ? '0755' : '0644')).padStart(4, '0').slice(-4);
+    chmodModal = { item, mode: raw, recursive: false };
+  }
+
+  function permOctalValue(): number {
+    if (!chmodModal) return 0o755;
+    const parsed = parseInt(chmodModal.mode || '0', 8);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+
+  function hasPermBit(bit: number): boolean {
+    return (permOctalValue() & bit) === bit;
+  }
+
+  function togglePermBit(bit: number) {
+    if (!chmodModal) return;
+    const next = permOctalValue() ^ bit;
+    chmodModal.mode = next.toString(8).padStart(4, '0');
+  }
+
+  async function submitChmod(e?: Event) {
+    e?.preventDefault();
+    if (!chmodModal) return;
+    try {
+      await api(`/sites/${site.id}/files/chmod`, {
+        method: 'POST',
+        body: JSON.stringify({
+          path: chmodModal.item.path,
+          mode: chmodModal.mode,
+          recursive: chmodModal.recursive,
+        }),
+      });
+      const updatedName = chmodModal.item.name;
+      const updatedMode = chmodModal.mode;
+      chmodModal = null;
+      await refreshFiles();
+      onNotify(`Updated permissions for "${updatedName}" to ${updatedMode}`);
+    } catch (err: any) {
+      onNotify(err.message, true);
+    }
+  }
+
+  function openDeleteModal(item: any) {
+    contextMenu = null;
+    deleteModal = { item };
+  }
+
+  async function confirmDelete() {
+    if (!deleteModal) return;
+    const target = deleteModal.item;
+    try {
+      await api(`/sites/${site.id}/files?path=${encodeURIComponent(target.path)}`, { method: 'DELETE' });
+      deleteModal = null;
+      if (selectedFilePath === target.path) selectedFilePath = null;
+      await refreshFiles();
+      onNotify(`Deleted "${target.name}"`);
     } catch (e: any) {
       onNotify(e.message, true);
     }
   }
 
   async function compressItem(path: string) {
+    contextMenu = null;
     try {
       await api(`/sites/${site.id}/files/compress`, {
         method: 'POST',
         body: JSON.stringify({ paths: [path], dest: `${path}.zip`, format: 'zip' }),
       });
-      await loadTabData('files');
+      await refreshFiles();
       onNotify(`Compressed to ${path}.zip`);
     } catch (e: any) {
       onNotify(e.message, true);
@@ -487,15 +711,47 @@
   }
 
   async function extractItem(path: string) {
+    contextMenu = null;
     try {
       await api(`/sites/${site.id}/files/extract`, {
         method: 'POST',
         body: JSON.stringify({ archive: path, dest: currentDir || '.' }),
       });
-      await loadTabData('files');
+      await refreshFiles();
       onNotify(`Extracted ${path}`);
     } catch (e: any) {
       onNotify(e.message, true);
+    }
+  }
+
+  function handleFileKeydown(e: KeyboardEvent) {
+    if (activeTab !== 'files' || editingFile || renameModal || chmodModal || deleteModal || showNewFileModal || showNewFolderModal) {
+      if (e.key === 'Escape') contextMenu = null;
+      return;
+    }
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    if (e.key === 'Escape') {
+      contextMenu = null;
+      return;
+    }
+    const selected = fileEntries.find((f) => f.path === selectedFilePath);
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selected) {
+      e.preventDefault();
+      copyItem(selected);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x' && selected) {
+      e.preventDefault();
+      cutItem(selected);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && fileClipboard) {
+      e.preventDefault();
+      pasteItem();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r' && selected) {
+      e.preventDefault();
+      openRenameModal(selected);
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected) {
+      e.preventDefault();
+      openDeleteModal(selected);
     }
   }
 
@@ -553,6 +809,8 @@
     }
   }
 </script>
+
+<svelte:window onkeydown={handleFileKeydown} onclick={() => { contextMenu = null; }} />
 
 <div class="space-y-6">
   <!-- Site Hero Banner -->
@@ -1001,126 +1259,366 @@
 
   <!-- Tab 7: File Manager -->
   {:else if activeTab === 'files'}
-    <div class="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 pb-4 dark:border-slate-800">
-        <div class="flex items-center gap-2 text-sm font-medium">
-          <button type="button" onclick={() => openDir('')} class="font-semibold text-teal-700 hover:underline dark:text-teal-400">root</button>
-          {#if currentDir}
-            <span class="font-mono text-slate-600 dark:text-slate-300">/ {currentDir}</span>
+    {#snippet treeBranch(dirPath: string, depth: number)}
+      {@const children = treeDirs[dirPath] || []}
+      {#each children as dir}
+        <div>
+          <div
+            class={`group flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm transition ${
+              currentDir === dir.path
+                ? 'bg-teal-50 font-semibold text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                : 'text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/60'
+            }`}
+            style={`padding-left: ${depth * 14 + 8}px`}
+          >
+            <button
+              type="button"
+              onclick={() => toggleTreeDir(dir.path)}
+              aria-label={`Toggle ${dir.name}`}
+              class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-700"
+            >
+              <svg class={`h-3.5 w-3.5 transition-transform ${expandedDirs[dir.path] ? 'rotate-90' : ''}`} viewBox="0 0 20 20" fill="currentColor">
+                <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onclick={() => openDir(dir.path)}
+              class="flex min-w-0 flex-1 items-center gap-2 text-left"
+            >
+              <svg class={`h-4 w-4 shrink-0 ${currentDir === dir.path ? 'text-teal-600 dark:text-teal-400' : 'text-amber-500/90'}`} viewBox="0 0 24 24" fill="currentColor">
+                <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+              </svg>
+              <span class="truncate">{dir.name}</span>
+            </button>
+          </div>
+          {#if expandedDirs[dir.path]}
+            {@render treeBranch(dir.path, depth + 1)}
           {/if}
         </div>
+      {/each}
+    {/snippet}
 
-        <div class="relative">
-          <input bind:this={fileUploadInput} type="file" multiple class="hidden" onchange={uploadFiles} />
-          <button
-            type="button"
-            disabled={uploadingFiles}
-            onclick={() => (showAddMenu = !showAddMenu)}
-            class="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-800 disabled:opacity-50"
-          >
-            <span>{uploadingFiles ? 'Uploading...' : 'Add New'}</span>
-            <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
-              <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />
-            </svg>
-          </button>
+    <div class="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="flex flex-col lg:flex-row">
+        <!-- Left Sidebar: Add New + Directory Tree -->
+        <aside class="w-full shrink-0 border-b border-slate-200/80 bg-slate-50/60 p-4 lg:w-64 lg:border-b-0 lg:border-r dark:border-slate-800 dark:bg-[#0D1418]">
+          <div class="relative mb-4">
+            <input bind:this={fileUploadInput} type="file" multiple class="hidden" onchange={uploadFiles} />
+            <button
+              type="button"
+              disabled={uploadingFiles}
+              onclick={(e) => { e.stopPropagation(); showAddMenu = !showAddMenu; }}
+              class="flex w-full items-center justify-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-800 disabled:opacity-50"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14" />
+              </svg>
+              <span>{uploadingFiles ? 'Uploading...' : 'Add New'}</span>
+            </button>
 
-          {#if showAddMenu}
-            <div class="absolute right-0 z-20 mt-2 w-52 overflow-hidden rounded-xl border border-slate-200/80 bg-white py-1.5 shadow-xl dark:border-slate-700 dark:bg-[#11191D]">
+            {#if showAddMenu}
+              <div class="absolute left-0 right-0 z-30 mt-2 overflow-hidden rounded-xl border border-slate-200/90 bg-white py-1.5 shadow-xl dark:border-slate-700 dark:bg-[#11191D]">
+                <button
+                  type="button"
+                  onclick={() => { showAddMenu = false; showNewFileModal = true; }}
+                  class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <svg class="h-4 w-4 text-teal-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M14 2v6h6M12 18v-6M9 15h6" />
+                  </svg>
+                  <span>Add new file</span>
+                </button>
+                <button
+                  type="button"
+                  onclick={() => { showAddMenu = false; showNewFolderModal = true; }}
+                  class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <svg class="h-4 w-4 text-amber-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v6M9 14h6" />
+                  </svg>
+                  <span>Add new folder</span>
+                </button>
+                <button
+                  type="button"
+                  onclick={() => { showAddMenu = false; fileUploadInput?.click(); }}
+                  class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <svg class="h-4 w-4 text-sky-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" />
+                  </svg>
+                  <span>Upload file</span>
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Folder Tree -->
+          <div class="max-h-[520px] space-y-0.5 overflow-y-auto pr-1">
+            <div
+              class={`flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm transition ${
+                currentDir === ''
+                  ? 'bg-teal-50 font-semibold text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                  : 'text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/60'
+              }`}
+            >
               <button
                 type="button"
-                onclick={() => {
-                  showAddMenu = false;
-                  showNewFileModal = true;
-                }}
-                class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                onclick={() => toggleTreeDir('')}
+                aria-label="Toggle root"
+                class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
               >
-                <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M14 2v6h6M12 18v-6M9 15h6" />
+                <svg class={`h-3.5 w-3.5 transition-transform ${expandedDirs[''] ? 'rotate-90' : ''}`} viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z" clip-rule="evenodd" />
                 </svg>
-                <span>Add new file</span>
               </button>
+              <button type="button" onclick={() => openDir('')} class="flex flex-1 items-center gap-2 text-left">
+                <svg class="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                </svg>
+                <span>Files</span>
+              </button>
+            </div>
+            {#if expandedDirs['']}
+              {@render treeBranch('', 1)}
+            {/if}
+          </div>
+        </aside>
+
+        <!-- Right Main Pane -->
+        <div
+          class="flex min-w-0 flex-1 flex-col"
+          oncontextmenu={(e) => openContextMenu(e, null)}
+        >
+          <!-- Top Breadcrumb & Toolbar -->
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 px-5 py-3.5 dark:border-slate-800">
+            <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
               <button
                 type="button"
-                onclick={() => {
-                  showAddMenu = false;
-                  showNewFolderModal = true;
-                }}
-                class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                onclick={refreshFiles}
+                title="Refresh"
+                class="mr-1 rounded-lg border border-slate-200/80 p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-teal-700 dark:border-slate-700 dark:hover:bg-slate-800"
               >
-                <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v6M9 14h6" />
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M23 4v6h-6M1 20v-6h6" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
                 </svg>
-                <span>Add new folder</span>
               </button>
-              <button
-                type="button"
-                onclick={() => {
-                  showAddMenu = false;
-                  fileUploadInput?.click();
-                }}
-                class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" />
-                </svg>
-                <span>Upload file</span>
+              <button type="button" onclick={() => openDir('')} class="font-semibold text-teal-700 hover:underline dark:text-teal-400">
+                Files
               </button>
+              {#if currentDir}
+                {#each currentDir.split('/') as seg, idx}
+                  {@const segPath = currentDir.split('/').slice(0, idx + 1).join('/')}
+                  <span class="text-slate-400">/</span>
+                  <button
+                    type="button"
+                    onclick={() => openDir(segPath)}
+                    class="rounded px-1 py-0.5 font-mono text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    {seg}
+                  </button>
+                {/each}
+              {/if}
+            </div>
+
+            <div class="flex items-center gap-2">
+              {#if fileClipboard}
+                <div class="flex items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50/80 px-2.5 py-1 text-xs font-medium text-teal-800 dark:border-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
+                  <span>{fileClipboard.mode === 'cut' ? 'Cut' : 'Copy'}: {fileClipboard.item.name}</span>
+                  <button
+                    type="button"
+                    onclick={pasteItem}
+                    class="rounded-md bg-teal-700 px-2 py-0.5 font-semibold text-white hover:bg-teal-800"
+                  >
+                    Paste
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => (fileClipboard = null)}
+                    title="Clear clipboard"
+                    class="px-1 text-teal-600 hover:text-rose-600"
+                  >
+                    ×
+                  </button>
+                </div>
+              {/if}
+              <input
+                type="text"
+                bind:value={fileSearch}
+                placeholder="Filter files..."
+                class="w-40 rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
+          </div>
+
+          {#if editingFile}
+            <div class="space-y-3 p-5">
+              <div class="flex items-center justify-between text-sm font-semibold">
+                <span class="font-mono text-teal-700 dark:text-teal-400">Editing: {editingFile.path}</span>
+                <div class="flex gap-2">
+                  <button type="button" onclick={() => (editingFile = null)} class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Back to Files</button>
+                  <button type="button" onclick={saveEditingFile} class="rounded-lg bg-teal-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">Save File</button>
+                </div>
+              </div>
+              <textarea rows="18" bind:value={editingFile.content} class="w-full rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100 dark:border-slate-700"></textarea>
+            </div>
+          {:else}
+            <div class="min-h-[420px] flex-1 overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead>
+                  <tr class="border-b border-slate-200/80 bg-slate-50/50 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/40">
+                    <th class="px-5 py-3">Name</th>
+                    <th class="px-4 py-3">Owner</th>
+                    <th class="px-4 py-3">Permissions</th>
+                    <th class="px-4 py-3">Size</th>
+                    <th class="px-5 py-3">Date</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#if filteredFileEntries.length === 0}
+                    <tr>
+                      <td colspan="5" class="px-5 py-16 text-center text-sm text-slate-400">
+                        This folder is empty. Right-click anywhere here or use <strong>Add New</strong> to create or upload files.
+                      </td>
+                    </tr>
+                  {/if}
+                  {#each filteredFileEntries as item}
+                    <tr
+                      onclick={() => (selectedFilePath = item.path)}
+                      ondblclick={() => (item.is_dir ? openDir(item.path) : openFile(item.path))}
+                      oncontextmenu={(e) => openContextMenu(e, item)}
+                      class={`cursor-pointer select-none border-b border-slate-100 last:border-b-0 transition dark:border-slate-800/60 ${
+                        selectedFilePath === item.path
+                          ? 'bg-teal-50/80 dark:bg-teal-950/40'
+                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/30'
+                      } ${fileClipboard?.mode === 'cut' && fileClipboard.item.path === item.path ? 'opacity-50' : ''}`}
+                    >
+                      <td class="px-5 py-2.5 font-medium">
+                        <div class="flex items-center gap-2.5">
+                          {#if item.is_dir}
+                            <svg class="h-4 w-4 shrink-0 text-amber-500" viewBox="0 0 24 24" fill="currentColor">
+                              <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                            </svg>
+                            <button
+                              type="button"
+                              onclick={(e) => { e.stopPropagation(); openDir(item.path); }}
+                              class="font-semibold text-slate-800 hover:text-teal-700 hover:underline dark:text-slate-100 dark:hover:text-teal-400"
+                            >
+                              {item.name}
+                            </button>
+                          {:else}
+                            <svg class="h-4 w-4 shrink-0 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M14 2v6h6" />
+                            </svg>
+                            <button
+                              type="button"
+                              onclick={(e) => { e.stopPropagation(); openFile(item.path); }}
+                              class="text-slate-700 hover:text-teal-700 hover:underline dark:text-slate-200 dark:hover:text-teal-400"
+                            >
+                              {item.name}
+                            </button>
+                          {/if}
+                        </div>
+                      </td>
+                      <td class="px-4 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400">{item.owner || `${site.site_user}:${site.site_user}`}</td>
+                      <td class="px-4 py-2.5 font-mono text-xs text-slate-600 dark:text-slate-300">{item.permissions}</td>
+                      <td class="px-4 py-2.5 font-mono text-xs tabular-nums text-slate-500">{item.is_dir ? '-' : formatBytes(item.size)}</td>
+                      <td class="px-5 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400">{formatFileDate(item.modified)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
             </div>
           {/if}
         </div>
       </div>
-
-      {#if editingFile}
-        <div class="space-y-2 pt-2">
-          <div class="flex items-center justify-between text-sm font-semibold">
-            <span>Editing: {editingFile.path}</span>
-            <button type="button" onclick={() => (editingFile = null)} class="text-slate-500 hover:underline">Close</button>
-          </div>
-          <textarea rows="16" bind:value={editingFile.content} class="w-full rounded-xl border border-slate-200 bg-slate-950 p-3.5 font-mono text-sm text-slate-100 dark:border-slate-700"></textarea>
-          <button type="button" onclick={saveEditingFile} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Save File</button>
-        </div>
-      {:else}
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm">
-            <thead>
-              <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
-                <th class="py-3">Name</th>
-                <th class="py-3">Size</th>
-                <th class="py-3">Perms</th>
-                <th class="py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each fileEntries as item}
-                <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
-                  <td class="py-3 font-medium">
-                    {#if item.is_dir}
-                      <button type="button" onclick={() => openDir(item.path)} class="font-semibold text-teal-700 hover:underline dark:text-teal-400">[{item.name}]</button>
-                    {:else}
-                      <button type="button" onclick={() => openFile(item.path)} class="hover:underline">{item.name}</button>
-                    {/if}
-                  </td>
-                  <td class="py-3 font-mono text-xs tabular-nums text-slate-500">{item.is_dir ? '-' : formatBytes(item.size)}</td>
-                  <td class="py-3 font-mono text-xs text-slate-500">{item.permissions}</td>
-                  <td class="py-3 text-right space-x-3">
-                    {#if !item.is_dir}
-                      <a href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(item.path)}&token=${getToken()}`} class="font-medium text-teal-700 hover:underline dark:text-teal-400">Download</a>
-                    {/if}
-                    <button type="button" onclick={() => compressItem(item.path)} class="font-medium text-slate-600 hover:underline dark:text-slate-300">Zip</button>
-                    {#if item.name.toLowerCase().endsWith('.zip') || item.name.toLowerCase().endsWith('.tar.gz') || item.name.toLowerCase().endsWith('.tgz')}
-                      <button type="button" onclick={() => extractItem(item.path)} class="font-semibold text-emerald-600 hover:underline">Extract</button>
-                    {/if}
-                    <button type="button" onclick={() => removeFile(item.path)} class="font-medium text-rose-600 hover:underline">Delete</button>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
     </div>
+
+    <!-- Floating Right-Click Context Menu -->
+    {#if contextMenu}
+      <div
+        onclick={(e) => e.stopPropagation()}
+        oncontextmenu={(e) => e.preventDefault()}
+        role="menu"
+        tabindex="-1"
+        style={`left: ${contextMenu.x}px; top: ${contextMenu.y}px;`}
+        class="fixed z-50 w-56 overflow-hidden rounded-xl border border-slate-200/90 bg-white py-1.5 text-sm shadow-2xl dark:border-slate-700 dark:bg-[#11191D]"
+      >
+        {#if contextMenu.item}
+          {@const ctx = contextMenu.item}
+          {#if !ctx.is_dir}
+            <button type="button" onclick={() => openFile(ctx.path)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
+              <span>Edit File</span>
+            </button>
+            <a
+              href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(ctx.path)}&token=${getToken()}`}
+              onclick={() => (contextMenu = null)}
+              class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <span>Download</span>
+            </a>
+            <div class="my-1 border-t border-slate-100 dark:border-slate-800"></div>
+          {/if}
+          <button type="button" onclick={() => openChmodModal(ctx)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
+            <span>Change Permissions</span>
+          </button>
+          <button type="button" onclick={() => compressItem(ctx.path)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
+            <span>Compress</span>
+          </button>
+          {#if !ctx.is_dir && (ctx.name.toLowerCase().endsWith('.zip') || ctx.name.toLowerCase().endsWith('.tar.gz') || ctx.name.toLowerCase().endsWith('.tgz'))}
+            <button type="button" onclick={() => extractItem(ctx.path)} class="flex w-full items-center justify-between px-3.5 py-2 text-left font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-slate-800">
+              <span>Extract Archive</span>
+            </button>
+          {/if}
+          <div class="my-1 border-t border-slate-100 dark:border-slate-800"></div>
+          <button type="button" onclick={() => copyItem(ctx)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
+            <span>Copy</span>
+            <span class="text-xs text-slate-400">Ctrl+C</span>
+          </button>
+          <button type="button" onclick={() => cutItem(ctx)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
+            <span>Cut</span>
+            <span class="text-xs text-slate-400">Ctrl+X</span>
+          </button>
+          <button
+            type="button"
+            disabled={!fileClipboard}
+            onclick={pasteItem}
+            class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <span>Paste</span>
+            <span class="text-xs text-slate-400">Ctrl+V</span>
+          </button>
+          <div class="my-1 border-t border-slate-100 dark:border-slate-800"></div>
+          <button type="button" onclick={() => openRenameModal(ctx)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
+            <span>Rename</span>
+            <span class="text-xs text-slate-400">Ctrl+R</span>
+          </button>
+          <button type="button" onclick={() => openDeleteModal(ctx)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/30">
+            <span>Delete</span>
+            <span class="text-xs opacity-70">Del / ⌫</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            disabled={!fileClipboard}
+            onclick={pasteItem}
+            class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <span>Paste</span>
+            <span class="text-xs text-slate-400">Ctrl+V</span>
+          </button>
+          <div class="my-1 border-t border-slate-100 dark:border-slate-800"></div>
+          <button type="button" onclick={() => { contextMenu = null; showNewFileModal = true; }} class="flex w-full items-center px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 dark:text-slate-200 dark:hover:bg-slate-800">Add new file</button>
+          <button type="button" onclick={() => { contextMenu = null; showNewFolderModal = true; }} class="flex w-full items-center px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 dark:text-slate-200 dark:hover:bg-slate-800">Add new folder</button>
+          <button type="button" onclick={() => { contextMenu = null; fileUploadInput?.click(); }} class="flex w-full items-center px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 dark:text-slate-200 dark:hover:bg-slate-800">Upload file</button>
+          <button type="button" onclick={() => { contextMenu = null; refreshFiles(); }} class="flex w-full items-center px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 dark:text-slate-200 dark:hover:bg-slate-800">Refresh</button>
+        {/if}
+      </div>
+    {/if}
 
     {#if showNewFileModal}
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
@@ -1160,6 +1658,97 @@
               <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Create Folder</button>
             </div>
           </form>
+        </div>
+      </div>
+    {/if}
+
+    {#if renameModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Rename</h3>
+            <button type="button" onclick={() => (renameModal = null)} class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20">Close</button>
+          </div>
+          <form onsubmit={submitRename} class="space-y-4 p-6">
+            <div>
+              <label for="renameinput" class="block text-sm font-medium text-slate-700 dark:text-slate-300">New Name</label>
+              <input id="renameinput" type="text" required bind:value={renameModal.newName} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div class="flex justify-end gap-2.5">
+              <button type="button" onclick={() => (renameModal = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Save Name</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
+
+    {#if chmodModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Change Permissions</h3>
+            <button type="button" onclick={() => (chmodModal = null)} class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20">Close</button>
+          </div>
+          <form onsubmit={submitChmod} class="space-y-4 p-6">
+            <div class="rounded-xl bg-slate-50 px-3.5 py-2 font-mono text-xs text-slate-600 dark:bg-slate-900 dark:text-slate-300">
+              {chmodModal.item.path}
+            </div>
+            <div class="grid grid-cols-3 gap-3 text-xs">
+              <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div class="mb-2 font-semibold text-slate-700 dark:text-slate-200">Owner</div>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o400)} onchange={() => togglePermBit(0o400)} /> Read</label>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o200)} onchange={() => togglePermBit(0o200)} /> Write</label>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o100)} onchange={() => togglePermBit(0o100)} /> Execute</label>
+              </div>
+              <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div class="mb-2 font-semibold text-slate-700 dark:text-slate-200">Group</div>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o040)} onchange={() => togglePermBit(0o040)} /> Read</label>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o020)} onchange={() => togglePermBit(0o020)} /> Write</label>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o010)} onchange={() => togglePermBit(0o010)} /> Execute</label>
+              </div>
+              <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div class="mb-2 font-semibold text-slate-700 dark:text-slate-200">Public</div>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o004)} onchange={() => togglePermBit(0o004)} /> Read</label>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o002)} onchange={() => togglePermBit(0o002)} /> Write</label>
+                <label class="flex items-center gap-2 py-0.5"><input type="checkbox" checked={hasPermBit(0o001)} onchange={() => togglePermBit(0o001)} /> Execute</label>
+              </div>
+            </div>
+            <div>
+              <label for="chmodoctal" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Octal Mode</label>
+              <input id="chmodoctal" type="text" required pattern="[0-7]{3,4}" bind:value={chmodModal.mode} placeholder="0755" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            {#if chmodModal.item.is_dir}
+              <label class="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+                <input type="checkbox" bind:checked={chmodModal.recursive} />
+                <span>Apply recursively to subdirectories and files</span>
+              </label>
+            {/if}
+            <div class="flex justify-end gap-2.5">
+              <button type="button" onclick={() => (chmodModal = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Apply Permissions</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
+
+    {#if deleteModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-rose-700 px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Confirm Delete</h3>
+            <button type="button" onclick={() => (deleteModal = null)} class="rounded-lg bg-white/10 px-3 py-1 text-sm hover:bg-white/20">Close</button>
+          </div>
+          <div class="space-y-4 p-6">
+            <p class="text-sm text-slate-700 dark:text-slate-300">
+              Are you sure you want to permanently delete <strong class="font-mono">{deleteModal.item.name}</strong>?
+            </p>
+            <div class="flex justify-end gap-2.5">
+              <button type="button" onclick={() => (deleteModal = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="button" onclick={confirmDelete} class="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700">Delete</button>
+            </div>
+          </div>
         </div>
       </div>
     {/if}

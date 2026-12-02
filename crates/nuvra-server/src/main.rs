@@ -122,6 +122,7 @@ async fn main() {
         .route("/sites/:id/files/download", get(sites::download_file))
         .route("/sites/:id/files/rename", post(sites::rename_file))
         .route("/sites/:id/files/copy", post(sites::copy_file))
+        .route("/sites/:id/files/chmod", post(sites::chmod_file))
         .route("/sites/:id/files/compress", post(sites::compress_files))
         .route("/sites/:id/files/extract", post(sites::extract_file))
         .route("/sites/:id/crons", get(sites::list_crons).post(sites::create_cron))

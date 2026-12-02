@@ -862,6 +862,9 @@ impl SystemBackend for LinuxSystemBackend {
     fn read_file(&self, site: &Site, rel: &str) -> BackendResult<String> {
         fs_read_file(&Self::site_htdocs(site), rel)
     }
+    fn read_file_bytes(&self, site: &Site, rel: &str) -> BackendResult<Vec<u8>> {
+        fs_read_file_bytes(&Self::site_htdocs(site), rel)
+    }
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()> {
         fs_write_file(&Self::site_htdocs(site), rel, content)
     }
@@ -876,6 +879,9 @@ impl SystemBackend for LinuxSystemBackend {
     }
     fn copy_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
         fs_copy_path(&Self::site_htdocs(site), from_rel, to_rel)
+    }
+    fn chmod_path(&self, site: &Site, rel: &str, mode: u32, recursive: bool) -> BackendResult<()> {
+        fs_chmod_path(&Self::site_htdocs(site), rel, mode, recursive)
     }
     fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()> {
         fs_compress_paths(&Self::site_htdocs(site), rel_paths, dest_rel, format)
