@@ -222,14 +222,29 @@ pub async fn create_firewall_rule(
     Json(req): Json<CreateFirewallReq>,
 ) -> ApiResult<FirewallRule> {
     require_admin(&auth)?;
+    let port = req.port_range.trim();
+    if port.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Port / Range is required"));
+    }
+    let src_val = match req.source_type {
+        FirewallSourceType::Anyone => "0.0.0.0/0".to_string(),
+        FirewallSourceType::Cloudflare => "Cloudflare IPs".to_string(),
+        FirewallSourceType::CustomIp => {
+            let v = req.source_value.trim();
+            if v.is_empty() {
+                return Err(err(StatusCode::BAD_REQUEST, "Custom IP / CIDR is required"));
+            }
+            v.to_string()
+        }
+    };
     let rule = state
         .db
         .add_firewall_rule(
-            &req.port_range,
-            &req.protocol,
+            port,
+            &req.protocol.trim().to_lowercase(),
             &req.source_type,
-            &req.source_value,
-            &req.description,
+            &src_val,
+            req.description.trim(),
             true,
         )
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -260,14 +275,51 @@ pub async fn get_settings(State(state): State<AppState>, auth: AuthUser) -> ApiR
     Ok(Json(state.db.get_kv::<ServerSettings>("server_settings").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
 }
 
+#[derive(Deserialize)]
+pub struct UpdateSettingsReq {
+    pub custom_domain: Option<String>,
+    pub custom_domain_ssl: bool,
+    pub language: String,
+    pub timezone: String,
+    pub panel_basic_auth_enabled: bool,
+    pub panel_basic_auth_user: Option<String>,
+    pub panel_basic_auth_password: Option<String>,
+}
+
 pub async fn update_settings(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(settings): Json<ServerSettings>,
+    Json(req): Json<UpdateSettingsReq>,
 ) -> ApiResult<ServerSettings> {
     require_admin(&auth)?;
+    let existing = state.db.get_kv::<ServerSettings>("server_settings").unwrap_or_default();
+    let new_pw_hash = match req.panel_basic_auth_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pw) => Some(nuvra_db::hash_password(pw).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?),
+        None => existing.panel_basic_auth_password_hash,
+    };
+    let basic_user = req
+        .panel_basic_auth_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if req.panel_basic_auth_enabled && (basic_user.is_none() || new_pw_hash.is_none()) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Username and password are required to enable Panel Basic Auth",
+        ));
+    }
+    let settings = ServerSettings {
+        custom_domain: req.custom_domain,
+        custom_domain_ssl: req.custom_domain_ssl,
+        language: req.language,
+        timezone: req.timezone,
+        panel_basic_auth_enabled: req.panel_basic_auth_enabled,
+        panel_basic_auth_user: basic_user,
+        panel_basic_auth_password_hash: new_pw_hash,
+    };
     state.db.set_kv("server_settings", &settings).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.settings.update", "server_settings", "Updated global server settings", &auth.ip);
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.settings.update", "server_settings", &format!("Updated settings (panel_basic_auth={})", settings.panel_basic_auth_enabled), &auth.ip);
     Ok(Json(settings))
 }
 

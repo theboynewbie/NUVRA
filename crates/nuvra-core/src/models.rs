@@ -481,6 +481,8 @@ pub struct ServerSettings {
     pub timezone: String,
     pub panel_basic_auth_enabled: bool,
     pub panel_basic_auth_user: Option<String>,
+    #[serde(default)]
+    pub panel_basic_auth_password_hash: Option<String>,
 }
 
 impl Default for ServerSettings {
@@ -492,6 +494,7 @@ impl Default for ServerSettings {
             timezone: "UTC".to_string(),
             panel_basic_auth_enabled: false,
             panel_basic_auth_user: None,
+            panel_basic_auth_password_hash: None,
         }
     }
 }

@@ -308,16 +308,44 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn sync_firewall(&self, rules: &[FirewallRule]) -> BackendResult<String> {
+        let _ = Self::run_cmd("ufw", &["--force", "reset"]);
+        let _ = Self::run_cmd("ufw", &["default", "deny", "incoming"]);
+        let _ = Self::run_cmd("ufw", &["default", "allow", "outgoing"]);
         for r in rules.iter().filter(|r| r.enabled) {
-            let src = match r.source_type {
-                FirewallSourceType::Anyone => "any",
-                _ => r.source_value.as_str(),
-            };
-            let _ = Self::run_cmd(
-                "ufw",
-                &["allow", "from", src, "to", "any", "port", &r.port_range, "proto", &r.protocol],
-            );
+            let proto = r.protocol.trim().to_lowercase();
+            let port = r.port_range.trim();
+            if port.is_empty() {
+                continue;
+            }
+            match r.source_type {
+                FirewallSourceType::Anyone => {
+                    let rule_spec = if proto == "tcp" || proto == "udp" {
+                        format!("{}/{}", port, proto)
+                    } else {
+                        port.to_string()
+                    };
+                    let _ = Self::run_cmd("ufw", &["allow", &rule_spec]);
+                }
+                FirewallSourceType::CustomIp => {
+                    let src = r.source_value.trim();
+                    if !src.is_empty() {
+                        let _ = Self::run_cmd(
+                            "ufw",
+                            &["allow", "from", src, "to", "any", "port", port, "proto", &proto],
+                        );
+                    }
+                }
+                FirewallSourceType::Cloudflare => {
+                    for cidr in crate::backend::CLOUDFLARE_IPV4_DEFAULT {
+                        let _ = Self::run_cmd(
+                            "ufw",
+                            &["allow", "from", cidr, "to", "any", "port", port, "proto", &proto],
+                        );
+                    }
+                }
+            }
         }
+        let _ = Self::run_cmd("ufw", &["--force", "enable"]);
         Ok("UFW rules synchronized".to_string())
     }
 

@@ -80,6 +80,7 @@
     panel_basic_auth_enabled: false,
     panel_basic_auth_user: '',
   });
+  let panelBasicPass = $state('');
   let dbServers = $state<any[]>([]);
   let dbsName = $state('');
   let dbsEngine = $state('MySQL 8.0');
@@ -294,8 +295,10 @@
           ...settings,
           custom_domain: settings.custom_domain || null,
           panel_basic_auth_user: settings.panel_basic_auth_user || null,
+          panel_basic_auth_password: panelBasicPass || null,
         }),
       });
+      panelBasicPass = '';
       onNotify('Settings saved');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -691,12 +694,15 @@
 
       <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <h2 class="text-base font-semibold">NUVRA Panel Basic Authentication</h2>
-        <div class="flex flex-wrap items-center gap-3">
+        <div class="grid gap-3 md:grid-cols-4 md:items-center">
           <label class="flex items-center gap-2 text-sm">
             <input type="checkbox" bind:checked={settings.panel_basic_auth_enabled} /> Enable Basic Auth in front of NUVRA
           </label>
-          <input type="text" placeholder="Username" bind:value={settings.panel_basic_auth_user} class="rounded-xl border border-slate-200 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={saveSettings} class="rounded-xl bg-teal-700 px-4 py-1.5 text-sm text-white">Save</button>
+          <input type="text" placeholder="Username" bind:value={settings.panel_basic_auth_user} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <PasswordInput bind:value={panelBasicPass} ariaLabel="Panel Basic Auth Password" class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <div>
+            <button type="button" onclick={saveSettings} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Save</button>
+          </div>
         </div>
       </div>
     </div>

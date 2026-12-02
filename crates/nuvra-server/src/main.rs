@@ -4,7 +4,10 @@ mod routes;
 mod state;
 
 use axum::{
-    extract::DefaultBodyLimit,
+    body::Body,
+    extract::{DefaultBodyLimit, State},
+    http::{header, Request, Response, StatusCode},
+    middleware::{self, Next},
     routing::{any, delete, get, post, put},
     Router,
 };
@@ -149,6 +152,7 @@ async fn main() {
         .route("/phpmyadmin/", any(phpmyadmin::proxy_phpmyadmin))
         .route("/phpmyadmin/*path", any(phpmyadmin::proxy_phpmyadmin))
         .fallback(embed::static_handler)
+        .layer(middleware::from_fn_with_state(app_state.clone(), panel_basic_auth_mw))
         .layer(CorsLayer::permissive())
         .with_state(app_state);
 
@@ -157,4 +161,54 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind server");
     info!("NUVRA Control Panel running at http://localhost:{}", port);
     axum::serve(listener, app).await.expect("serve");
+}
+
+async fn panel_basic_auth_mw(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    if req.uri().path() == "/api/health" {
+        return next.run(req).await;
+    }
+
+    let settings = state
+        .db
+        .get_kv::<nuvra_core::models::ServerSettings>("server_settings")
+        .unwrap_or_default();
+    if !settings.panel_basic_auth_enabled {
+        return next.run(req).await;
+    }
+
+    let (Some(expected_user), Some(expected_hash)) = (
+        settings.panel_basic_auth_user.as_deref(),
+        settings.panel_basic_auth_password_hash.as_deref(),
+    ) else {
+        return next.run(req).await;
+    };
+
+    let authorized = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Basic "))
+        .and_then(|b64| data_encoding::BASE64.decode(b64.trim().as_bytes()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|creds| {
+            creds
+                .split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string()))
+        })
+        .map(|(u, p)| u == expected_user && auth::verify_password(&p, expected_hash))
+        .unwrap_or(false);
+
+    if authorized {
+        next.run(req).await
+    } else {
+        Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::WWW_AUTHENTICATE, "Basic realm=\"NUVRA Control Panel\"")
+            .body(Body::from("Authentication required"))
+            .unwrap()
+    }
 }
