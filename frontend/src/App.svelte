@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, getToken, setToken } from './lib/api';
   import nuvraLogo from './assets/nuvra-logo.webp';
+  import nuvraIcon from './assets/nuvra-icon.webp';
   import MetricChart from './lib/components/MetricChart.svelte';
   import SiteDetail from './lib/components/SiteDetail.svelte';
   import AdminArea from './lib/components/AdminArea.svelte';
@@ -454,24 +455,31 @@
     <div class="flex min-h-screen items-center justify-center text-base text-slate-500">Loading NUVRA...</div>
   {:else if !user}
     <main class="flex min-h-screen items-center justify-center p-4">
-      <div class="w-full {needsSetup ? 'max-w-lg' : 'max-w-md'} rounded-2xl border border-slate-200/80 bg-white p-8 shadow-lg shadow-slate-900/5 dark:border-slate-800 dark:bg-[#11191D]">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-3">
-            <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-teal-500 to-teal-700 text-base font-bold text-white shadow-sm">N</div>
-            <div>
-              <h1 class="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">NUVRA</h1>
-              <p class="text-sm text-slate-500 dark:text-slate-400">
-                {needsSetup ? 'Initial Administrator Setup' : 'Calm Cloud Server Console'}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onclick={() => (dark = !dark)}
-            class="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            {dark ? 'Light' : 'Dark'}
-          </button>
+      <div class="relative w-full {needsSetup ? 'max-w-lg' : 'max-w-md'} rounded-2xl border border-slate-200/80 bg-white p-8 shadow-lg shadow-slate-900/5 dark:border-slate-800 dark:bg-[#11191D]">
+        <button
+          type="button"
+          onclick={() => (dark = !dark)}
+          title={dark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          aria-label="Toggle theme"
+          class="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200/90 bg-slate-50/80 text-slate-600 transition hover:border-teal-500/40 hover:bg-teal-50/60 hover:text-teal-700 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-teal-500/40 dark:hover:bg-slate-800 dark:hover:text-teal-300"
+        >
+          {#if dark}
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4" />
+              <path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41" />
+            </svg>
+          {:else}
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          {/if}
+        </button>
+
+        <div class="flex flex-col items-center text-center">
+          <img src={nuvraIcon} alt="Logo" class="h-16 w-16 object-contain select-none" />
+          <p class="mt-2 text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
+            {needsSetup ? 'Initial Administrator Setup' : 'Calm Cloud Server Console'}
+          </p>
         </div>
 
         {#if needsSetup}
@@ -603,9 +611,7 @@
         <div class="flex h-16 items-center justify-between border-b border-slate-800/80 px-4">
           <div class="flex items-center gap-3 overflow-hidden">
             {#if sidebarCollapsed}
-              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-teal-400 to-teal-700 text-base font-extrabold text-white shadow-sm">
-                N
-              </div>
+              <img src={nuvraIcon} alt="NUVRA" class="h-9 w-9 shrink-0 object-contain select-none" />
             {:else}
               <img src={nuvraLogo} alt="NUVRA" class="h-11 w-40 shrink-0 object-cover object-center select-none" />
             {/if}
