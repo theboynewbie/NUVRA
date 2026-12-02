@@ -675,9 +675,21 @@ impl SystemBackend for LinuxSystemBackend {
             )
             .is_ok()
             {
-                // Best-effort Redis Object Cache activation (non-fatal if offline)
-                if Self::run_cmd("wp", &["plugin", "install", "redis-cache", "--activate", &path_arg, "--allow-root"]).is_ok() {
-                    let _ = Self::run_cmd("wp", &["redis", "enable", &path_arg, "--allow-root"]);
+                if let Some(local_zip) = wordpress::cached_redis_plugin_zip(&cache_dir) {
+                    let zip_str = local_zip.to_string_lossy().to_string();
+                    if Self::run_cmd("wp", &["plugin", "install", &zip_str, "--activate", &path_arg, "--allow-root"]).is_ok() {
+                        let _ = Self::run_cmd("wp", &["redis", "enable", &path_arg, "--allow-root"]);
+                    }
+                } else {
+                    // Do not block site creation waiting for wordpress.org; install & enable in background
+                    let bg_path_arg = path_arg.clone();
+                    let bg_user = site.site_user.clone();
+                    std::thread::spawn(move || {
+                        if Self::run_cmd("wp", &["plugin", "install", "redis-cache", "--activate", &bg_path_arg, "--allow-root"]).is_ok() {
+                            let _ = Self::run_cmd("wp", &["redis", "enable", &bg_path_arg, "--allow-root"]);
+                            Self::chown_site(&bg_user);
+                        }
+                    });
                 }
             }
         }
