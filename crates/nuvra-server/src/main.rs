@@ -72,6 +72,12 @@ async fn main() {
         }
     });
 
+    // Pre-warm WordPress cache in background so first WordPress site creation is instant
+    let wp_cache_dir = data_dir.join("cache");
+    tokio::task::spawn_blocking(move || {
+        let _ = nuvra_core::wordpress::ensure_wordpress_cache(&wp_cache_dir);
+    });
+
     let app_state = AppState {
         db,
         backend,

@@ -606,7 +606,6 @@ impl SystemBackend for LinuxSystemBackend {
 
         let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
         fs::write(htdocs.join("wp-config.php"), wp_config)?;
-        Self::chown_site(&site.site_user);
 
         // If WP-CLI (`wp`) is installed on the server, complete `wp core install` automatically
         let htdocs_str = htdocs.to_string_lossy().to_string();
@@ -627,8 +626,8 @@ impl SystemBackend for LinuxSystemBackend {
                     "--allow-root",
                 ],
             );
-            Self::chown_site(&site.site_user);
         }
+        Self::chown_site(&site.site_user);
 
         Ok(format!("WordPress installed at {}", htdocs_str))
     }

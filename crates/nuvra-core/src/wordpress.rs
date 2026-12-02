@@ -3,17 +3,69 @@ use flate2::read::GzDecoder;
 use rand::Rng;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tar::Archive;
 
 const WP_TARBALL_URL: &str = "https://wordpress.org/latest.tar.gz";
+static WP_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// Downloads WordPress (cached at `cache_dir/wordpress-latest.tar.gz`) and extracts
-/// its contents directly into `target_dir` (stripping the leading `wordpress/` directory).
-pub fn download_and_extract_wordpress(target_dir: &Path, cache_dir: &Path) -> BackendResult<()> {
-    fs::create_dir_all(target_dir)?;
+fn extract_tarball_to_dir(tarball: &Path, dest_dir: &Path) -> BackendResult<()> {
+    fs::create_dir_all(dest_dir)?;
+
+    #[cfg(unix)]
+    {
+        if let Ok(status) = std::process::Command::new("tar")
+            .args([
+                "-xzf",
+                &tarball.to_string_lossy(),
+                "--strip-components=1",
+                "-C",
+                &dest_dir.to_string_lossy(),
+            ])
+            .status()
+        {
+            if status.success() && dest_dir.join("wp-settings.php").exists() {
+                return Ok(());
+            }
+        }
+    }
+
+    let file = File::open(tarball)?;
+    let gz = GzDecoder::new(BufReader::with_capacity(256 * 1024, file));
+    let mut archive = Archive::new(gz);
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let rel_path = entry.path()?.into_owned();
+        let stripped = match rel_path.strip_prefix("wordpress") {
+            Ok(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => continue,
+        };
+        let dest = dest_dir.join(stripped);
+        if entry.header().entry_type().is_dir() {
+            fs::create_dir_all(&dest)?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            entry.unpack(&dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `cache_dir/wordpress-unpacked` exists and is ready for instant cloning.
+pub fn ensure_wordpress_cache(cache_dir: &Path) -> BackendResult<PathBuf> {
+    let lock = WP_CACHE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
+
     fs::create_dir_all(cache_dir)?;
+    let unpacked_dir = cache_dir.join("wordpress-unpacked");
+    if unpacked_dir.join("wp-settings.php").exists() {
+        return Ok(unpacked_dir);
+    }
 
     let cached_tarball = cache_dir.join("wordpress-latest.tar.gz");
     if !cached_tarball.exists() || fs::metadata(&cached_tarball).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
@@ -28,7 +80,7 @@ pub fn download_and_extract_wordpress(target_dir: &Path, cache_dir: &Path) -> Ba
         let tmp_tarball = cache_dir.join("wordpress-latest.tar.gz.tmp");
         let mut reader = resp.into_reader();
         let mut out = File::create(&tmp_tarball)?;
-        let mut buf = [0u8; 32 * 1024];
+        let mut buf = [0u8; 64 * 1024];
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -40,29 +92,51 @@ pub fn download_and_extract_wordpress(target_dir: &Path, cache_dir: &Path) -> Ba
         fs::rename(&tmp_tarball, &cached_tarball)?;
     }
 
-    let file = File::open(&cached_tarball)?;
-    let gz = GzDecoder::new(BufReader::new(file));
-    let mut archive = Archive::new(gz);
+    let tmp_unpacked = cache_dir.join("wordpress-unpacked.tmp");
+    if tmp_unpacked.exists() {
+        let _ = fs::remove_dir_all(&tmp_unpacked);
+    }
+    extract_tarball_to_dir(&cached_tarball, &tmp_unpacked)?;
+    if unpacked_dir.exists() {
+        let _ = fs::remove_dir_all(&unpacked_dir);
+    }
+    fs::rename(&tmp_unpacked, &unpacked_dir)?;
+    Ok(unpacked_dir)
+}
 
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let rel_path = entry.path()?.into_owned();
-        let stripped = match rel_path.strip_prefix("wordpress") {
-            Ok(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => continue,
-        };
-        let dest = target_dir.join(stripped);
-        if entry.header().entry_type().is_dir() {
-            fs::create_dir_all(&dest)?;
+fn copy_dir_recursive(src: &Path, dst: &Path) -> BackendResult<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
         } else {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            entry.unpack(&dest)?;
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Downloads WordPress (cached & pre-extracted at `cache_dir/wordpress-unpacked`) and
+/// copies its contents into `target_dir` for near-instant provisioning.
+pub fn download_and_extract_wordpress(target_dir: &Path, cache_dir: &Path) -> BackendResult<()> {
+    fs::create_dir_all(target_dir)?;
+    let unpacked_dir = ensure_wordpress_cache(cache_dir)?;
+
+    #[cfg(unix)]
+    {
+        let src_dot = format!("{}/.", unpacked_dir.to_string_lossy());
+        let dst_str = target_dir.to_string_lossy().to_string();
+        let status = std::process::Command::new("cp")
+            .args(["-a", &src_dot, &dst_str])
+            .status()?;
+        if status.success() {
+            return Ok(());
         }
     }
 
-    Ok(())
+    copy_dir_recursive(&unpacked_dir, target_dir)
 }
 
 fn random_salt(len: usize) -> String {
