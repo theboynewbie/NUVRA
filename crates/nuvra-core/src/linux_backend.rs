@@ -92,8 +92,18 @@ impl LinuxSystemBackend {
             let _ = Command::new("apt-get")
                 .env("DEBIAN_FRONTEND", "noninteractive")
                 .args([
-                    "install", "-y", "--no-install-recommends",
-                    &fpm, &mysql, &curl, &gd, &mb, &xml, &zip, &intl, &bc,
+                    "install",
+                    "-y",
+                    "--no-install-recommends",
+                    fpm.as_str(),
+                    mysql.as_str(),
+                    curl.as_str(),
+                    gd.as_str(),
+                    mb.as_str(),
+                    xml.as_str(),
+                    zip.as_str(),
+                    intl.as_str(),
+                    bc.as_str(),
                 ])
                 .status();
             let _ = Self::run_cmd("systemctl", &["enable", "--now", &fpm]);
@@ -134,6 +144,44 @@ impl LinuxSystemBackend {
 
     fn site_htdocs(site: &Site) -> PathBuf {
         PathBuf::from(&site.root_dir)
+    }
+
+    fn detect_service_version(svc: &str) -> String {
+        let out = if svc == "nginx" {
+            Command::new("nginx").arg("-v").output().ok()
+        } else if let Some(ver) = svc.strip_prefix("php").and_then(|s| s.strip_suffix("-fpm")) {
+            Command::new(format!("php{}", ver))
+                .args(["-r", "echo PHP_VERSION;"])
+                .output()
+                .ok()
+        } else if svc == "mariadb" {
+            Command::new("mariadb").arg("--version").output().ok()
+        } else if svc == "redis-server" {
+            Command::new("redis-server").arg("--version").output().ok()
+        } else if svc == "varnish" {
+            Command::new("varnishd").arg("-V").output().ok()
+        } else {
+            None
+        };
+
+        if let Some(o) = out {
+            let combined = format!(
+                "{} {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            for token in combined.split(|c: char| !c.is_ascii_digit() && c != '.') {
+                let t = token.trim_matches('.');
+                if t.contains('.') && t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    return t.to_string();
+                }
+            }
+        }
+        if Self::run_cmd("systemctl", &["cat", svc]).is_ok() {
+            "installed".to_string()
+        } else {
+            "not installed".to_string()
+        }
     }
 }
 
@@ -403,44 +451,6 @@ impl SystemBackend for LinuxSystemBackend {
         Ok("UFW rules synchronized".to_string())
     }
 
-    fn detect_service_version(svc: &str) -> String {
-        let out = if svc == "nginx" {
-            Command::new("nginx").arg("-v").output().ok()
-        } else if let Some(ver) = svc.strip_prefix("php").and_then(|s| s.strip_suffix("-fpm")) {
-            Command::new(format!("php{}", ver))
-                .args(["-r", "echo PHP_VERSION;"])
-                .output()
-                .ok()
-        } else if svc == "mariadb" {
-            Command::new("mariadb").arg("--version").output().ok()
-        } else if svc == "redis-server" {
-            Command::new("redis-server").arg("--version").output().ok()
-        } else if svc == "varnish" {
-            Command::new("varnishd").arg("-V").output().ok()
-        } else {
-            None
-        };
-
-        if let Some(o) = out {
-            let combined = format!(
-                "{} {}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            for token in combined.split(|c: char| !c.is_ascii_digit() && c != '.') {
-                let t = token.trim_matches('.');
-                if t.contains('.') && t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    return t.to_string();
-                }
-            }
-        }
-        if Self::run_cmd("systemctl", &["cat", svc]).is_ok() {
-            "installed".to_string()
-        } else {
-            "not installed".to_string()
-        }
-    }
-
     fn get_services_status(&self) -> Vec<ServiceStatus> {
         let candidates = [
             ("nginx", "NGINX Web Server"),
@@ -482,7 +492,7 @@ impl SystemBackend for LinuxSystemBackend {
             "varnish",
         ];
         if !allowed.contains(&service_name) {
-            return Err(BackendError::Validation(format!(
+            return Err(BackendError::CommandFailed(format!(
                 "Unsupported service: {}",
                 service_name
             )));
