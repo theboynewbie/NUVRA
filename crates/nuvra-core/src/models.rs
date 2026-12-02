@@ -224,6 +224,10 @@ impl Default for VarnishConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Site {
     pub id: String,
@@ -236,6 +240,8 @@ pub struct Site {
     pub app_port: Option<u16>,
     pub proxy_url: Option<String>,
     pub runtime_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub pagespeed_enabled: bool,
     pub http3_enabled: bool,
     pub php_settings: Option<PhpSettings>,

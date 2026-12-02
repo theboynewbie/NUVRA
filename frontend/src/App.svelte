@@ -311,6 +311,21 @@
     }
   }
 
+  async function toggleSiteStatus(site: any) {
+    const next = site.enabled === false;
+    try {
+      const updated = await api(`/sites/${site.id}/status`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: next }),
+      });
+      sites = sites.map((s) => (s.id === updated.id ? updated : s));
+      if (selectedSite?.id === updated.id) selectedSite = updated;
+      notify(`${updated.domain} ${updated.enabled ? 'enabled' : 'disabled'}`);
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  }
+
   async function deleteSite(id: string, domain: string) {
     try {
       await api(`/sites/${id}`, { method: 'DELETE' });
@@ -1368,6 +1383,7 @@
                       <thead>
                         <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
                           <th class="px-6 py-3.5">Domain</th>
+                          <th class="px-6 py-3.5">Status</th>
                           <th class="px-6 py-3.5">Type</th>
                           <th class="px-6 py-3.5">Template</th>
                           <th class="px-6 py-3.5">Site User</th>
@@ -1376,11 +1392,24 @@
                       </thead>
                       <tbody>
                         {#each sites as s}
-                          <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
+                          <tr class={`border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30 ${s.enabled === false ? 'opacity-70' : ''}`}>
                             <td class="px-6 py-4 font-semibold">
                               <button type="button" onclick={() => (selectedSite = s)} class="text-teal-700 hover:underline dark:text-teal-400">
                                 {s.domain}
                               </button>
+                            </td>
+                            <td class="px-6 py-4">
+                              {#if s.enabled === false}
+                                <span class="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                  <span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+                                  Disabled
+                                </span>
+                              {:else}
+                                <span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                                  Active
+                                </span>
+                              {/if}
                             </td>
                             <td class="px-6 py-4">
                               <span class="rounded-lg bg-slate-100 px-2.5 py-1 text-sm font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">{s.site_type}</span>
@@ -1390,6 +1419,13 @@
                             <td class="px-6 py-4 text-right space-x-4">
                               <button type="button" onclick={() => (selectedSite = s)} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage →</button>
                               {#if user.role !== 'user'}
+                                <button
+                                  type="button"
+                                  onclick={() => toggleSiteStatus(s)}
+                                  class={`text-sm font-medium hover:underline ${s.enabled === false ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}
+                                >
+                                  {s.enabled === false ? 'Enable' : 'Disable'}
+                                </button>
                                 <button type="button" onclick={() => deleteSite(s.id, s.domain)} class="text-sm font-medium text-rose-600 hover:underline">Delete</button>
                               {/if}
                             </td>

@@ -89,6 +89,7 @@ impl Db {
                 app_port INTEGER,
                 proxy_url TEXT,
                 runtime_version TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
                 pagespeed_enabled INTEGER NOT NULL DEFAULT 0,
                 http3_enabled INTEGER NOT NULL DEFAULT 0,
                 php_settings_json TEXT,
@@ -246,6 +247,8 @@ impl Db {
                 params![Uuid::new_v4().to_string(), Utc::now().to_rfc3339()],
             )?;
         }
+
+        let _ = conn.execute("ALTER TABLE sites ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1", []);
 
         let fw_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM firewall_rules", [], |r| r.get(0))?;

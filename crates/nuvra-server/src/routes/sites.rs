@@ -126,6 +126,7 @@ pub async fn create_site(
         app_port: req.app_port,
         proxy_url: req.proxy_url.clone(),
         runtime_version: req.runtime_version.clone(),
+        enabled: true,
         pagespeed_enabled: false,
         http3_enabled: false,
         php_settings,
@@ -249,6 +250,46 @@ pub async fn delete_site(
         &auth.ip,
     );
     Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ToggleSiteStatusReq {
+    pub enabled: bool,
+}
+
+pub async fn toggle_site_status(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleSiteStatusReq>,
+) -> ApiResult<Site> {
+    if auth.user.role == UserRole::User {
+        return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
+    }
+    let mut site = load_site_checked(&state, &auth, &id)?;
+    site.enabled = req.enabled;
+    let cert_p = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
+    let key_p = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
+    let ssl_ref = if std::path::Path::new(&cert_p).exists() && std::path::Path::new(&key_p).exists() {
+        Some((cert_p.as_str(), key_p.as_str()))
+    } else {
+        None
+    };
+    site.vhost_content = render_vhost(&site, ssl_ref);
+    site.updated_at = Utc::now().to_rfc3339();
+    state
+        .backend
+        .write_vhost_and_reload(&site.domain, &site.vhost_content)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.backend.set_site_app_running(&site, site.enabled);
+    state
+        .db
+        .update_site(&site)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let action = if site.enabled { "site.enable" } else { "site.disable" };
+    let detail = if site.enabled { "Enabled website" } else { "Disabled website (503)" };
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, action, &site.domain, detail, &auth.ip);
+    Ok(Json(site))
 }
 
 // 1. Vhost

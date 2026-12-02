@@ -225,6 +225,7 @@ fn create_site_cli(
         app_port,
         proxy_url,
         runtime_version,
+        enabled: true,
         pagespeed_enabled: false,
         http3_enabled: false,
         php_settings,

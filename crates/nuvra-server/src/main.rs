@@ -110,6 +110,7 @@ async fn main() {
         // Sites
         .route("/sites", get(sites::list_sites).post(sites::create_site))
         .route("/sites/:id", get(sites::get_site).delete(sites::delete_site))
+        .route("/sites/:id/status", put(sites::toggle_site_status))
         .route("/sites/:id/vhost", get(sites::get_vhost).put(sites::update_vhost))
         .route("/sites/:id/settings", put(sites::update_settings))
         .route("/sites/:id/databases", get(sites::list_databases).post(sites::create_database))

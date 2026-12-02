@@ -48,7 +48,13 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
         ctx.insert("ssl_key", "");
     }
 
-    let location_block = match (&site.site_type, &site.vhost_template) {
+    let location_block = if !site.enabled {
+        r#"  location / {
+    add_header Retry-After 3600 always;
+    return 503;
+  }"#
+    } else {
+        match (&site.site_type, &site.vhost_template) {
         (SiteType::NodeJs, _) | (SiteType::Python, _) | (SiteType::ReverseProxy, _) => {
             r#"  location / {
     proxy_pass {{ proxy_url }};
@@ -116,6 +122,7 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
     fastcgi_pass {{ php_socket }};
   }"#
         }
+    }
     };
 
     let varnish_frontend = if site.varnish.enabled {
@@ -303,6 +310,7 @@ mod tests {
             app_port: Some(3000),
             proxy_url: None,
             runtime_version: None,
+            enabled: true,
             pagespeed_enabled: false,
             http3_enabled: false,
             php_settings: None,

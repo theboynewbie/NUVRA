@@ -37,6 +37,9 @@ pub trait SystemBackend: Send + Sync {
     fn site_root(&self, site_user: &str, domain: &str) -> PathBuf;
     fn init_site_filesystem(&self, site: &Site) -> BackendResult<()>;
     fn delete_site_filesystem(&self, site: &Site) -> BackendResult<()>;
+    fn set_site_app_running(&self, _site: &Site, _enabled: bool) -> BackendResult<()> {
+        Ok(())
+    }
     fn write_vhost_and_reload(&self, domain: &str, content: &str) -> BackendResult<String>;
     fn write_php_pool(&self, site: &Site) -> BackendResult<()>;
     fn write_varnish_config(&self, site: &Site) -> BackendResult<()>;

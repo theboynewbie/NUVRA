@@ -316,6 +316,21 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(())
     }
 
+    fn set_site_app_running(&self, site: &Site, enabled: bool) -> BackendResult<()> {
+        if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
+            let svc_name = format!("nuvra-app-{}", site.site_user);
+            let svc_path = format!("/etc/systemd/system/{}.service", svc_name);
+            if Path::new(&svc_path).exists() {
+                if enabled {
+                    let _ = Self::run_cmd("systemctl", &["enable", "--now", &svc_name]);
+                } else {
+                    let _ = Self::run_cmd("systemctl", &["disable", "--now", &svc_name]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_vhost_and_reload(&self, domain: &str, content: &str) -> BackendResult<String> {
         let target = PathBuf::from(format!("/etc/nginx/sites-enabled/{}.conf", domain));
         let backup = fs::read_to_string(&target).ok();

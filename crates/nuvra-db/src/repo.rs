@@ -352,14 +352,15 @@ impl Db {
             wp_admin_user: r.get(17)?,
             created_at: r.get(18)?,
             updated_at: r.get(19)?,
+            enabled: r.get::<_, i64>(20).unwrap_or(1) != 0,
         })
     }
 
     pub fn insert_site(&self, site: &Site) -> DbResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO sites (id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            "INSERT INTO sites (id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 site.id,
                 site.domain,
@@ -381,6 +382,7 @@ impl Db {
                 site.wp_admin_user,
                 site.created_at,
                 site.updated_at,
+                if site.enabled { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -389,7 +391,7 @@ impl Db {
     pub fn update_site(&self, site: &Site) -> DbResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE sites SET aliases_json=?1, app_port=?2, proxy_url=?3, runtime_version=?4, pagespeed_enabled=?5, http3_enabled=?6, php_settings_json=?7, security_json=?8, varnish_json=?9, vhost_content=?10, updated_at=?11 WHERE id=?12",
+            "UPDATE sites SET aliases_json=?1, app_port=?2, proxy_url=?3, runtime_version=?4, pagespeed_enabled=?5, http3_enabled=?6, php_settings_json=?7, security_json=?8, varnish_json=?9, vhost_content=?10, updated_at=?11, enabled=?12 WHERE id=?13",
             params![
                 serde_json::to_string(&site.aliases)?,
                 site.app_port.map(|p| p as i64),
@@ -402,6 +404,7 @@ impl Db {
                 serde_json::to_string(&site.varnish)?,
                 site.vhost_content,
                 Utc::now().to_rfc3339(),
+                if site.enabled { 1 } else { 0 },
                 site.id,
             ],
         )?;
@@ -411,7 +414,7 @@ impl Db {
     pub fn list_sites(&self) -> DbResult<Vec<Site>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at
+            "SELECT id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at, enabled
              FROM sites ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], Self::map_site)?;
@@ -421,7 +424,7 @@ impl Db {
     pub fn get_site(&self, id: &str) -> DbResult<Site> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at
+            "SELECT id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at, enabled
              FROM sites WHERE id=?1 OR domain=?1",
             [id],
             Self::map_site,
