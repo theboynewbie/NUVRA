@@ -11,12 +11,12 @@ fi
 REPO_URL="https://github.com/theboynewbie/NUVRA"
 NUVRA_VERSION="${NUVRA_VERSION:-latest}"
 NUVRA_FROM_SOURCE="${NUVRA_FROM_SOURCE:-0}"
-NUVRA_ALL_RUNTIMES="${NUVRA_ALL_RUNTIMES:-0}"
 ARCH="$(uname -m)"
 
-mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
+mkdir -p /var/lib/nuvra/cache /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
 
-# Start independent downloads (WP-CLI, phpMyAdmin, Node.js 22, and prebuilt NUVRA binaries) in parallel with apt-get
+# Start ALL independent downloads in parallel with apt-get:
+# WP-CLI, phpMyAdmin, Node.js (20, 22, 24), WordPress cache, and prebuilt NUVRA binaries
 dl_pids=()
 PMA_DIR="/usr/share/nuvra-phpmyadmin"
 NUVRA_BIN_TMP=""
@@ -42,6 +42,22 @@ if [[ ! -f "${PMA_DIR}/index.php" ]]; then
   dl_pids+=($!)
 fi
 
+if [[ ! -f "/var/lib/nuvra/cache/wordpress-unpacked/wp-settings.php" ]]; then
+  (
+    wp_tmp="$(mktemp -d)"
+    if curl -fsSL -o "${wp_tmp}/wordpress-latest.tar.gz" "https://wordpress.org/latest.tar.gz"; then
+      mkdir -p "${wp_tmp}/unpacked"
+      if tar -xzf "${wp_tmp}/wordpress-latest.tar.gz" --strip-components=1 -C "${wp_tmp}/unpacked"; then
+        mv "${wp_tmp}/wordpress-latest.tar.gz" /var/lib/nuvra/cache/wordpress-latest.tar.gz
+        rm -rf /var/lib/nuvra/cache/wordpress-unpacked
+        mv "${wp_tmp}/unpacked" /var/lib/nuvra/cache/wordpress-unpacked
+      fi
+    fi
+    rm -rf "$wp_tmp"
+  ) &
+  dl_pids+=($!)
+fi
+
 NODE_ARCH=""
 case "$ARCH" in
   x86_64|amd64) NODE_ARCH="linux-x64" ;;
@@ -50,12 +66,7 @@ esac
 
 if [[ -n "$NODE_ARCH" ]]; then
   mkdir -p /usr/local/nuvra-node
-  if [[ "$NUVRA_ALL_RUNTIMES" == "1" ]]; then
-    NODE_MAJORS=(20 22 24)
-  else
-    NODE_MAJORS=(22)
-  fi
-  for node_major in "${NODE_MAJORS[@]}"; do
+  for node_major in 20 22 24; do
     if [[ ! -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
       (
         echo "Downloading Node.js v${node_major} (${NODE_ARCH}) in background..."
@@ -103,77 +114,83 @@ export DEBIAN_FRONTEND=noninteractive
 BASE_PKGS=(
   ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common
   nginx mariadb-server redis-server varnish vsftpd
-  python3 python3-venv
+  nodejs npm python3 python3-venv python3-pip
   ufw rclone certbot python3-certbot-nginx
 )
 
-missing_pkgs=()
-for pkg in "${BASE_PKGS[@]}"; do
-  if ! dpkg -s "$pkg" >/dev/null 2>&1; then
-    missing_pkgs+=("$pkg")
-  fi
+# Ensure prerequisite tools for add-apt-repository exist only if missing
+prereq_missing=()
+for p in ca-certificates curl gnupg2 lsb-release software-properties-common; do
+  dpkg -s "$p" >/dev/null 2>&1 || prereq_missing+=("$p")
 done
-
-if (( ${#missing_pkgs[@]} > 0 )); then
+if (( ${#prereq_missing[@]} > 0 )); then
   apt-get update -y
-  apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+  apt-get install -y --no-install-recommends "${prereq_missing[@]}"
 fi
 
-# Configure PHP repository (default: PHP 8.4 only for fast fresh install; other versions install on-demand or via NUVRA_ALL_RUNTIMES=1)
-ppa_added=0
+# Add Multi-Python & Multi-PHP repositories without redundant apt-get updates
 if [[ -f /etc/os-release ]]; then
   . /etc/os-release
   if [[ "${ID:-}" == "ubuntu" ]]; then
-    if [[ "$NUVRA_ALL_RUNTIMES" == "1" ]] && ! ls /etc/apt/sources.list.d/*deadsnakes* >/dev/null 2>&1; then
+    if ! ls /etc/apt/sources.list.d/*deadsnakes* >/dev/null 2>&1; then
       add-apt-repository -n -y ppa:deadsnakes/ppa || true
-      ppa_added=1
     fi
     if ! ls /etc/apt/sources.list.d/*ondrej*php* >/dev/null 2>&1; then
       add-apt-repository -n -y ppa:ondrej/php || true
-      ppa_added=1
     fi
   elif [[ "${ID:-}" == "debian" ]]; then
     if [[ ! -f /etc/apt/sources.list.d/sury-php.list ]]; then
       mkdir -p /etc/apt/keyrings
       curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg || true
       echo "deb [signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/sury-php.list
-      ppa_added=1
     fi
   fi
 fi
 
-if (( ppa_added == 1 )); then
-  apt-get update -y || true
-fi
-
-runtime_pkgs=()
-if [[ "$NUVRA_ALL_RUNTIMES" == "1" ]]; then
-  PHP_VERSIONS=(8.2 8.3 8.4 8.5 8.6)
-  for py_ver in 3.12 3.13 3.14; do
-    if ! dpkg -s "python${py_ver}" >/dev/null 2>&1 && apt-cache show "python${py_ver}" >/dev/null 2>&1; then
-      runtime_pkgs+=("python${py_ver}" "python${py_ver}-venv")
-    fi
-  done
-else
-  PHP_VERSIONS=(8.4)
-fi
-
-for php_ver in "${PHP_VERSIONS[@]}"; do
-  if ! dpkg -s "php${php_ver}-fpm" >/dev/null 2>&1 && apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
-    runtime_pkgs+=(
-      "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl"
-      "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml"
-      "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath"
-    )
+# Check if any base, Python (3.12-3.14), or PHP (8.2-8.6) packages are missing
+need_install=0
+for pkg in "${BASE_PKGS[@]}"; do
+  if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+    need_install=1
+    break
   fi
 done
+if (( need_install == 0 )); then
+  for py_ver in 3.12 3.13 3.14; do
+    dpkg -s "python${py_ver}" >/dev/null 2>&1 || { need_install=1; break; }
+  done
+fi
+if (( need_install == 0 )); then
+  for php_ver in 8.2 8.3 8.4 8.5 8.6; do
+    dpkg -s "php${php_ver}-fpm" >/dev/null 2>&1 || { need_install=1; break; }
+  done
+fi
 
-if (( ${#runtime_pkgs[@]} > 0 )); then
-  if (( ppa_added == 0 && ${#missing_pkgs[@]} == 0 )); then
-    apt-get update -y || true
+# Run ONE single apt-get update and ONE single apt-get install for all packages
+if (( need_install == 1 )); then
+  apt-get update -y || true
+  all_pkgs=()
+  for pkg in "${BASE_PKGS[@]}"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || all_pkgs+=("$pkg")
+  done
+  for py_ver in 3.12 3.13 3.14; do
+    if ! dpkg -s "python${py_ver}" >/dev/null 2>&1 && apt-cache show "python${py_ver}" >/dev/null 2>&1; then
+      all_pkgs+=("python${py_ver}" "python${py_ver}-venv")
+    fi
+  done
+  for php_ver in 8.2 8.3 8.4 8.5 8.6; do
+    if ! dpkg -s "php${php_ver}-fpm" >/dev/null 2>&1 && apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
+      all_pkgs+=(
+        "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl"
+        "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml"
+        "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath"
+      )
+    fi
+  done
+  if (( ${#all_pkgs[@]} > 0 )); then
+    echo "Installing all server & runtime packages in a single pass (${#all_pkgs[@]} packages)..."
+    apt-get install -y -o Dpkg::Use-Pty=0 --no-install-recommends "${all_pkgs[@]}"
   fi
-  echo "Installing runtime packages (${#runtime_pkgs[@]} packages)..."
-  apt-get install -y --no-install-recommends "${runtime_pkgs[@]}" || true
 fi
 
 # Wait for parallel background downloads to complete
