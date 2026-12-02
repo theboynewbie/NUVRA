@@ -145,16 +145,33 @@ impl SystemBackend for LinuxSystemBackend {
         // For Node.js / Python sites, register & start a systemd service
         if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
             let port = site.app_port.unwrap_or(3000);
-            let exec_cmd = if site.site_type == SiteType::NodeJs {
-                "/usr/bin/node server.js".to_string()
+            let (exec_cmd, extra_path) = if site.site_type == SiteType::NodeJs {
+                let raw_ver = site.runtime_version.as_deref().unwrap_or("22").trim();
+                let major = raw_ver.trim_start_matches('v').split('.').next().unwrap_or("22");
+                let versioned_bin = format!("/usr/local/bin/node-{}", major);
+                let node_dir = format!("/usr/local/nuvra-node/{}/bin", major);
+                let bin = if Path::new(&versioned_bin).exists() {
+                    versioned_bin
+                } else {
+                    "/usr/bin/node".to_string()
+                };
+                (
+                    format!("{} server.js", bin),
+                    if Path::new(&node_dir).exists() {
+                        format!("Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n", node_dir)
+                    } else {
+                        String::new()
+                    },
+                )
             } else {
-                "/usr/bin/python3 app.py".to_string()
+                ("/usr/bin/python3 app.py".to_string(), String::new())
             };
             let unit = format!(
-                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\nEnvironment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n",
+                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n",
                 domain = site.domain,
                 user = site.site_user,
                 htdocs = htdocs.display(),
+                extra_path = extra_path,
                 port = port,
                 exec_cmd = exec_cmd
             );

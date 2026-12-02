@@ -639,7 +639,15 @@
           </div>
           <div>
             <label for="rtver" class="block text-xs font-medium">Runtime Version</label>
-            <input id="rtver" type="text" bind:value={runtimeVersion} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            {#if site.site_type === 'nodejs'}
+              <select id="rtver" bind:value={runtimeVersion} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                <option value="24">Node.js 24 (Latest)</option>
+                <option value="22">Node.js 22 (LTS)</option>
+                <option value="20">Node.js 20 (LTS)</option>
+              </select>
+            {:else}
+              <input id="rtver" type="text" bind:value={runtimeVersion} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            {/if}
           </div>
         </div>
       {/if}

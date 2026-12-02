@@ -1324,7 +1324,15 @@
                 <div class="grid gap-4 md:grid-cols-2">
                   <div>
                     <label for="rver" class="block text-sm font-medium text-slate-700 dark:text-slate-300">{newSiteType === 'nodejs' ? 'Node.js' : 'Python'} Version</label>
-                    <input id="rver" type="text" bind:value={newRuntimeVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                    {#if newSiteType === 'nodejs'}
+                      <select id="rver" bind:value={newRuntimeVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                        <option value="24">Node.js 24 (Latest)</option>
+                        <option value="22">Node.js 22 (LTS)</option>
+                        <option value="20">Node.js 20 (LTS)</option>
+                      </select>
+                    {:else}
+                      <input id="rver" type="text" bind:value={newRuntimeVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                    {/if}
                   </div>
                   <div>
                     <label for="aport" class="block text-sm font-medium text-slate-700 dark:text-slate-300">App Port</label>

@@ -16,7 +16,7 @@ ARCH="$(uname -m)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
-  ca-certificates curl git tar unzip gnupg2 lsb-release software-properties-common \
+  ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common \
   nginx mariadb-server redis-server \
   nodejs npm python3 python3-venv python3-pip \
   ufw rclone certbot python3-certbot-nginx
@@ -50,6 +50,36 @@ done
 if ! command -v wp &>/dev/null; then
   curl -sSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
   chmod +x /usr/local/bin/wp
+fi
+
+# Install Multi-Node.js versions (20, 22, 24) into /usr/local/nuvra-node/<major>
+NODE_ARCH=""
+case "$ARCH" in
+  x86_64|amd64) NODE_ARCH="linux-x64" ;;
+  aarch64|arm64) NODE_ARCH="linux-arm64" ;;
+esac
+
+if [[ -n "$NODE_ARCH" ]]; then
+  mkdir -p /usr/local/nuvra-node
+  for node_major in 20 22 24; do
+    if [[ ! -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
+      echo "Installing Node.js v${node_major} (${NODE_ARCH})..."
+      node_tar="$(curl -fsSL "https://nodejs.org/dist/latest-v${node_major}.x/SHASUMS256.txt" 2>/dev/null | awk "/${NODE_ARCH}\\.tar\\.xz\$/ {print \$2; exit}")" || true
+      if [[ -n "$node_tar" ]]; then
+        node_tmp="$(mktemp -d)"
+        if curl -fsSL -o "${node_tmp}/${node_tar}" "https://nodejs.org/dist/latest-v${node_major}.x/${node_tar}"; then
+          rm -rf "/usr/local/nuvra-node/${node_major}"
+          mkdir -p "/usr/local/nuvra-node/${node_major}"
+          tar -xJf "${node_tmp}/${node_tar}" -C "/usr/local/nuvra-node/${node_major}" --strip-components=1
+        fi
+        rm -rf "$node_tmp"
+      fi
+    fi
+    if [[ -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
+      ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
+      ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
+    fi
+  done
 fi
 
 mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
