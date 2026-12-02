@@ -73,6 +73,10 @@
     gdrive_path: 'nuvra-backups',
     include_databases: true,
     include_configs: true,
+    schedule_frequency: 'daily',
+    schedule_time: '02:00',
+    schedule_day_of_week: 0,
+    schedule_day_of_month: 1,
   });
   let backupExcludesText = $state('*/cache/*\n*/node_modules/*');
   let backupRuns = $state<any[]>([]);
@@ -252,7 +256,25 @@
     }
   }
 
+  function syncCronFromScheduleUI() {
+    const freq = backupCfg.schedule_frequency || 'daily';
+    if (freq === 'custom') return;
+    const [hhRaw, mmRaw] = String(backupCfg.schedule_time || '02:00').split(':');
+    const hh = Math.min(23, Math.max(0, Number(hhRaw) || 0));
+    const mm = Math.min(59, Math.max(0, Number(mmRaw) || 0));
+    if (freq === 'daily') {
+      backupCfg.schedule = `${mm} ${hh} * * *`;
+    } else if (freq === 'weekly') {
+      const dow = Number(backupCfg.schedule_day_of_week ?? 0);
+      backupCfg.schedule = `${mm} ${hh} * * ${dow}`;
+    } else if (freq === 'monthly') {
+      const dom = Math.min(28, Math.max(1, Number(backupCfg.schedule_day_of_month) || 1));
+      backupCfg.schedule = `${mm} ${hh} ${dom} * *`;
+    }
+  }
+
   function buildBackupPayload() {
+    syncCronFromScheduleUI();
     return {
       ...backupCfg,
       ftp_port: Number(backupCfg.ftp_port) || (backupCfg.ftp_protocol === 'sftp' ? 22 : 21),
@@ -756,22 +778,62 @@
           </div>
         {/if}
 
-        <div class="grid gap-3 md:grid-cols-4">
-          <label class="flex items-center gap-2 text-sm font-medium">
-            <input type="checkbox" bind:checked={backupCfg.enabled} /> Enable Scheduled Backups
-          </label>
-          <label class="flex items-center gap-2 text-sm font-medium">
-            <input type="checkbox" bind:checked={backupCfg.include_databases} /> Include MariaDB SQL Dumps
-          </label>
-          <div>
-            <label for="bsched" class="block text-xs font-medium">Cron Schedule</label>
-            <input id="bsched" type="text" bind:value={backupCfg.schedule} placeholder="0 2 * * *" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-5">
+          <div class="flex flex-col justify-center gap-2">
+            <label class="flex items-center gap-2 text-sm font-medium">
+              <input type="checkbox" bind:checked={backupCfg.enabled} /> Enable Scheduled Backups
+            </label>
+            <label class="flex items-center gap-2 text-sm font-medium">
+              <input type="checkbox" bind:checked={backupCfg.include_databases} /> Include MariaDB SQL Dumps
+            </label>
           </div>
+          <div>
+            <label for="bfreq" class="block text-xs font-medium">Schedule Frequency</label>
+            <select id="bfreq" bind:value={backupCfg.schedule_frequency} onchange={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+              <option value="daily">Harian (Daily)</option>
+              <option value="weekly">Mingguan (Weekly)</option>
+              <option value="monthly">Bulanan (Monthly)</option>
+              <option value="custom">Custom Cron</option>
+            </select>
+          </div>
+          {#if backupCfg.schedule_frequency === 'weekly'}
+            <div>
+              <label for="bdow" class="block text-xs font-medium">Start Day</label>
+              <select id="bdow" bind:value={backupCfg.schedule_day_of_week} onchange={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                <option value={1}>Senin (Monday)</option>
+                <option value={2}>Selasa (Tuesday)</option>
+                <option value={3}>Rabu (Wednesday)</option>
+                <option value={4}>Kamis (Thursday)</option>
+                <option value={5}>Jumat (Friday)</option>
+                <option value={6}>Sabtu (Saturday)</option>
+                <option value={0}>Minggu (Sunday)</option>
+              </select>
+            </div>
+          {:else if backupCfg.schedule_frequency === 'monthly'}
+            <div>
+              <label for="bdom" class="block text-xs font-medium">Day of Month (1–28)</label>
+              <input id="bdom" type="number" min="1" max="28" bind:value={backupCfg.schedule_day_of_month} oninput={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+          {/if}
+          {#if backupCfg.schedule_frequency !== 'custom'}
+            <div>
+              <label for="btime" class="block text-xs font-medium">Start Time (24h HH:MM)</label>
+              <input id="btime" type="time" bind:value={backupCfg.schedule_time} oninput={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+          {:else}
+            <div>
+              <label for="bsched" class="block text-xs font-medium">Cron Schedule</label>
+              <input id="bsched" type="text" bind:value={backupCfg.schedule} placeholder="0 2 * * *" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+            </div>
+          {/if}
           <div>
             <label for="bret" class="block text-xs font-medium">Retention (Days)</label>
             <input id="bret" type="number" min="1" bind:value={backupCfg.retention_days} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           </div>
         </div>
+        <p class="text-[11px] text-slate-500">
+          Active Cron: <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">{backupCfg.schedule}</code> · Temporary archive in <code class="font-mono">/tmp</code> is deleted automatically right after upload finishes.
+        </p>
 
         <div>
           <label for="bexcl" class="block text-xs font-medium">Excluded Directories (one per line)</label>

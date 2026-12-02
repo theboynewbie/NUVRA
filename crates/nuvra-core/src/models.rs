@@ -473,6 +473,11 @@ pub struct BackupConfig {
     // Snapshot options
     pub include_databases: bool,
     pub include_configs: bool,
+    // Human-friendly schedule fields (synced with cron `schedule`)
+    pub schedule_frequency: String,
+    pub schedule_time: String,
+    pub schedule_day_of_week: u8,
+    pub schedule_day_of_month: u8,
 }
 
 impl Default for BackupConfig {
@@ -500,6 +505,10 @@ impl Default for BackupConfig {
             gdrive_path: "nuvra-backups".to_string(),
             include_databases: true,
             include_configs: true,
+            schedule_frequency: "daily".to_string(),
+            schedule_time: "02:00".to_string(),
+            schedule_day_of_week: 0,
+            schedule_day_of_month: 1,
         }
     }
 }

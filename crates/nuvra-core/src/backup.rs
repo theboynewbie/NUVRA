@@ -225,30 +225,19 @@ pub fn run_full_backup(
     let _staging_guard = TempDirGuard(staging.clone());
     fs::create_dir_all(staging.join("sites"))?;
 
+    let raw_tar_path = PathBuf::from(format!("/tmp/nuvra-backup-{}.tar", ts));
+    let _raw_tar_guard = TempFileGuard(raw_tar_path.clone());
+    let archive_name = format!("nuvra-backup-{}.tar.gz", ts);
+    let archive_path = PathBuf::from(format!("/tmp/{}", archive_name));
+    let _archive_guard = TempFileGuard(archive_path.clone());
+
     let mut manifest_sites = Vec::new();
     for site in sites {
         let site_dir = staging.join("sites").join(&site.domain);
         fs::create_dir_all(&site_dir)?;
 
-        let mut has_files = false;
         let htdocs = Path::new(&site.root_dir);
-        if htdocs.exists() {
-            let files_tar = site_dir.join("files.tar.gz");
-            let mut tar_args: Vec<String> = vec!["-czf".into(), files_tar.to_string_lossy().to_string()];
-            for excl in &config.excludes {
-                let e = excl.trim();
-                if !e.is_empty() {
-                    tar_args.push(format!("--exclude={}", e));
-                }
-            }
-            tar_args.push("-C".into());
-            tar_args.push(htdocs.to_string_lossy().to_string());
-            tar_args.push(".".into());
-            let st = Command::new("tar").args(&tar_args).status()?;
-            if st.success() {
-                has_files = true;
-            }
-        }
+        let has_files = htdocs.exists();
 
         let db_rec = db_records.iter().find(|d| d.site_id == site.id);
         let fallback_wp_db = if site.site_type == SiteType::WordPress {
@@ -288,29 +277,61 @@ pub fn run_full_backup(
     let manifest = BackupManifest {
         created_at: chrono::Utc::now().to_rfc3339(),
         nuvra_version: env!("CARGO_PKG_VERSION").to_string(),
-        sites: manifest_sites,
+        sites: manifest_sites.clone(),
     };
     fs::write(
         staging.join("manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap_or_default(),
     )?;
 
-    let archive_name = format!("nuvra-backup-{}.tar.gz", ts);
-    let archive_path = PathBuf::from(format!("/tmp/{}", archive_name));
-    let _archive_guard = TempFileGuard(archive_path.clone());
-
-    let tar_status = Command::new("tar")
+    // Pack manifest & SQL dumps first, then append each site's webroot directly (avoids 2x staging copies on disk)
+    let init_tar = Command::new("tar")
         .args([
-            "-czf",
-            &archive_path.to_string_lossy(),
+            "-cf",
+            &raw_tar_path.to_string_lossy(),
             "-C",
             &staging.to_string_lossy(),
             ".",
         ])
         .status()?;
-    if !tar_status.success() {
+    if !init_tar.success() {
         return Err(BackendError::CommandFailed(
-            "Failed to create backup archive".into(),
+            "Failed to initialize backup archive".into(),
+        ));
+    }
+    drop(_staging_guard);
+
+    for entry in &manifest_sites {
+        if !entry.has_files {
+            continue;
+        }
+        let htdocs = Path::new(&entry.site.root_dir);
+        let mut tar_args: Vec<String> = vec![
+            "-rf".into(),
+            raw_tar_path.to_string_lossy().to_string(),
+        ];
+        for excl in &config.excludes {
+            let e = excl.trim();
+            if !e.is_empty() {
+                tar_args.push(format!("--exclude={}", e));
+            }
+        }
+        tar_args.push(format!(
+            "--transform=s,^\\.,sites/{}/files,",
+            entry.site.domain
+        ));
+        tar_args.push("-C".into());
+        tar_args.push(htdocs.to_string_lossy().to_string());
+        tar_args.push(".".into());
+        let _ = Command::new("tar").args(&tar_args).status()?;
+    }
+
+    let gzip_status = Command::new("gzip")
+        .args(["-f", &raw_tar_path.to_string_lossy()])
+        .status()?;
+    if !gzip_status.success() {
+        return Err(BackendError::CommandFailed(
+            "Failed to compress backup archive".into(),
         ));
     }
     let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
@@ -467,8 +488,25 @@ pub fn restore_backup_snapshot(
         backend.init_site_filesystem(&entry.site)?;
 
         let site_dir = extract_dir.join("sites").join(&entry.site.domain);
+        let files_dir = site_dir.join("files");
         let files_tar = site_dir.join("files.tar.gz");
-        if files_tar.exists() {
+        if files_dir.exists() {
+            fs::create_dir_all(&entry.site.root_dir)?;
+            let _ = Command::new("cp")
+                .args([
+                    "-a",
+                    &format!("{}/.", files_dir.to_string_lossy()),
+                    &entry.site.root_dir,
+                ])
+                .status()?;
+            let _ = Command::new("chown")
+                .args([
+                    "-R",
+                    &format!("{}:{}", entry.site.site_user, entry.site.site_user),
+                    &format!("/home/{}/htdocs", entry.site.site_user),
+                ])
+                .status();
+        } else if files_tar.exists() {
             fs::create_dir_all(&entry.site.root_dir)?;
             let _ = Command::new("tar")
                 .args([
