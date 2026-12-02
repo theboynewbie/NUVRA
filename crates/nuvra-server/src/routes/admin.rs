@@ -324,10 +324,36 @@ pub async fn list_backup_snapshots(State(state): State<AppState>, auth: AuthUser
 }
 
 #[derive(Deserialize)]
+pub struct InspectBackupReq {
+    pub source: String,
+    pub snapshot_name: String,
+}
+
+pub async fn inspect_backup_snapshot(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<InspectBackupReq>,
+) -> ApiResult<BackupManifest> {
+    require_admin(&auth)?;
+    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let backend = state.backend.clone();
+    let source = req.source.clone();
+    let snapshot_name = req.snapshot_name.clone();
+    let manifest = tokio::task::spawn_blocking(move || {
+        backend.inspect_backup_snapshot(&cfg, &source, &snapshot_name)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(manifest))
+}
+
+#[derive(Deserialize)]
 pub struct RestoreBackupReq {
     pub source: String,
     pub snapshot_name: String,
     pub target_domain: Option<String>,
+    pub target_domains: Option<Vec<String>>,
 }
 
 pub async fn restore_backup_snapshot(
@@ -342,9 +368,12 @@ pub async fn restore_backup_snapshot(
     let backend = state.backend.clone();
     let source = req.source.clone();
     let snapshot_name = req.snapshot_name.clone();
-    let target_domain = req.target_domain.clone();
+    let domains_filter: Option<Vec<String>> = match req.target_domains {
+        Some(list) if !list.is_empty() => Some(list),
+        _ => req.target_domain.map(|d| vec![d]),
+    };
     let restored = tokio::task::spawn_blocking(move || {
-        backend.restore_backup_snapshot(&cfg, &source, &snapshot_name, target_domain.as_deref())
+        backend.restore_backup_snapshot(&cfg, &source, &snapshot_name, domains_filter.as_deref())
     })
     .await
     .map_err(|e| {

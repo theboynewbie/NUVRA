@@ -425,12 +425,69 @@ pub fn list_backup_snapshots(config: &BackupConfig) -> BackendResult<Vec<BackupS
     Ok(results)
 }
 
+pub fn inspect_backup_snapshot(
+    config: &BackupConfig,
+    source: &str,
+    snapshot_name: &str,
+) -> BackendResult<BackupManifest> {
+    let rclone_bin = ensure_rclone()?;
+    let conf = build_rclone_conf(&rclone_bin, config)?;
+    let (remote_name, remote_path) = match source {
+        "ftp" => ("ftp_remote", config.ftp_path.as_str()),
+        "gdrive" => ("gdrive_remote", config.gdrive_path.as_str()),
+        _ => {
+            return Err(BackendError::CommandFailed(format!(
+                "Unknown restore source '{}'",
+                source
+            )))
+        }
+    };
+
+    let tmp_archive = PathBuf::from(format!("/tmp/nuvra-inspect-{}.tar.gz", uuid::Uuid::new_v4()));
+    let _arch_guard = TempFileGuard(tmp_archive.clone());
+    let src_spec = remote_spec(remote_name, remote_path, Some(snapshot_name));
+    run_rclone(
+        &rclone_bin,
+        &conf.0,
+        &["copyto", &src_spec, &tmp_archive.to_string_lossy()],
+    )?;
+
+    let extract_dir = PathBuf::from(format!("/tmp/nuvra-inspect-dir-{}", uuid::Uuid::new_v4()));
+    let _dir_guard = TempDirGuard(extract_dir.clone());
+    fs::create_dir_all(&extract_dir)?;
+
+    let st = Command::new("tar")
+        .args([
+            "-xzf",
+            &tmp_archive.to_string_lossy(),
+            "-C",
+            &extract_dir.to_string_lossy(),
+            "./manifest.json",
+        ])
+        .status()?;
+    if !st.success() {
+        let _ = Command::new("tar")
+            .args([
+                "-xzf",
+                &tmp_archive.to_string_lossy(),
+                "-C",
+                &extract_dir.to_string_lossy(),
+                "manifest.json",
+            ])
+            .status()?;
+    }
+
+    let manifest_raw = fs::read_to_string(extract_dir.join("manifest.json"))?;
+    serde_json::from_str(&manifest_raw)
+        .map_err(|e| BackendError::CommandFailed(format!("Invalid manifest.json: {}", e)))
+}
+
 pub fn restore_backup_snapshot(
     backend: &dyn SystemBackend,
     config: &BackupConfig,
     source: &str,
     snapshot_name: &str,
-    target_domain: Option<&str>,
+    target_domains: Option<&[String]>,
 ) -> BackendResult<Vec<BackupSiteManifestEntry>> {
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
@@ -479,8 +536,12 @@ pub fn restore_backup_snapshot(
 
     let mut restored = Vec::new();
     for entry in manifest.sites {
-        if let Some(filter) = target_domain {
-            if !entry.site.domain.eq_ignore_ascii_case(filter) {
+        if let Some(filters) = target_domains {
+            if !filters.is_empty()
+                && !filters
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&entry.site.domain))
+            {
                 continue;
             }
         }

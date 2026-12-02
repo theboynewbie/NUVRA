@@ -67,12 +67,23 @@ pub trait SystemBackend: Send + Sync {
     ) -> BackendResult<Vec<crate::models::BackupSnapshotInfo>> {
         Ok(Vec::new())
     }
+    fn inspect_backup_snapshot(
+        &self,
+        _config: &BackupConfig,
+        source: &str,
+        snapshot_name: &str,
+    ) -> BackendResult<crate::models::BackupManifest> {
+        Err(BackendError::CommandFailed(format!(
+            "Inspecting {} ({}) is only available on Linux production servers",
+            source, snapshot_name
+        )))
+    }
     fn restore_backup_snapshot(
         &self,
         _config: &BackupConfig,
         source: &str,
         snapshot_name: &str,
-        _target_domain: Option<&str>,
+        _target_domains: Option<&[String]>,
     ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
         Err(BackendError::CommandFailed(format!(
             "Restore from {} ({}) is only available on Linux production servers",

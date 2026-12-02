@@ -547,14 +547,23 @@ impl SystemBackend for LinuxSystemBackend {
         crate::backup::list_backup_snapshots(config)
     }
 
+    fn inspect_backup_snapshot(
+        &self,
+        config: &BackupConfig,
+        source: &str,
+        snapshot_name: &str,
+    ) -> BackendResult<crate::models::BackupManifest> {
+        crate::backup::inspect_backup_snapshot(config, source, snapshot_name)
+    }
+
     fn restore_backup_snapshot(
         &self,
         config: &BackupConfig,
         source: &str,
         snapshot_name: &str,
-        target_domain: Option<&str>,
+        target_domains: Option<&[String]>,
     ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
-        crate::backup::restore_backup_snapshot(self, config, source, snapshot_name, target_domain)
+        crate::backup::restore_backup_snapshot(self, config, source, snapshot_name, target_domains)
     }
 
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {

@@ -87,6 +87,11 @@
   let testingTarget = $state<string | null>(null);
   let loadingSnapshots = $state(false);
   let restoringName = $state<string | null>(null);
+  let restoreModalSnap = $state<any | null>(null);
+  let restoreManifest = $state<any | null>(null);
+  let inspectLoading = $state(false);
+  let restoreMode = $state<'all' | 'selected'>('all');
+  let selectedRestoreDomains = $state<string[]>([]);
 
   // Security (UFW + Basic Auth)
   let firewallRules = $state<any[]>([]);
@@ -378,10 +383,44 @@
     }
   }
 
-  async function restoreSnapshot(snap: any) {
-    if (!confirm(`Restore ALL websites & databases from "${snap.name}" (${snap.source.toUpperCase()})? Existing files/databases with matching names will be overwritten.`)) {
+  async function openRestoreModal(snap: any) {
+    restoreModalSnap = snap;
+    restoreManifest = null;
+    restoreMode = 'all';
+    selectedRestoreDomains = [];
+    inspectLoading = true;
+    try {
+      const m = await api('/admin/backups/inspect', {
+        method: 'POST',
+        body: JSON.stringify({ source: snap.source, snapshot_name: snap.name }),
+      });
+      restoreManifest = m;
+      selectedRestoreDomains = (m?.sites || []).map((e: any) => e.site?.domain).filter(Boolean);
+    } catch (e: any) {
+      onNotify(e.message, true);
+      restoreModalSnap = null;
+    } finally {
+      inspectLoading = false;
+    }
+  }
+
+  function toggleRestoreDomain(domain: string) {
+    if (selectedRestoreDomains.includes(domain)) {
+      selectedRestoreDomains = selectedRestoreDomains.filter((d) => d !== domain);
+    } else {
+      selectedRestoreDomains = [...selectedRestoreDomains, domain];
+    }
+  }
+
+  async function restoreSnapshot(snap: any, targetDomains?: string[]) {
+    const label =
+      targetDomains && targetDomains.length > 0
+        ? `${targetDomains.length} selected website(s): ${targetDomains.join(', ')}`
+        : 'ALL websites & databases';
+    if (!confirm(`Restore ${label} from "${snap.name}" (${snap.source.toUpperCase()})? Existing files/databases with matching names will be overwritten.`)) {
       return;
     }
+    restoreModalSnap = null;
     restoringName = snap.name;
     backupBusy = true;
     backupProgress = 15;
@@ -401,6 +440,7 @@
         body: JSON.stringify({
           source: snap.source,
           snapshot_name: snap.name,
+          target_domains: targetDomains && targetDomains.length > 0 ? targetDomains : null,
         }),
       });
       backupProgress = 100;
@@ -982,10 +1022,13 @@
                   <span class="font-mono font-medium">{snap.name}</span>
                   <span class="text-slate-500">({(snap.size_bytes / 1048576).toFixed(2)} MB)</span>
                 </div>
-                <div class="flex items-center gap-3">
+                <div class="flex items-center gap-2">
                   <span class="text-slate-500">{snap.modified_at}</span>
+                  <button type="button" disabled={backupBusy} onclick={() => openRestoreModal(snap)} class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+                    Select Sites...
+                  </button>
                   <button type="button" disabled={backupBusy} onclick={() => restoreSnapshot(snap)} class="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50">
-                    {restoringName === snap.name ? 'Restoring...' : 'Restore All Sites'}
+                    {restoringName === snap.name ? 'Restoring...' : 'Restore All'}
                   </button>
                 </div>
               </div>
@@ -1016,6 +1059,80 @@
           </div>
         {/if}
       </div>
+
+      {#if restoreModalSnap}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">
+          <div class="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <div>
+                <h3 class="text-base font-semibold">Restore Snapshot</h3>
+                <p class="font-mono text-xs text-slate-500">{restoreModalSnap.name} ({restoreModalSnap.source.toUpperCase()})</p>
+              </div>
+              <button type="button" onclick={() => (restoreModalSnap = null)} class="rounded-lg border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">Close</button>
+            </div>
+
+            {#if inspectLoading}
+              <p class="py-8 text-center text-sm text-slate-500">Reading website list from snapshot...</p>
+            {:else if restoreManifest}
+              <div class="mt-4 space-y-3">
+                <div class="flex gap-2">
+                  <button
+                    type="button"
+                    onclick={() => (restoreMode = 'all')}
+                    class="flex-1 rounded-xl px-3 py-2 text-xs font-semibold {restoreMode === 'all' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
+                  >
+                    Restore Semua Website ({restoreManifest.sites?.length || 0})
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => (restoreMode = 'selected')}
+                    class="flex-1 rounded-xl px-3 py-2 text-xs font-semibold {restoreMode === 'selected' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
+                  >
+                    Pilih Website Tertentu
+                  </button>
+                </div>
+
+                {#if restoreMode === 'selected'}
+                  <div class="max-h-64 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200 p-2.5 dark:border-slate-800">
+                    {#each restoreManifest.sites || [] as entry}
+                      <label class="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                        <span class="flex items-center gap-2.5">
+                          <input
+                            type="checkbox"
+                            checked={selectedRestoreDomains.includes(entry.site.domain)}
+                            onchange={() => toggleRestoreDomain(entry.site.domain)}
+                          />
+                          <span class="font-medium">{entry.site.domain}</span>
+                          <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] uppercase dark:bg-slate-800">{entry.site.site_type}</span>
+                        </span>
+                        <span class="text-[11px] text-slate-500">{entry.has_db_dump ? 'Files + DB' : 'Files only'}</span>
+                      </label>
+                    {/each}
+                  </div>
+                {/if}
+
+                <div class="flex justify-end gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <button type="button" onclick={() => (restoreModalSnap = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium dark:border-slate-700">Cancel</button>
+                  <button
+                    type="button"
+                    disabled={restoreMode === 'selected' && selectedRestoreDomains.length === 0}
+                    onclick={() =>
+                      restoreSnapshot(
+                        restoreModalSnap,
+                        restoreMode === 'selected' ? selectedRestoreDomains : undefined
+                      )}
+                    class="rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {restoreMode === 'all'
+                      ? 'Restore All Websites'
+                      : `Restore Selected (${selectedRestoreDomains.length})`}
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
     </div>
 
   <!-- Security (UFW + Panel Basic Auth) -->

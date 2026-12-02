@@ -206,6 +206,7 @@ async fn main() {
         .route("/admin/backups/progress", get(admin::get_backup_progress))
         .route("/admin/backups/test", post(admin::test_backup_destination))
         .route("/admin/backups/snapshots", get(admin::list_backup_snapshots))
+        .route("/admin/backups/inspect", post(admin::inspect_backup_snapshot))
         .route("/admin/backups/restore", post(admin::restore_backup_snapshot))
         .route("/admin/backups/gdrive/auth-url", post(admin::gdrive_oauth_start))
         .route("/admin/backups/gdrive/callback", get(admin::gdrive_oauth_callback))
