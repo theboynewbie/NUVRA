@@ -5,6 +5,7 @@
     subtitle?: string;
     points: number[];
     max?: number;
+    unit?: string;
     strokeColor?: string;
     progressPercent?: number | null;
     progressLabel?: string;
@@ -16,6 +17,7 @@
     subtitle = '',
     points,
     max = 100,
+    unit = '%',
     strokeColor = '#0F766E',
     progressPercent = null,
     progressLabel = '',
@@ -67,9 +69,9 @@
   <div class="relative mt-5 h-48 w-full overflow-hidden">
     {#if points.length > 0}
       <div class="pointer-events-none absolute inset-y-0 left-0 flex flex-col justify-between py-1 text-[11px] font-mono text-slate-400 dark:text-slate-500">
-        <span>{max}%</span>
-        <span>{Math.round(max / 2)}%</span>
-        <span>0%</span>
+        <span>{max}{unit}</span>
+        <span>{Math.round(max / 2)}{unit}</span>
+        <span>0{unit}</span>
       </div>
       <svg viewBox="0 0 520 160" class="h-full w-full pl-8" preserveAspectRatio="none" role="img" aria-label={title}>
         <defs>

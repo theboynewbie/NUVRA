@@ -72,6 +72,11 @@ impl Db {
                 load_1m: r.get(8)?,
                 load_5m: r.get(9)?,
                 load_15m: r.get(10)?,
+                net_rx_kbps: 0.0,
+                net_tx_kbps: 0.0,
+                net_total_rx_mb: 0.0,
+                net_total_tx_mb: 0.0,
+                net_interfaces: Vec::new(),
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)

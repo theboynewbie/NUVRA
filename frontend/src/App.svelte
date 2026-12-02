@@ -395,7 +395,20 @@
   const latestMetric = $derived(metrics[metrics.length - 1] || null);
   const cpuSeries = $derived(metrics.map((m) => Number(m.cpu_percent || 0)));
   const ramSeries = $derived(metrics.map((m) => Number(m.ram_percent || 0)));
+  const netSeries = $derived(metrics.map((m) => Number(m.net_rx_kbps || 0) + Number(m.net_tx_kbps || 0)));
+  const netPeakKbps = $derived(Math.max(100, ...netSeries));
   const activeServicesCount = $derived(services.filter((s) => s.status === 'active').length);
+
+  function formatRate(kbps: number): string {
+    if (!kbps || kbps < 1) return `${(kbps || 0).toFixed(1)} KB/s`;
+    if (kbps < 1024) return `${kbps.toFixed(1)} KB/s`;
+    return `${(kbps / 1024).toFixed(2)} MB/s`;
+  }
+
+  function formatMb(mb: number): string {
+    if (!mb || mb < 1024) return `${(mb || 0).toFixed(1)} MB`;
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
 
   const quickDeployStacks = [
     { type: 'wordpress', name: 'WordPress', desc: 'Managed WP + PHP-FPM + MySQL' },
@@ -888,55 +901,105 @@
 
                 <div class="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
                   <div class="flex items-center justify-between">
-                    <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Hosted Sites</span>
+                    <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Network I/O</span>
                     <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-400">
                       <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                        <circle cx="12" cy="12" r="9" />
-                        <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4" />
                       </svg>
                     </span>
                   </div>
-                  <div class="mt-3 font-mono text-3xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white">
-                    {sites.length}
+                  <div class="mt-3 font-mono text-2xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-white">
+                    {latestMetric ? formatRate((latestMetric.net_rx_kbps || 0) + (latestMetric.net_tx_kbps || 0)) : '--'}
                   </div>
-                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                    {activeServicesCount}/{services.length} services running
+                  <p class="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+                    {latestMetric ? `↓ ${formatRate(latestMetric.net_rx_kbps || 0)} · ↑ ${formatRate(latestMetric.net_tx_kbps || 0)}` : 'Collecting metrics...'}
                   </p>
-                  <button
-                    type="button"
-                    onclick={() => {
-                      view = 'sites';
-                      selectedSite = null;
-                    }}
-                    class="mt-3 inline-flex items-center text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400"
-                  >
-                    Manage Sites →
-                  </button>
+                  <div class="mt-3 text-xs font-medium text-slate-500 dark:text-slate-400">
+                    {(latestMetric?.net_interfaces || []).length > 0
+                      ? `Primary NIC: ${latestMetric.net_interfaces[0].name}`
+                      : `${activeServicesCount}/${services.length} services running`}
+                  </div>
                 </div>
               </div>
 
-              <!-- Two Wide Telemetry Charts -->
+              <!-- Two Wide Telemetry Charts (No Duplicate Disk Bar) -->
               <div class="grid gap-6 lg:grid-cols-2">
                 <MetricChart
-                  title="CPU & Load Average"
+                  title="CPU Utilization History"
                   currentValue={latestMetric ? `${latestMetric.cpu_percent.toFixed(1)}%` : '--'}
                   subtitle={latestMetric
-                    ? `${serverInfo?.cpu_cores || '-'} cores · Load ${latestMetric.load_1m.toFixed(2)} / ${latestMetric.load_5m.toFixed(2)} / ${latestMetric.load_15m.toFixed(2)}`
+                    ? `Load avg ${latestMetric.load_1m.toFixed(2)} / ${latestMetric.load_5m.toFixed(2)} / ${latestMetric.load_15m.toFixed(2)}`
                     : ''}
                   points={cpuSeries}
                   strokeColor="#0F766E"
                 />
                 <MetricChart
-                  title="Memory & Disk Utilization"
+                  title="Memory Utilization History"
                   currentValue={latestMetric ? `${latestMetric.ram_percent.toFixed(1)}%` : '--'}
                   subtitle={latestMetric ? `${latestMetric.ram_used_mb} / ${latestMetric.ram_total_mb} MB RAM` : ''}
                   points={ramSeries}
                   strokeColor="#0EA5A4"
-                  progressPercent={latestMetric ? latestMetric.disk_percent : null}
-                  progressLabel={latestMetric
-                    ? `${latestMetric.disk_used_gb.toFixed(1)} / ${latestMetric.disk_total_gb.toFixed(1)} GB (${latestMetric.disk_percent.toFixed(1)}%)`
-                    : ''}
                 />
+              </div>
+
+              <!-- Live Ethernet NIC Traffic -->
+              <div class="rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+                <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 px-6 py-4 dark:border-slate-800">
+                  <div>
+                    <h2 class="text-lg font-semibold text-slate-900 dark:text-white">Live Network Traffic (Ethernet NICs)</h2>
+                    <p class="text-xs text-slate-500 dark:text-slate-400">Real-time throughput sampled every 2 seconds</p>
+                  </div>
+                  {#if latestMetric}
+                    <div class="flex items-center gap-4 font-mono text-xs">
+                      <span class="rounded-lg bg-teal-50 px-2.5 py-1 font-semibold text-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
+                        ↓ RX {formatRate(latestMetric.net_rx_kbps || 0)}
+                      </span>
+                      <span class="rounded-lg bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
+                        ↑ TX {formatRate(latestMetric.net_tx_kbps || 0)}
+                      </span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="p-6 space-y-5">
+                  <MetricChart
+                    title="Total Network Throughput (RX + TX)"
+                    currentValue={latestMetric ? formatRate((latestMetric.net_rx_kbps || 0) + (latestMetric.net_tx_kbps || 0)) : '--'}
+                    subtitle={latestMetric
+                      ? `Total transferred: ↓ ${formatMb(latestMetric.net_total_rx_mb || 0)} · ↑ ${formatMb(latestMetric.net_total_tx_mb || 0)}`
+                      : ''}
+                    points={netSeries}
+                    max={Math.ceil(netPeakKbps)}
+                    unit=" KB/s"
+                    strokeColor="#4F46E5"
+                  />
+
+                  {#if (latestMetric?.net_interfaces || []).length > 0}
+                    <div class="overflow-x-auto rounded-xl border border-slate-200/80 dark:border-slate-800">
+                      <table class="w-full text-left text-sm">
+                        <thead>
+                          <tr class="border-b border-slate-200/80 bg-slate-50/70 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/50">
+                            <th class="px-4 py-2.5">Interface (NIC)</th>
+                            <th class="px-4 py-2.5">Download (↓ RX)</th>
+                            <th class="px-4 py-2.5">Upload (↑ TX)</th>
+                            <th class="px-4 py-2.5">Total RX</th>
+                            <th class="px-4 py-2.5">Total TX</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {#each latestMetric.net_interfaces as nic}
+                            <tr class="border-b border-slate-100 last:border-b-0 dark:border-slate-800/60">
+                              <td class="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-white">{nic.name}</td>
+                              <td class="px-4 py-2.5 font-mono text-teal-700 dark:text-teal-400">{formatRate(nic.rx_kbps)}</td>
+                              <td class="px-4 py-2.5 font-mono text-indigo-700 dark:text-indigo-400">{formatRate(nic.tx_kbps)}</td>
+                              <td class="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300">{formatMb(nic.total_rx_mb)}</td>
+                              <td class="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300">{formatMb(nic.total_tx_mb)}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    </div>
+                  {/if}
+                </div>
               </div>
 
               <!-- Hosted Sites & Quick Deploy -->

@@ -538,6 +538,15 @@ impl Default for CloudConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NicTraffic {
+    pub name: String,
+    pub rx_kbps: f64,
+    pub tx_kbps: f64,
+    pub total_rx_mb: f64,
+    pub total_tx_mb: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricPoint {
     pub timestamp: i64,
@@ -551,6 +560,16 @@ pub struct MetricPoint {
     pub load_1m: f64,
     pub load_5m: f64,
     pub load_15m: f64,
+    #[serde(default)]
+    pub net_rx_kbps: f64,
+    #[serde(default)]
+    pub net_tx_kbps: f64,
+    #[serde(default)]
+    pub net_total_rx_mb: f64,
+    #[serde(default)]
+    pub net_total_tx_mb: f64,
+    #[serde(default)]
+    pub net_interfaces: Vec<NicTraffic>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

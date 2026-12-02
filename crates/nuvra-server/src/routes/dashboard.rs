@@ -6,11 +6,11 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::stream::Stream;
-use nuvra_core::models::{MetricPoint, ServerInfo};
+use nuvra_core::models::{MetricPoint, NicTraffic, ServerInfo};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, Networks, System};
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
 use crate::auth::AuthUser;
@@ -21,10 +21,16 @@ pub async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "nuvra-server", "version": env!("CARGO_PKG_VERSION") }))
 }
 
-pub fn collect_metric_point(sys: &mut System, disks: &mut Disks) -> MetricPoint {
+pub fn collect_metric_point(
+    sys: &mut System,
+    disks: &mut Disks,
+    networks: &mut Networks,
+    interval_secs: f64,
+) -> MetricPoint {
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     disks.refresh(true);
+    networks.refresh(true);
 
     let cpu_percent = sys.global_cpu_usage();
     let total_ram = sys.total_memory() / (1024 * 1024);
@@ -50,6 +56,35 @@ pub fn collect_metric_point(sys: &mut System, disks: &mut Disks) -> MetricPoint 
         0.0
     };
 
+    let secs = interval_secs.max(1.0);
+    let mut net_rx_kbps = 0.0;
+    let mut net_tx_kbps = 0.0;
+    let mut net_total_rx_mb = 0.0;
+    let mut net_total_tx_mb = 0.0;
+    let mut net_interfaces = Vec::new();
+    for (name, data) in networks.iter() {
+        let lower = name.to_lowercase();
+        if lower == "lo" || lower.contains("loopback") {
+            continue;
+        }
+        let rx_kbps = (data.received() as f64 / 1024.0) / secs;
+        let tx_kbps = (data.transmitted() as f64 / 1024.0) / secs;
+        let total_rx_mb = data.total_received() as f64 / (1024.0 * 1024.0);
+        let total_tx_mb = data.total_transmitted() as f64 / (1024.0 * 1024.0);
+        net_rx_kbps += rx_kbps;
+        net_tx_kbps += tx_kbps;
+        net_total_rx_mb += total_rx_mb;
+        net_total_tx_mb += total_tx_mb;
+        net_interfaces.push(NicTraffic {
+            name: name.clone(),
+            rx_kbps,
+            tx_kbps,
+            total_rx_mb,
+            total_tx_mb,
+        });
+    }
+    net_interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+
     let load = System::load_average();
     MetricPoint {
         timestamp: Utc::now().timestamp(),
@@ -63,6 +98,11 @@ pub fn collect_metric_point(sys: &mut System, disks: &mut Disks) -> MetricPoint 
         load_1m: load.one,
         load_5m: load.five,
         load_15m: load.fifteen,
+        net_rx_kbps,
+        net_tx_kbps,
+        net_total_rx_mb,
+        net_total_tx_mb,
+        net_interfaces,
     }
 }
 

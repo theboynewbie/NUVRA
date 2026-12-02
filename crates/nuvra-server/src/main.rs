@@ -15,7 +15,7 @@ use nuvra_core::{create_backend, SystemBackend};
 use nuvra_db::Db;
 use std::path::PathBuf;
 use std::sync::Arc;
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, Networks, System};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tracing::info;
@@ -48,7 +48,8 @@ async fn main() {
     {
         let mut sys = System::new_all();
         let mut disks = Disks::new_with_refreshed_list();
-        let initial = dashboard::collect_metric_point(&mut sys, &mut disks);
+        let mut networks = Networks::new_with_refreshed_list();
+        let initial = dashboard::collect_metric_point(&mut sys, &mut disks, &mut networks, 2.0);
         let _ = db.insert_metric(&initial);
     }
 
@@ -58,10 +59,11 @@ async fn main() {
     tokio::spawn(async move {
         let mut sys = System::new_all();
         let mut disks = Disks::new_with_refreshed_list();
+        let mut networks = Networks::new_with_refreshed_list();
         let mut tick = 0u64;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let point = dashboard::collect_metric_point(&mut sys, &mut disks);
+            let point = dashboard::collect_metric_point(&mut sys, &mut disks, &mut networks, 2.0);
             let _ = bg_tx.send(point.clone());
             tick += 1;
             if tick % 5 == 0 {
