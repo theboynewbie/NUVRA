@@ -179,12 +179,12 @@ if (( need_install == 1 )); then
   done
   for php_ver in 8.2 8.3 8.4 8.5 8.6; do
     if ! dpkg -s "php${php_ver}-fpm" >/dev/null 2>&1 && apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
-      all_pkgs+=(
-        "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl"
-        "php${php_ver}-gd" "php${php_ver}-mbstring" "php${php_ver}-xml"
-        "php${php_ver}-zip" "php${php_ver}-intl" "php${php_ver}-bcmath"
-        "php${php_ver}-redis"
-      )
+      for ext in fpm mysql curl gd mbstring xml zip intl bcmath redis; do
+        pkg="php${php_ver}-${ext}"
+        if apt-cache show "$pkg" >/dev/null 2>&1; then
+          all_pkgs+=("$pkg")
+        fi
+      done
     fi
   done
   if (( ${#all_pkgs[@]} > 0 )); then
