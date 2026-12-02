@@ -199,21 +199,51 @@ if [[ -f "${PMA_DIR}/index.php" ]]; then
   mkdir -p "${PMA_DIR}/tmp"
   chown -R www-data:www-data "${PMA_DIR}/tmp"
   chmod 0770 "${PMA_DIR}/tmp"
-  if [[ ! -f "${PMA_DIR}/config.inc.php" ]]; then
-    pma_secret="$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 32 || echo 'nuvraphpmyadminsecretkey1234567890')"
-    cat <<EOF > "${PMA_DIR}/config.inc.php"
+  pma_secret="$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 32 || echo 'nuvraphpmyadminsecretkey1234567890')"
+  cat <<EOF > "${PMA_DIR}/config.inc.php"
 <?php
 \$cfg['blowfish_secret'] = '${pma_secret}';
 \$i = 0;
 \$i++;
-\$cfg['Servers'][\$i]['auth_type'] = 'cookie';
+\$cfg['Servers'][\$i]['auth_type'] = 'signon';
+\$cfg['Servers'][\$i]['SignonSession'] = 'NuvraSignonSession';
+\$cfg['Servers'][\$i]['SignonURL'] = '/phpmyadmin/';
 \$cfg['Servers'][\$i]['host'] = '127.0.0.1';
 \$cfg['Servers'][\$i]['compress'] = false;
 \$cfg['Servers'][\$i]['AllowNoPassword'] = false;
 \$cfg['PmaAbsoluteUri'] = '/phpmyadmin/';
 \$cfg['TempDir'] = '${PMA_DIR}/tmp';
 EOF
-  fi
+
+  cat <<'EOF' > "${PMA_DIR}/nuvra-sso.php"
+<?php
+$user = $_SERVER['HTTP_X_NUVRA_SSO_USER'] ?? '';
+$pass = $_SERVER['HTTP_X_NUVRA_SSO_PASS'] ?? '';
+$db   = $_SERVER['HTTP_X_NUVRA_SSO_DB'] ?? '';
+if ($user === '' || $pass === '') {
+    http_response_code(401);
+    echo 'Unauthorized';
+    exit;
+}
+ini_set('session.use_cookies', '1');
+session_name('NuvraSignonSession');
+session_set_cookie_params([
+    'path' => '/phpmyadmin',
+    'httponly' => true,
+    'samesite' => 'Lax',
+]);
+session_start();
+$_SESSION['PMA_single_signon_user'] = $user;
+$_SESSION['PMA_single_signon_password'] = $pass;
+$_SESSION['PMA_single_signon_host'] = '127.0.0.1';
+session_write_close();
+$target = '/phpmyadmin/index.php';
+if ($db !== '') {
+    $target .= '?route=/database/structure&db=' . rawurlencode($db);
+}
+header('Location: ' . $target, true, 302);
+exit;
+EOF
 
   pma_sock=""
   for v in 8.5 8.4 8.3 8.2; do

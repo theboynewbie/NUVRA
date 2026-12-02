@@ -4,9 +4,21 @@ use axum::{
     http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode},
     response::IntoResponse,
 };
-use std::sync::OnceLock;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+struct PmaSsoEntry {
+    db_name: String,
+    username: String,
+    password: String,
+    expires_at: Instant,
+}
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SSO_TOKENS: OnceLock<Mutex<HashMap<String, PmaSsoEntry>>> = OnceLock::new();
 
 fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
@@ -15,6 +27,45 @@ fn http_client() -> &'static reqwest::Client {
             .build()
             .expect("reqwest client")
     })
+}
+
+fn token_store() -> &'static Mutex<HashMap<String, PmaSsoEntry>> {
+    SSO_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn store_sso_token(db_name: String, username: String, password: String) -> String {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let now = Instant::now();
+    let mut map = token_store().lock().unwrap();
+    map.retain(|_, v| v.expires_at > now);
+    map.insert(
+        token.clone(),
+        PmaSsoEntry {
+            db_name,
+            username,
+            password,
+            expires_at: now + Duration::from_secs(120),
+        },
+    );
+    token
+}
+
+fn take_sso_token(token: &str) -> Option<PmaSsoEntry> {
+    let now = Instant::now();
+    let mut map = token_store().lock().unwrap();
+    map.retain(|_, v| v.expires_at > now);
+    map.remove(token)
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub async fn proxy_phpmyadmin(
@@ -30,7 +81,32 @@ pub async fn proxy_phpmyadmin(
         .strip_prefix("/phpmyadmin")
         .unwrap_or(path_and_query);
     let upstream_path = if stripped.is_empty() { "/" } else { stripped };
-    let target_url = format!("http://127.0.0.1:8449{}", upstream_path);
+
+    let mut sso_entry: Option<PmaSsoEntry> = None;
+    if upstream_path.starts_with("/nuvra-sso.php") {
+        let token = uri
+            .query()
+            .and_then(|q| extract_query_param(q, "token"))
+            .unwrap_or_default();
+        match take_sso_token(&token) {
+            Some(entry) => sso_entry = Some(entry),
+            None => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    axum::response::Html(
+                        "<h3>SSO link expired or already used</h3><p>Please close this tab and click <strong>Manage</strong> again in NUVRA.</p>",
+                    ),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let target_url = if sso_entry.is_some() {
+        "http://127.0.0.1:8449/nuvra-sso.php".to_string()
+    } else {
+        format!("http://127.0.0.1:8449{}", upstream_path)
+    };
 
     let (parts, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
@@ -47,7 +123,11 @@ pub async fn proxy_phpmyadmin(
 
     let mut builder = http_client().request(req_method, &target_url);
     for (name, value) in &parts.headers {
-        if name == header::HOST || name == header::CONTENT_LENGTH {
+        let lname = name.as_str().to_ascii_lowercase();
+        if name == header::HOST
+            || name == header::CONTENT_LENGTH
+            || lname.starts_with("x-nuvra-sso-")
+        {
             continue;
         }
         if let (Ok(rname), Ok(rval)) = (
@@ -56,6 +136,12 @@ pub async fn proxy_phpmyadmin(
         ) {
             builder = builder.header(rname, rval);
         }
+    }
+    if let Some(entry) = sso_entry {
+        builder = builder
+            .header("X-Nuvra-Sso-User", entry.username)
+            .header("X-Nuvra-Sso-Pass", entry.password)
+            .header("X-Nuvra-Sso-Db", entry.db_name);
     }
     if !body_bytes.is_empty() {
         builder = builder.body(body_bytes);

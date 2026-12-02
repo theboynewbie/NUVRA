@@ -488,6 +488,27 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(format!("Dropped DB user '{}'", db_user))
     }
 
+    fn create_pma_sso_session(&self, db_name: &str, read_only: bool) -> BackendResult<Option<(String, String)>> {
+        validate_db_name(db_name)?;
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let sso_user = format!("nuvra_sso_{}", suffix);
+        let sso_pass = uuid::Uuid::new_v4().simple().to_string();
+        let privs = if read_only { "SELECT" } else { "ALL PRIVILEGES" };
+        let sql = format!(
+            "CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
+             CREATE USER IF NOT EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
+             GRANT {privs} ON `{db}`.* TO '{u}'@'127.0.0.1';\n\
+             GRANT {privs} ON `{db}`.* TO '{u}'@'localhost';\n\
+             FLUSH PRIVILEGES;\n",
+            u = sso_user,
+            p = sso_pass,
+            privs = privs,
+            db = db_name
+        );
+        Self::run_mysql_sql(&sql)?;
+        Ok(Some((sso_user, sso_pass)))
+    }
+
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
         validate_db_name(db_name)?;
         let out = Command::new("mysqldump").args(["-u", "root", db_name]).output()?;

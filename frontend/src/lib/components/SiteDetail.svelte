@@ -266,9 +266,12 @@
     }
   }
 
-  async function openPhpMyAdmin(dbId: string) {
+  async function openPhpMyAdmin(dbId: string, readOnly = false) {
     try {
-      const res = await api(`/sites/${site.id}/databases/${dbId}/phpmyadmin`, { method: 'POST' });
+      const res = await api(`/sites/${site.id}/databases/${dbId}/phpmyadmin`, {
+        method: 'POST',
+        body: JSON.stringify({ read_only: readOnly }),
+      });
       window.open(res.url, '_blank', 'noopener');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -782,7 +785,7 @@
                     <td class="px-6 py-4 font-semibold text-slate-900 dark:text-white">{u.username}</td>
                     <td class="px-6 py-4 text-slate-600 dark:text-slate-300">{u.dbName}</td>
                     <td class="px-6 py-4">
-                      <button type="button" onclick={() => openPhpMyAdmin(u.dbId)} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage</button>
+                      <button type="button" onclick={() => openPhpMyAdmin(u.dbId, u.privilege === 'read_only')} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage</button>
                     </td>
                     <td class="px-6 py-4">
                       <span class="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">

@@ -67,6 +67,7 @@ pub trait SystemBackend: Send + Sync {
     fn drop_db(&self, db_name: &str) -> BackendResult<String>;
     fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String>;
     fn drop_db_user(&self, db_user: &str) -> BackendResult<String>;
+    fn create_pma_sso_session(&self, db_name: &str, read_only: bool) -> BackendResult<Option<(String, String)>>;
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String>;
     fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String>;
 
@@ -652,6 +653,10 @@ impl SystemBackend for LocalSandboxBackend {
 
     fn drop_db_user(&self, db_user: &str) -> BackendResult<String> {
         Ok(format!("DB user '{}' dropped (sandbox mode)", db_user))
+    }
+
+    fn create_pma_sso_session(&self, _db_name: &str, _read_only: bool) -> BackendResult<Option<(String, String)>> {
+        Ok(None)
     }
 
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {

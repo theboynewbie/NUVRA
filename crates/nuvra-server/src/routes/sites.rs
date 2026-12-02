@@ -505,10 +505,17 @@ pub async fn import_database(
     Ok(Json(json!({ "message": format!("Database '{}' ready for import", db_name) })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct PmaOpenReq {
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 pub async fn open_phpmyadmin(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((id, db_id)): Path<(String, String)>,
+    body: Option<Json<PmaOpenReq>>,
 ) -> ApiResult<Value> {
     let _site = load_site_checked(&state, &auth, &id)?;
     let db_name = state
@@ -516,12 +523,22 @@ pub async fn open_phpmyadmin(
         .list_site_databases(&id)
         .ok()
         .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id).map(|d| d.name))
-        .unwrap_or_default();
-    let url = if db_name.is_empty() {
-        "/phpmyadmin/".to_string()
-    } else {
-        format!("/phpmyadmin/?db={}", db_name)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
+
+    let read_only = body.map(|b| b.read_only).unwrap_or(false);
+    let url = match state.backend.create_pma_sso_session(&db_name, read_only) {
+        Ok(Some((sso_user, sso_pass))) => {
+            let token = crate::routes::phpmyadmin::store_sso_token(
+                db_name.clone(),
+                sso_user,
+                sso_pass,
+            );
+            format!("/phpmyadmin/nuvra-sso.php?token={}&db={}", token, db_name)
+        }
+        Ok(None) => format!("/phpmyadmin/?db={}", db_name),
+        Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
+
     Ok(Json(json!({ "url": url })))
 }
 
