@@ -432,6 +432,7 @@ pub async fn add_db_user(
         .db
         .add_db_user(&db_id, &req.username, &req.password, &req.privilege)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.create", &u.username, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(u))
 }
 
@@ -440,8 +441,9 @@ pub async fn delete_db_user(
     auth: AuthUser,
     Path((id, _db_id, user_id)): Path<(String, String, String)>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     state.db.delete_db_user(&user_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.delete", &user_id, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -464,6 +466,7 @@ pub async fn export_database(
         .backend
         .export_db(&db_name, &dest)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.export", &db_name, &format!("Exported {} on {}", filename, site.domain), &auth.ip);
     Ok(Json(json!({ "file": filename, "sql": sql_dump })))
 }
 
@@ -498,6 +501,7 @@ pub async fn import_database(
                     .backend
                     .import_db(&db_name, &src)
                     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.import", &db_name, &format!("Imported {} on {}", rel, site.domain), &auth.ip);
                 return Ok(Json(json!({ "message": msg })));
             }
         }
@@ -517,7 +521,7 @@ pub async fn open_phpmyadmin(
     Path((id, db_id)): Path<(String, String)>,
     body: Option<Json<PmaOpenReq>>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     let db_name = state
         .db
         .list_site_databases(&id)
@@ -539,6 +543,7 @@ pub async fn open_phpmyadmin(
         Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
 
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.phpmyadmin", &db_name, &format!("Opened phpMyAdmin on {}", site.domain), &auth.ip);
     Ok(Json(json!({ "url": url })))
 }
 
@@ -670,6 +675,7 @@ pub async fn update_site_security(
     site.vhost_content = render_vhost(&site, None);
     let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
     state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "site.security.update", &site.domain, "Updated Basic Auth / IP / Bot security", &auth.ip);
     Ok(Json(site.security))
 }
 
@@ -695,6 +701,7 @@ pub async fn create_ssh(
     validate_username(&req.username).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let u = state.db.create_ssh_user(&site.id, &req.username, &req.password, &site.root_dir)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.create", &u.username, &site.domain, &auth.ip);
     Ok(Json(u))
 }
 
@@ -713,6 +720,7 @@ pub async fn add_ssh_key(
     let u = state.db.add_ssh_public_key(&ssh_id, &req.public_key)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.backend.sync_ssh_keys(&site, &u.public_keys);
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.key.add", &u.username, &site.domain, &auth.ip);
     Ok(Json(u))
 }
 
@@ -721,8 +729,9 @@ pub async fn delete_ssh(
     auth: AuthUser,
     Path((id, ssh_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     state.db.delete_ssh_user(&ssh_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.delete", &ssh_id, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -749,6 +758,7 @@ pub async fn create_ftp(
     let dir = req.directory.unwrap_or_else(|| "/".to_string());
     let u = state.db.create_ftp_user(&site.id, &req.username, &req.password, &dir)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ftp.create", &u.username, &site.domain, &auth.ip);
     Ok(Json(u))
 }
 
@@ -757,8 +767,9 @@ pub async fn delete_ftp(
     auth: AuthUser,
     Path((id, ftp_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
-    let _site = load_site_checked(&state, &auth, &id)?;
+    let site = load_site_checked(&state, &auth, &id)?;
     state.db.delete_ftp_user(&ftp_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ftp.delete", &ftp_id, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -808,6 +819,7 @@ pub async fn write_file_content(
     let site = load_site_checked(&state, &auth, &id)?;
     state.backend.write_file(&site, &req.path, req.content.as_bytes())
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.write", &req.path, &site.domain, &auth.ip);
     Ok(Json(json!({ "saved": true })))
 }
 
@@ -824,6 +836,7 @@ pub async fn mkdir_file(
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
     state.backend.mkdir(&site, &req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.mkdir", &req.path, &site.domain, &auth.ip);
     Ok(Json(json!({ "created": true })))
 }
 
@@ -848,6 +861,9 @@ pub async fn upload_file(
             state.backend.write_file(&site, &rel, &data).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
             uploaded.push(rel);
         }
+    }
+    if !uploaded.is_empty() {
+        let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.upload", &uploaded.join(", "), &site.domain, &auth.ip);
     }
     Ok(Json(json!({ "uploaded": uploaded })))
 }
@@ -885,6 +901,7 @@ pub async fn rename_file(
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
     state.backend.rename_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.rename", &format!("{} -> {}", req.from, req.to), &site.domain, &auth.ip);
     Ok(Json(json!({ "renamed": true })))
 }
 
@@ -896,6 +913,7 @@ pub async fn copy_file(
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
     state.backend.copy_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.copy", &format!("{} -> {}", req.from, req.to), &site.domain, &auth.ip);
     Ok(Json(json!({ "copied": true })))
 }
 
@@ -906,7 +924,9 @@ pub async fn delete_file(
     Query(q): Query<FilePathQuery>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.delete_path(&site, &q.path.unwrap_or_default()).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let target = q.path.unwrap_or_default();
+    state.backend.delete_path(&site, &target).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.delete", &target, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -926,6 +946,7 @@ pub async fn compress_files(
     let site = load_site_checked(&state, &auth, &id)?;
     state.backend.compress_paths(&site, &req.paths, &req.dest, req.format.as_deref().unwrap_or("zip"))
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.compress", &req.dest, &site.domain, &auth.ip);
     Ok(Json(json!({ "compressed": true })))
 }
 
@@ -944,6 +965,7 @@ pub async fn extract_file(
     let site = load_site_checked(&state, &auth, &id)?;
     state.backend.extract_archive(&site, &req.archive, &req.dest)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.extract", &req.archive, &site.domain, &auth.ip);
     Ok(Json(json!({ "extracted": true })))
 }
 
@@ -973,6 +995,7 @@ pub async fn create_cron(
     if let Ok(all) = state.db.list_crons(&site.id) {
         let _ = state.backend.sync_crons(&site, &all);
     }
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.create", &site.domain, &format!("{} {}", c.schedule, c.command), &auth.ip);
     Ok(Json(c))
 }
 
@@ -989,6 +1012,7 @@ pub async fn update_cron(
     if let Ok(all) = state.db.list_crons(&site.id) {
         let _ = state.backend.sync_crons(&site, &all);
     }
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.update", &site.domain, &cron_id, &auth.ip);
     Ok(Json(json!({ "updated": true })))
 }
 
@@ -1002,6 +1026,7 @@ pub async fn delete_cron(
     if let Ok(all) = state.db.list_crons(&site.id) {
         let _ = state.backend.sync_crons(&site, &all);
     }
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.delete", &site.domain, &cron_id, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1023,6 +1048,7 @@ pub async fn update_varnish(
     let _ = state.backend.write_varnish_config(&site);
     let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
     state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "varnish.update", &site.domain, &format!("enabled={}", site.varnish.enabled), &auth.ip);
     Ok(Json(site.varnish))
 }
 
@@ -1040,6 +1066,7 @@ pub async fn purge_varnish(
     let site = load_site_checked(&state, &auth, &id)?;
     let msg = state.backend.purge_varnish(&site.domain, req.target.as_deref().unwrap_or("all"))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "varnish.purge", &site.domain, &msg, &auth.ip);
     Ok(Json(json!({ "message": msg })))
 }
 

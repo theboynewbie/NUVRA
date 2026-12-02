@@ -109,16 +109,42 @@ pub async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Value> {
-    let (user, hash, totp_secret) = state
-        .db
-        .get_user_auth(&req.username)
-        .map_err(|_| err(StatusCode::UNAUTHORIZED, "Invalid username or password"))?;
+    let (user, hash, totp_secret) = match state.db.get_user_auth(&req.username) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = state.db.log_event(
+                None,
+                &req.username,
+                "auth.login.failed",
+                "panel",
+                "Failed login: unknown username",
+                "127.0.0.1",
+            );
+            return Err(err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
+        }
+    };
 
     if !user.active {
+        let _ = state.db.log_event(
+            Some(&user.id),
+            &user.username,
+            "auth.login.failed",
+            "panel",
+            "Failed login: account disabled",
+            "127.0.0.1",
+        );
         return Err(err(StatusCode::FORBIDDEN, "Account is disabled"));
     }
 
     if !verify_password(&req.password, &hash) {
+        let _ = state.db.log_event(
+            Some(&user.id),
+            &user.username,
+            "auth.login.failed",
+            "panel",
+            "Failed login: invalid password",
+            "127.0.0.1",
+        );
         return Err(err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
     }
 
@@ -211,6 +237,14 @@ pub async fn enable_2fa(
         .db
         .set_user_totp(&auth.user.id, true, Some(&secret))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "auth.2fa.enable",
+        &auth.user.username,
+        "Enabled Two-Factor Authentication",
+        &auth.ip,
+    );
     Ok(Json(json!({ "enabled": true })))
 }
 
@@ -219,6 +253,14 @@ pub async fn disable_2fa(State(state): State<AppState>, auth: AuthUser) -> ApiRe
         .db
         .set_user_totp(&auth.user.id, false, None)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(
+        Some(&auth.user.id),
+        &auth.user.username,
+        "auth.2fa.disable",
+        &auth.user.username,
+        "Disabled Two-Factor Authentication",
+        &auth.ip,
+    );
     Ok(Json(json!({ "enabled": false })))
 }
 

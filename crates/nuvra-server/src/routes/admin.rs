@@ -120,6 +120,7 @@ pub async fn delete_user(
         return Err(err(StatusCode::BAD_REQUEST, "Cannot delete your own account"));
     }
     state.db.delete_user_by_id(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.user.delete", &id, "Deleted panel user", &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -169,6 +170,7 @@ pub async fn update_backup_config(
     require_admin(&auth)?;
     cfg.updated_at = Utc::now().to_rfc3339();
     state.db.set_kv("backup_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.config", "backup_config", &format!("Updated backup schedule ({:?})", cfg.provider), &auth.ip);
     Ok(Json(cfg))
 }
 
@@ -195,6 +197,7 @@ pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> Ap
         finished_at: Utc::now().to_rfc3339(),
     };
     let _ = state.db.insert_backup_run(&run);
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.run", &run.provider, &run.message, &auth.ip);
     Ok(Json(run))
 }
 
@@ -233,6 +236,7 @@ pub async fn create_firewall_rule(
     if let Ok(all) = state.db.list_firewall_rules() {
         let _ = state.backend.sync_firewall(&all);
     }
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.firewall.create", &rule.port_range, &format!("Added {} rule ({})", rule.protocol, rule.description), &auth.ip);
     Ok(Json(rule))
 }
 
@@ -246,6 +250,7 @@ pub async fn delete_firewall_rule(
     if let Ok(all) = state.db.list_firewall_rules() {
         let _ = state.backend.sync_firewall(&all);
     }
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.firewall.delete", &id, "Deleted firewall rule", &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -262,6 +267,7 @@ pub async fn update_settings(
 ) -> ApiResult<ServerSettings> {
     require_admin(&auth)?;
     state.db.set_kv("server_settings", &settings).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.settings.update", "server_settings", "Updated global server settings", &auth.ip);
     Ok(Json(settings))
 }
 
@@ -290,6 +296,7 @@ pub async fn create_db_server(
         .db
         .add_db_server(&req.name, &req.engine, &req.host, req.port, &req.master_user, &req.master_password)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.db_server.create", &s.name, &format!("{}:{}", s.host, s.port), &auth.ip);
     Ok(Json(s))
 }
 
@@ -300,6 +307,7 @@ pub async fn delete_db_server(
 ) -> ApiResult<Value> {
     require_admin(&auth)?;
     state.db.delete_db_server(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.db_server.delete", &id, "Deleted external DB server", &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -316,6 +324,7 @@ pub async fn update_cloud(
 ) -> ApiResult<CloudConfig> {
     require_admin(&auth)?;
     state.db.set_kv("cloud_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.cloud.update", "cloud_config", &format!("Updated cloud provider ({:?})", cfg.provider), &auth.ip);
     Ok(Json(cfg))
 }
 
@@ -327,11 +336,14 @@ pub async fn sync_cloudflare(State(state): State<AppState>, auth: AuthUser) -> A
     cfg.cloudflare_ips = ips;
     cfg.cloudflare_last_sync = Some(Utc::now().to_rfc3339());
     state.db.set_kv("cloud_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.cloudflare.sync", "cloudflare", &format!("Synced {} IP ranges", cfg.cloudflare_ips.len()), &auth.ip);
     Ok(Json(cfg))
 }
 
 pub async fn trigger_cloud_snapshot(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
     require_admin(&auth)?;
     let cfg = state.db.get_kv::<CloudConfig>("cloud_config").unwrap_or_default();
-    Ok(Json(json!({ "message": format!("Snapshot initiated on {:?}", cfg.provider) })))
+    let msg = format!("Snapshot initiated on {:?}", cfg.provider);
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.cloud.snapshot", "cloud", &msg, &auth.ip);
+    Ok(Json(json!({ "message": msg })))
 }
