@@ -277,6 +277,8 @@ impl SystemBackend for LinuxSystemBackend {
         let vcl = render_varnish_vcl(&site.domain, &site.varnish);
         fs::create_dir_all("/etc/varnish/sites")?;
         fs::write(format!("/etc/varnish/sites/{}.vcl", site.domain), vcl)?;
+        let default_vcl = "vcl 4.1;\n\nbackend default {\n    .host = \"127.0.0.1\";\n    .port = \"8080\";\n}\n";
+        let _ = fs::write("/etc/varnish/default.vcl", default_vcl);
         let _ = Self::run_cmd("systemctl", &["reload", "varnish"]);
         Ok(())
     }
@@ -304,7 +306,23 @@ impl SystemBackend for LinuxSystemBackend {
                 &site.domain,
             ],
         )?;
-        self.fs_helper.issue_letsencrypt_ssl(site)
+        let le_dir = PathBuf::from(format!("/etc/letsencrypt/live/{}", site.domain));
+        let cert_pem = fs::read_to_string(le_dir.join("fullchain.pem"))?;
+        let key_pem = fs::read_to_string(le_dir.join("privkey.pem"))?;
+        let now = chrono::Utc::now();
+        Ok(SslCertificate {
+            id: uuid::Uuid::new_v4().to_string(),
+            site_id: site.id.clone(),
+            issuer: "Let's Encrypt".to_string(),
+            valid_from: now.to_rfc3339(),
+            valid_until: (now + chrono::Duration::days(90)).to_rfc3339(),
+            sans: vec![site.domain.clone()],
+            is_letsencrypt: true,
+            cert_pem,
+            key_pem,
+            chain_pem: None,
+            created_at: now.to_rfc3339(),
+        })
     }
 
     fn sync_firewall(&self, rules: &[FirewallRule]) -> BackendResult<String> {
@@ -741,8 +759,30 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()> {
         let path = format!("/home/{}/.htpasswd", site.site_user);
-        fs::write(path, format!("{}:{}\n", user, password_hash))?;
+        fs::write(&path, format!("{}:{}\n", user, password_hash))?;
+        let _ = Self::run_cmd("chgrp", &["www-data", &path]);
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o640));
         Ok(())
+    }
+
+    fn hash_htpasswd(&self, password: &str) -> BackendResult<String> {
+        let mut child = Command::new("openssl")
+            .args(["passwd", "-6", "-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{}\n", password).as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(BackendError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ))
+        }
     }
 
     fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()> {
@@ -753,6 +793,49 @@ impl SystemBackend for LinuxSystemBackend {
         fs::write(&auth_keys, format!("{}\n", keys.join("\n")))?;
         let _ = fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600));
         Self::chown_site(&site.site_user);
+        Ok(())
+    }
+
+    fn create_os_ssh_user(&self, site_user: &str, username: &str, password: &str, home_dir: &str) -> BackendResult<()> {
+        validate_username(username)?;
+        if Self::run_cmd("id", &["-u", username]).is_err() {
+            let bin = if Path::new("/usr/sbin/useradd").exists() { "/usr/sbin/useradd" } else { "useradd" };
+            Self::run_cmd(bin, &["-m", "-d", home_dir, "-s", "/bin/bash", "-G", site_user, username])?;
+        }
+        let mut chp = Command::new(if Path::new("/usr/sbin/chpasswd").exists() { "/usr/sbin/chpasswd" } else { "chpasswd" })
+            .stdin(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = chp.stdin.take() {
+            let _ = stdin.write_all(format!("{}:{}\n", username, password).as_bytes());
+        }
+        let _ = chp.wait();
+        let _ = Self::run_cmd("chmod", &["-R", "g+rwX", home_dir]);
+        Ok(())
+    }
+
+    fn create_os_ftp_user(&self, site_user: &str, username: &str, password: &str, home_dir: &str) -> BackendResult<()> {
+        validate_username(username)?;
+        fs::create_dir_all(home_dir)?;
+        if Self::run_cmd("id", &["-u", username]).is_err() {
+            let bin = if Path::new("/usr/sbin/useradd").exists() { "/usr/sbin/useradd" } else { "useradd" };
+            Self::run_cmd(bin, &["-M", "-d", home_dir, "-s", "/usr/sbin/nologin", "-G", site_user, username])?;
+        }
+        let mut chp = Command::new(if Path::new("/usr/sbin/chpasswd").exists() { "/usr/sbin/chpasswd" } else { "chpasswd" })
+            .stdin(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = chp.stdin.take() {
+            let _ = stdin.write_all(format!("{}:{}\n", username, password).as_bytes());
+        }
+        let _ = chp.wait();
+        let _ = Self::run_cmd("chmod", &["-R", "g+rwX", home_dir]);
+        Ok(())
+    }
+
+    fn delete_os_user(&self, username: &str) -> BackendResult<()> {
+        if Self::run_cmd("id", &["-u", username]).is_ok() {
+            let bin = if Path::new("/usr/sbin/userdel").exists() { "/usr/sbin/userdel" } else { "userdel" };
+            let _ = Self::run_cmd(bin, &[username]);
+        }
         Ok(())
     }
 

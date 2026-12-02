@@ -663,7 +663,7 @@ pub async fn update_site_security(
     }
     if let Some(pw) = req.basic_auth_password {
         if !pw.is_empty() {
-            let hash = nuvra_db::hash_password(&pw).ok();
+            let hash = state.backend.hash_htpasswd(&pw).ok();
             site.security.basic_auth_password_hash = hash.clone();
             if let (Some(u), Some(h)) = (&site.security.basic_auth_user, &hash) {
                 let _ = state.backend.write_htpasswd(&site, u, h);
@@ -672,7 +672,14 @@ pub async fn update_site_security(
     }
     site.security.ip_blocklist = req.ip_blocklist;
     site.security.bot_blocklist = req.bot_blocklist;
-    site.vhost_content = render_vhost(&site, None);
+    let ssl_cert = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
+    let ssl_key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
+    let ssl_pair = if std::path::Path::new(&ssl_cert).exists() && std::path::Path::new(&ssl_key).exists() {
+        Some((ssl_cert.as_str(), ssl_key.as_str()))
+    } else {
+        None
+    };
+    site.vhost_content = render_vhost(&site, ssl_pair);
     let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
     state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "site.security.update", &site.domain, "Updated Basic Auth / IP / Bot security", &auth.ip);
@@ -699,6 +706,8 @@ pub async fn create_ssh(
 ) -> ApiResult<SshUser> {
     let site = load_site_checked(&state, &auth, &id)?;
     validate_username(&req.username).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.backend.create_os_ssh_user(&site.site_user, &req.username, &req.password, &site.root_dir)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let u = state.db.create_ssh_user(&site.id, &req.username, &req.password, &site.root_dir)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.create", &u.username, &site.domain, &auth.ip);
@@ -730,6 +739,13 @@ pub async fn delete_ssh(
     Path((id, ssh_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
+    if let Ok(users) = state.db.list_ssh_users(&site.id) {
+        if let Some(target) = users.into_iter().find(|u| u.id == ssh_id) {
+            if target.username != site.site_user {
+                let _ = state.backend.delete_os_user(&target.username);
+            }
+        }
+    }
     state.db.delete_ssh_user(&ssh_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.delete", &ssh_id, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -756,6 +772,17 @@ pub async fn create_ftp(
     let site = load_site_checked(&state, &auth, &id)?;
     validate_username(&req.username).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let dir = req.directory.unwrap_or_else(|| "/".to_string());
+    let clean_sub = dir.trim_matches('/');
+    let os_dir = if clean_sub.is_empty() {
+        site.root_dir.clone()
+    } else {
+        nuvra_core::validation::safe_join_path(std::path::Path::new(&site.root_dir), clean_sub)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+            .to_string_lossy()
+            .to_string()
+    };
+    state.backend.create_os_ftp_user(&site.site_user, &req.username, &req.password, &os_dir)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let u = state.db.create_ftp_user(&site.id, &req.username, &req.password, &dir)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ftp.create", &u.username, &site.domain, &auth.ip);
@@ -768,6 +795,13 @@ pub async fn delete_ftp(
     Path((id, ftp_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
+    if let Ok(users) = state.db.list_ftp_users(&site.id) {
+        if let Some(target) = users.into_iter().find(|u| u.id == ftp_id) {
+            if target.username != site.site_user {
+                let _ = state.backend.delete_os_user(&target.username);
+            }
+        }
+    }
     state.db.delete_ftp_user(&ftp_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ftp.delete", &ftp_id, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -1044,7 +1078,14 @@ pub async fn update_varnish(
 ) -> ApiResult<VarnishConfig> {
     let mut site = load_site_checked(&state, &auth, &id)?;
     site.varnish = cfg.clone();
-    site.vhost_content = render_vhost(&site, None);
+    let ssl_cert = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
+    let ssl_key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
+    let ssl_pair = if std::path::Path::new(&ssl_cert).exists() && std::path::Path::new(&ssl_key).exists() {
+        Some((ssl_cert.as_str(), ssl_key.as_str()))
+    } else {
+        None
+    };
+    site.vhost_content = render_vhost(&site, ssl_pair);
     let _ = state.backend.write_varnish_config(&site);
     let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
     state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

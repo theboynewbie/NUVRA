@@ -17,7 +17,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
   ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common \
-  nginx mariadb-server redis-server varnish \
+  nginx mariadb-server redis-server varnish vsftpd \
   nodejs npm python3 python3-venv python3-pip \
   ufw rclone certbot python3-certbot-nginx
 
@@ -176,8 +176,14 @@ if ! install_from_release; then
   install_from_source
 fi
 
-# Enable core LEMP services
-systemctl enable --now mariadb nginx redis-server varnish || true
+# Enable core LEMP + FTP services
+if [[ -f /etc/vsftpd.conf ]]; then
+  sed -i 's/^#\?local_enable=.*/local_enable=YES/' /etc/vsftpd.conf
+  sed -i 's/^#\?write_enable=.*/write_enable=YES/' /etc/vsftpd.conf
+  sed -i 's/^#\?chroot_local_user=.*/chroot_local_user=YES/' /etc/vsftpd.conf
+  grep -q '^allow_writeable_chroot=' /etc/vsftpd.conf || echo 'allow_writeable_chroot=YES' >> /etc/vsftpd.conf
+fi
+systemctl enable --now mariadb nginx redis-server varnish vsftpd || true
 for fpm in /lib/systemd/system/php*-fpm.service /usr/lib/systemd/system/php*-fpm.service; do
   [[ -e "$fpm" ]] && systemctl enable --now "$(basename "$fpm")" || true
 done

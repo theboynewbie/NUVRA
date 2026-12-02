@@ -82,7 +82,11 @@ pub trait SystemBackend: Send + Sync {
         chain_pem: Option<&str>,
     ) -> BackendResult<(String, String)>;
     fn write_htpasswd(&self, site: &Site, user: &str, password_hash: &str) -> BackendResult<()>;
+    fn hash_htpasswd(&self, password: &str) -> BackendResult<String>;
     fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()>;
+    fn create_os_ssh_user(&self, site_user: &str, username: &str, password: &str, home_dir: &str) -> BackendResult<()>;
+    fn create_os_ftp_user(&self, site_user: &str, username: &str, password: &str, home_dir: &str) -> BackendResult<()>;
+    fn delete_os_user(&self, username: &str) -> BackendResult<()>;
     fn sync_crons(&self, site: &Site, crons: &[CronJob]) -> BackendResult<()>;
 
     // File Manager operations
@@ -700,10 +704,26 @@ impl SystemBackend for LocalSandboxBackend {
         Ok(())
     }
 
+    fn hash_htpasswd(&self, password: &str) -> BackendResult<String> {
+        Ok(format!("{{PLAIN}}{}", password))
+    }
+
     fn sync_ssh_keys(&self, site: &Site, keys: &[String]) -> BackendResult<()> {
         let ssh_dir = self.site_base(site).join(".ssh");
         fs::create_dir_all(&ssh_dir)?;
         fs::write(ssh_dir.join("authorized_keys"), format!("{}\n", keys.join("\n")))?;
+        Ok(())
+    }
+
+    fn create_os_ssh_user(&self, _site_user: &str, _username: &str, _password: &str, _home_dir: &str) -> BackendResult<()> {
+        Ok(())
+    }
+
+    fn create_os_ftp_user(&self, _site_user: &str, _username: &str, _password: &str, _home_dir: &str) -> BackendResult<()> {
+        Ok(())
+    }
+
+    fn delete_os_user(&self, _username: &str) -> BackendResult<()> {
         Ok(())
     }
 

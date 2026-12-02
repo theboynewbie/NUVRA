@@ -964,7 +964,12 @@
           <div class="rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
             <div class="flex items-center justify-between">
               <span class="font-semibold">{u.username}</span>
-              <button type="button" onclick={() => (keyTargetSshId = keyTargetSshId === u.id ? '' : u.id)} class="text-teal-700 hover:underline">+ SSH Key ({u.public_keys?.length || 0})</button>
+              <div class="flex items-center gap-3">
+                <button type="button" onclick={() => (keyTargetSshId = keyTargetSshId === u.id ? '' : u.id)} class="text-teal-700 hover:underline">+ SSH Key ({u.public_keys?.length || 0})</button>
+                {#if u.username !== site.site_user}
+                  <button type="button" onclick={async () => { await api(`/sites/${site.id}/ssh/${u.id}`, { method: 'DELETE' }); await loadTabData('ssh'); onNotify('SSH user deleted'); }} class="text-rose-600 hover:underline">Delete</button>
+                {/if}
+              </div>
             </div>
             <div class="text-slate-500">{u.home_dir}</div>
             {#if keyTargetSshId === u.id}
@@ -988,6 +993,7 @@
         {#each ftpUsers as f}
           <div class="flex items-center justify-between rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
             <span><strong>{f.username}</strong> ({f.directory})</span>
+            <button type="button" onclick={async () => { await api(`/sites/${site.id}/ftp/${f.id}`, { method: 'DELETE' }); await loadTabData('ssh'); onNotify('FTP user deleted'); }} class="text-rose-600 hover:underline">Delete</button>
           </div>
         {/each}
       </div>

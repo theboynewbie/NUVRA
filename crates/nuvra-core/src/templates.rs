@@ -106,22 +106,60 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
         }
     };
 
-    let template_str = format!(
-        r#"server {{
-  listen {listen_port};
-  listen [::]:{listen_port};
-{{% if has_ssl %}}
+    let varnish_frontend = if site.varnish.enabled {
+        r#"server {
+  listen 80;
+  listen [::]:80;
+{% if has_ssl %}
   listen 443 ssl http2;
   listen [::]:443 ssl http2;
-{{% if http3 %}}
+{% if http3 %}
   listen 443 quic reuseport;
   add_header Alt-Svc 'h3=":443"; ma=86400';
-{{% endif %}}
-  ssl_certificate {{{{ ssl_cert }}}};
-  ssl_certificate_key {{{{ ssl_key }}}};
+{% endif %}
+  ssl_certificate {{ ssl_cert }};
+  ssl_certificate_key {{ ssl_key }};
   ssl_protocols TLSv1.2 TLSv1.3;
-{{% endif %}}
-  server_name {{{{ server_names }}}};
+{% endif %}
+  server_name {{ server_names }};
+
+  location / {
+    proxy_pass http://127.0.0.1:6081;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+}
+
+"#
+    } else {
+        ""
+    };
+
+    let backend_ssl_block = if site.varnish.enabled {
+        ""
+    } else {
+        r#"{% if has_ssl %}
+  listen 443 ssl http2;
+  listen [::]:443 ssl http2;
+{% if http3 %}
+  listen 443 quic reuseport;
+  add_header Alt-Svc 'h3=":443"; ma=86400';
+{% endif %}
+  ssl_certificate {{ ssl_cert }};
+  ssl_certificate_key {{ ssl_key }};
+  ssl_protocols TLSv1.2 TLSv1.3;
+{% endif %}
+"#
+    };
+
+    let template_str = format!(
+        r#"{varnish_frontend}server {{
+  listen {listen_port};
+  listen [::]:{listen_port};
+{backend_ssl_block}  server_name {{{{ server_names }}}};
   root {{{{ effective_root }}}};
 
   access_log /home/{{{{ site_user }}}}/logs/nginx/access.log;
@@ -150,7 +188,9 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
   }}
 }}
 "#,
+        varnish_frontend = varnish_frontend,
         listen_port = listen_port,
+        backend_ssl_block = backend_ssl_block,
         location_block = location_block
     );
 
