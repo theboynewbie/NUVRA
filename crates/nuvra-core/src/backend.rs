@@ -65,6 +65,9 @@ pub trait SystemBackend: Send + Sync {
         wp_admin_pass: &str,
         wp_admin_email: &str,
     ) -> BackendResult<String>;
+    fn reinit_wordpress_db(&self, _site: &Site, _db_name: &str, _db_user: &str, _db_pass: &str) -> BackendResult<()> {
+        Ok(())
+    }
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String>;
     fn drop_db(&self, db_name: &str) -> BackendResult<String>;
     fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String>;

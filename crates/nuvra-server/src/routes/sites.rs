@@ -373,6 +373,7 @@ pub async fn create_database(
 ) -> ApiResult<Database> {
     let site = load_site_checked(&state, &auth, &id)?;
     validate_db_name(&req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let was_empty = state.db.list_site_databases(&site.id).map(|d| d.is_empty()).unwrap_or(false);
     state
         .backend
         .create_db_and_user(&req.name, req.username.as_deref(), req.password.as_deref())
@@ -388,6 +389,19 @@ pub async fn create_database(
             req.password.as_deref(),
         )
         .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    if site.site_type == SiteType::WordPress && was_empty {
+        if let (Some(u), Some(p)) = (req.username.clone(), req.password.clone()) {
+            if !u.is_empty() {
+                let bg_backend = state.backend.clone();
+                let bg_site = site.clone();
+                let bg_db = req.name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = bg_backend.reinit_wordpress_db(&bg_site, &bg_db, &u, &p);
+                })
+                .await;
+            }
+        }
+    }
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.create", &db.name, &site.domain, &auth.ip);
     Ok(Json(db))
 }

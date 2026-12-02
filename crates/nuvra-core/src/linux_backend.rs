@@ -686,6 +686,40 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(format!("WordPress installed at {}", htdocs_str))
     }
 
+    fn reinit_wordpress_db(&self, site: &Site, db_name: &str, db_user: &str, db_pass: &str) -> BackendResult<()> {
+        let htdocs = Self::site_htdocs(site);
+        if !htdocs.join("wp-settings.php").exists() {
+            let cache_dir = self.data_dir.join("cache");
+            wordpress::download_and_extract_wordpress(&htdocs, &cache_dir)?;
+        }
+        let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
+        fs::write(htdocs.join("wp-config.php"), wp_config)?;
+        let htdocs_str = htdocs.to_string_lossy().to_string();
+        if Path::new("/usr/local/bin/wp").exists() || Path::new("/usr/bin/wp").exists() {
+            let path_arg = format!("--path={}", htdocs_str);
+            let url = format!("http://{}", site.domain);
+            let title = site.wp_title.as_deref().unwrap_or(&site.domain);
+            let admin_email = format!("admin@{}", site.domain);
+            let _ = Self::run_cmd(
+                "wp",
+                &[
+                    "core",
+                    "install",
+                    &path_arg,
+                    &format!("--url={}", url),
+                    &format!("--title={}", title),
+                    &format!("--admin_user={}", site.site_user),
+                    &format!("--admin_password={}", db_pass),
+                    &format!("--admin_email={}", admin_email),
+                    "--skip-email",
+                    "--allow-root",
+                ],
+            );
+        }
+        Self::chown_site(&site.site_user);
+        Ok(())
+    }
+
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String> {
         validate_db_name(db_name)?;
         let mut sql = format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n", db_name);
