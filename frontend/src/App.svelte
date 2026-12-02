@@ -1035,7 +1035,19 @@
                   </p>
                   <div class="mt-3 text-xs font-medium text-slate-500 dark:text-slate-400">
                     {(latestMetric?.net_interfaces || []).length > 0
-                      ? `Primary NIC: ${latestMetric.net_interfaces[0].name}`
+                      ? `Primary NIC: ${latestMetric.net_interfaces[0].name}${
+                          latestMetric.net_interfaces[0].link_speed_mbps
+                            ? ` (${
+                                latestMetric.net_interfaces[0].link_speed_mbps >= 1000
+                                  ? `${
+                                      latestMetric.net_interfaces[0].link_speed_mbps % 1000 === 0
+                                        ? latestMetric.net_interfaces[0].link_speed_mbps / 1000
+                                        : (latestMetric.net_interfaces[0].link_speed_mbps / 1000).toFixed(1)
+                                    } Gbps`
+                                  : `${latestMetric.net_interfaces[0].link_speed_mbps} Mbps`
+                              })`
+                            : ''
+                        }`
                       : `${activeServicesCount}/${services.length} services running`}
                   </div>
                 </div>
@@ -1098,6 +1110,7 @@
                         <thead>
                           <tr class="border-b border-slate-200/80 bg-slate-50/70 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/50">
                             <th class="px-4 py-2.5">Interface (NIC)</th>
+                            <th class="px-4 py-2.5">Link Speed</th>
                             <th class="px-4 py-2.5">Download (↓ RX)</th>
                             <th class="px-4 py-2.5">Upload (↑ TX)</th>
                             <th class="px-4 py-2.5">Total RX</th>
@@ -1108,6 +1121,17 @@
                           {#each latestMetric.net_interfaces as nic}
                             <tr class="border-b border-slate-100 last:border-b-0 dark:border-slate-800/60">
                               <td class="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-white">{nic.name}</td>
+                              <td class="px-4 py-2.5 font-mono text-xs">
+                                {#if nic.link_speed_mbps}
+                                  <span class="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                    {nic.link_speed_mbps >= 1000
+                                      ? `${nic.link_speed_mbps % 1000 === 0 ? nic.link_speed_mbps / 1000 : (nic.link_speed_mbps / 1000).toFixed(1)} Gbps`
+                                      : `${nic.link_speed_mbps} Mbps`}
+                                  </span>
+                                {:else}
+                                  <span class="text-slate-400">Virtual / Auto</span>
+                                {/if}
+                              </td>
                               <td class="px-4 py-2.5 font-mono text-teal-700 dark:text-teal-400">{formatRate(nic.rx_kbps)}</td>
                               <td class="px-4 py-2.5 font-mono text-indigo-700 dark:text-indigo-400">{formatRate(nic.tx_kbps)}</td>
                               <td class="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300">{formatMb(nic.total_rx_mb)}</td>

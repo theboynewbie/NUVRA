@@ -545,6 +545,8 @@ pub struct NicTraffic {
     pub tx_kbps: f64,
     pub total_rx_mb: f64,
     pub total_tx_mb: f64,
+    #[serde(default)]
+    pub link_speed_mbps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

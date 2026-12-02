@@ -21,6 +21,25 @@ pub async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "nuvra-server", "version": env!("CARGO_PKG_VERSION") }))
 }
 
+fn detect_nic_speed_mbps(iface: &str) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let sys_path = format!("/sys/class/net/{}/speed", iface);
+        if let Ok(raw) = std::fs::read_to_string(&sys_path) {
+            if let Ok(val) = raw.trim().parse::<i64>() {
+                if val > 0 {
+                    return Some(val as u64);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = iface;
+    }
+    None
+}
+
 pub fn collect_metric_point(
     sys: &mut System,
     disks: &mut Disks,
@@ -64,7 +83,16 @@ pub fn collect_metric_point(
     let mut net_interfaces = Vec::new();
     for (name, data) in networks.iter() {
         let lower = name.to_lowercase();
-        if lower == "lo" || lower.contains("loopback") {
+        if lower == "lo"
+            || lower.contains("loopback")
+            || lower == "bonding_masters"
+            || lower == "sit0"
+            || lower == "tunl0"
+            || lower == "ip6tnl0"
+            || lower.starts_with("veth")
+            || lower.starts_with("docker")
+            || lower.starts_with("br-")
+        {
             continue;
         }
         let rx_kbps = (data.received() as f64 / 1024.0) / secs;
@@ -75,15 +103,23 @@ pub fn collect_metric_point(
         net_tx_kbps += tx_kbps;
         net_total_rx_mb += total_rx_mb;
         net_total_tx_mb += total_tx_mb;
+        let link_speed_mbps = detect_nic_speed_mbps(name);
         net_interfaces.push(NicTraffic {
             name: name.clone(),
             rx_kbps,
             tx_kbps,
             total_rx_mb,
             total_tx_mb,
+            link_speed_mbps,
         });
     }
-    net_interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+    net_interfaces.sort_by(|a, b| {
+        b.link_speed_mbps
+            .is_some()
+            .cmp(&a.link_speed_mbps.is_some())
+            .then_with(|| (b.total_rx_mb + b.total_tx_mb).total_cmp(&(a.total_rx_mb + a.total_tx_mb)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     let load = System::load_average();
     MetricPoint {
