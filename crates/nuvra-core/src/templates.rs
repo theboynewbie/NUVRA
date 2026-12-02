@@ -242,12 +242,13 @@ php_admin_value[max_input_vars] = {input_v}
 php_admin_value[post_max_size] = {post_sz}
 php_admin_value[upload_max_filesize] = {up_sz}
 php_admin_value[opcache.enable] = 1
+php_admin_value[opcache.validate_timestamps] = 1
+php_admin_value[opcache.revalidate_freq] = 1
 php_admin_value[opcache.memory_consumption] = 128
 php_admin_value[opcache.interned_strings_buffer] = 16
 php_admin_value[opcache.max_accelerated_files] = 10000
-php_admin_value[opcache.revalidate_freq] = 2
 php_admin_value[realpath_cache_size] = 4096K
-php_admin_value[realpath_cache_ttl] = 600
+php_admin_value[realpath_cache_ttl] = 5
 {extra}
 "#,
         site_user = site_user,
