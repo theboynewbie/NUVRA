@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, getToken, setToken } from './lib/api';
+  import nuvraLogo from './assets/nuvra-logo.webp';
   import MetricChart from './lib/components/MetricChart.svelte';
   import SiteDetail from './lib/components/SiteDetail.svelte';
   import AdminArea from './lib/components/AdminArea.svelte';
@@ -600,12 +601,13 @@
           : 'w-64'} {mobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}"
       >
         <div class="flex h-16 items-center justify-between border-b border-slate-800/80 px-4">
-          <div class="flex items-center gap-3">
-            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-teal-400 to-teal-700 text-base font-extrabold text-white shadow-sm">
-              N
-            </div>
-            {#if !sidebarCollapsed}
-              <span class="text-lg font-bold tracking-tight text-white">NUVRA</span>
+          <div class="flex items-center gap-3 overflow-hidden">
+            {#if sidebarCollapsed}
+              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-teal-400 to-teal-700 text-base font-extrabold text-white shadow-sm">
+                N
+              </div>
+            {:else}
+              <img src={nuvraLogo} alt="NUVRA" class="h-11 w-40 shrink-0 object-cover object-center select-none" />
             {/if}
           </div>
           <button
