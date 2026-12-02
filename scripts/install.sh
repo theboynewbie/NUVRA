@@ -13,7 +13,18 @@ NUVRA_VERSION="${NUVRA_VERSION:-latest}"
 NUVRA_FROM_SOURCE="${NUVRA_FROM_SOURCE:-0}"
 ARCH="$(uname -m)"
 
+export DEBIAN_FRONTEND=noninteractive
 mkdir -p /var/lib/nuvra/cache /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
+
+# Ensure curl, tar, xz-utils, ca-certificates exist before launching parallel downloads
+prereq_missing=()
+for p in ca-certificates curl tar xz-utils gnupg2 lsb-release software-properties-common; do
+  dpkg -s "$p" >/dev/null 2>&1 || prereq_missing+=("$p")
+done
+if (( ${#prereq_missing[@]} > 0 )); then
+  apt-get update -y
+  apt-get install -y -o Dpkg::Use-Pty=0 --no-install-recommends "${prereq_missing[@]}"
+fi
 
 # Start ALL independent downloads in parallel with apt-get:
 # WP-CLI, phpMyAdmin, Node.js (20, 22, 24), WordPress cache, and prebuilt NUVRA binaries
@@ -109,24 +120,12 @@ if [[ "$NUVRA_FROM_SOURCE" != "1" ]] && [[ "$ARCH" == "x86_64" || "$ARCH" == "am
   dl_pids+=($!)
 fi
 
-export DEBIAN_FRONTEND=noninteractive
-
 BASE_PKGS=(
   ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common
   nginx mariadb-server redis-server varnish vsftpd
   nodejs npm python3 python3-venv python3-pip
   ufw rclone certbot python3-certbot-nginx
 )
-
-# Ensure prerequisite tools for add-apt-repository exist only if missing
-prereq_missing=()
-for p in ca-certificates curl gnupg2 lsb-release software-properties-common; do
-  dpkg -s "$p" >/dev/null 2>&1 || prereq_missing+=("$p")
-done
-if (( ${#prereq_missing[@]} > 0 )); then
-  apt-get update -y
-  apt-get install -y --no-install-recommends "${prereq_missing[@]}"
-fi
 
 # Add Multi-Python & Multi-PHP repositories without redundant apt-get updates
 if [[ -f /etc/os-release ]]; then
@@ -242,6 +241,9 @@ install_from_source() {
 
   (
     cd "$src_dir"
+    if [[ -x "/usr/local/nuvra-node/22/bin/npm" ]]; then
+      export PATH="/usr/local/nuvra-node/22/bin:${PATH}"
+    fi
     if [[ -d "./frontend" ]]; then
       (cd frontend && npm install --no-audit --no-fund && npm run build)
     fi
@@ -334,11 +336,14 @@ exit;
 EOF
 
   pma_sock=""
-  for v in 8.5 8.4 8.3 8.2; do
-    if [[ -S "/run/php/php${v}-fpm.sock" ]]; then
-      pma_sock="/run/php/php${v}-fpm.sock"
-      break
-    fi
+  for _attempt in 1 2 3 4 5; do
+    for v in 8.6 8.5 8.4 8.3 8.2; do
+      if [[ -S "/run/php/php${v}-fpm.sock" ]]; then
+        pma_sock="/run/php/php${v}-fpm.sock"
+        break 2
+      fi
+    done
+    sleep 0.5
   done
   if [[ -n "$pma_sock" ]]; then
     cat <<EOF > /etc/nginx/conf.d/nuvra-phpmyadmin.conf
@@ -400,6 +405,30 @@ EOF
 systemctl daemon-reload
 systemctl enable --now nuvra-agent nuvra-server
 
-echo "=== NUVRA Installed Successfully! ==="
+# Allow panel & web ports if UFW is already active
+if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
+  ufw allow 22/tcp >/dev/null 2>&1 || true
+  ufw allow 80/tcp >/dev/null 2>&1 || true
+  ufw allow 443/tcp >/dev/null 2>&1 || true
+  ufw allow 8443/tcp >/dev/null 2>&1 || true
+fi
+
+# Verify NUVRA server responds healthy right after installation
+panel_ok=0
+for _i in $(seq 1 20); do
+  if curl -fsS http://127.0.0.1:8443/api/health >/dev/null 2>&1; then
+    panel_ok=1
+    break
+  fi
+  sleep 0.5
+done
+
+if (( panel_ok != 1 )); then
+  echo "ERROR: nuvra-server failed health check on port 8443!"
+  journalctl -u nuvra-server -n 30 --no-pager || true
+  exit 1
+fi
+
+echo "=== NUVRA Installed & Verified Successfully! ==="
 echo "Panel URL: http://$(hostname -I | awk '{print $1}'):8443"
 echo "Open the Panel URL in your browser to create your Administrator account."
