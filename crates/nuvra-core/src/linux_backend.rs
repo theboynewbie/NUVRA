@@ -164,7 +164,14 @@ impl SystemBackend for LinuxSystemBackend {
                     },
                 )
             } else {
-                ("/usr/bin/python3 app.py".to_string(), String::new())
+                let raw_ver = site.runtime_version.as_deref().unwrap_or("3.14").trim();
+                let ver_bin = format!("/usr/bin/python{}", raw_ver);
+                let py_bin = if Path::new(&ver_bin).exists() {
+                    ver_bin
+                } else {
+                    "/usr/bin/python3".to_string()
+                };
+                (format!("{} app.py", py_bin), String::new())
             };
             let unit = format!(
                 "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n",

@@ -645,6 +645,12 @@
                 <option value="22">Node.js 22 (LTS)</option>
                 <option value="20">Node.js 20 (LTS)</option>
               </select>
+            {:else if site.site_type === 'python'}
+              <select id="rtver" bind:value={runtimeVersion} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+                <option value="3.14">Python 3.14 (Latest)</option>
+                <option value="3.13">Python 3.13</option>
+                <option value="3.12">Python 3.12</option>
+              </select>
             {:else}
               <input id="rtver" type="text" bind:value={runtimeVersion} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
             {/if}

@@ -1227,7 +1227,16 @@
               ] as t}
                 <button
                   type="button"
-                  onclick={() => (newSiteType = t.id as any)}
+                  onclick={() => {
+                    newSiteType = t.id as any;
+                    if (t.id === 'python') {
+                      newRuntimeVersion = '3.14';
+                      newAppPort = 8000;
+                    } else if (t.id === 'nodejs') {
+                      newRuntimeVersion = '22';
+                      newAppPort = 3000;
+                    }
+                  }}
                   class="rounded-xl border px-3 py-2.5 text-sm font-semibold transition {newSiteType === t.id
                     ? 'border-teal-700 bg-teal-50 text-teal-800 ring-1 ring-teal-700/20 dark:bg-teal-950/60 dark:text-teal-300'
                     : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/60'}"
@@ -1331,7 +1340,11 @@
                         <option value="20">Node.js 20 (LTS)</option>
                       </select>
                     {:else}
-                      <input id="rver" type="text" bind:value={newRuntimeVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                      <select id="rver" bind:value={newRuntimeVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                        <option value="3.14">Python 3.14 (Latest)</option>
+                        <option value="3.13">Python 3.13</option>
+                        <option value="3.12">Python 3.12</option>
+                      </select>
                     {/if}
                   </div>
                   <div>

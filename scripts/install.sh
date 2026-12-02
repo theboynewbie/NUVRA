@@ -21,6 +21,22 @@ apt-get install -y --no-install-recommends \
   nodejs npm python3 python3-venv python3-pip \
   ufw rclone certbot python3-certbot-nginx
 
+# Install Multi-Python versions (3.12, 3.13, 3.14 where available)
+if [[ -f /etc/os-release ]]; then
+  . /etc/os-release
+  if [[ "${ID:-}" == "ubuntu" ]]; then
+    add-apt-repository -y ppa:deadsnakes/ppa || true
+    apt-get update -y || true
+  fi
+fi
+
+for py_ver in 3.12 3.13 3.14; do
+  if apt-cache show "python${py_ver}" >/dev/null 2>&1; then
+    echo "Installing Python ${py_ver}..."
+    apt-get install -y --no-install-recommends "python${py_ver}" "python${py_ver}-venv" || true
+  fi
+done
+
 # Configure Multi-PHP repository (Ubuntu: ppa:ondrej/php, Debian: packages.sury.org)
 if [[ -f /etc/os-release ]]; then
   . /etc/os-release
