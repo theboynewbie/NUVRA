@@ -4,6 +4,7 @@ mod routes;
 mod state;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{any, delete, get, post, put},
     Router,
 };
@@ -112,7 +113,7 @@ async fn main() {
         .route("/sites/:id/files", get(sites::list_files).delete(sites::delete_file))
         .route("/sites/:id/files/content", get(sites::read_file_content).put(sites::write_file_content))
         .route("/sites/:id/files/mkdir", post(sites::mkdir_file))
-        .route("/sites/:id/files/upload", post(sites::upload_file))
+        .route("/sites/:id/files/upload", post(sites::upload_file).layer(DefaultBodyLimit::disable()))
         .route("/sites/:id/files/download", get(sites::download_file))
         .route("/sites/:id/files/rename", post(sites::rename_file))
         .route("/sites/:id/files/copy", post(sites::copy_file))

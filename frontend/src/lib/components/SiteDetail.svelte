@@ -102,8 +102,20 @@
   let currentDir = $state('');
   let fileEntries = $state<any[]>([]);
   let editingFile = $state<{ path: string; content: string } | null>(null);
+  let showAddMenu = $state(false);
+  let showNewFileModal = $state(false);
+  let showNewFolderModal = $state(false);
+  let uploadingFiles = $state(false);
+  let fileUploadInput = $state<HTMLInputElement | null>(null);
   let newFolderName = $state('');
   let newFileName = $state('');
+
+  function formatBytes(bytes: number): string {
+    if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
 
   // 8. Crons
   let crons = $state<any[]>([]);
@@ -401,25 +413,31 @@
     }
   }
 
-  async function createFolder() {
+  async function createFolder(e?: Event) {
+    e?.preventDefault();
     if (!newFolderName.trim()) return;
     const p = currentDir ? `${currentDir}/${newFolderName.trim()}` : newFolderName.trim();
     try {
       await api(`/sites/${site.id}/files/mkdir`, { method: 'POST', body: JSON.stringify({ path: p }) });
       newFolderName = '';
+      showNewFolderModal = false;
       await loadTabData('files');
+      onNotify('Folder created');
     } catch (e: any) {
       onNotify(e.message, true);
     }
   }
 
-  async function createEmptyFile() {
+  async function createEmptyFile(e?: Event) {
+    e?.preventDefault();
     if (!newFileName.trim()) return;
     const p = currentDir ? `${currentDir}/${newFileName.trim()}` : newFileName.trim();
     try {
       await api(`/sites/${site.id}/files/content`, { method: 'PUT', body: JSON.stringify({ path: p, content: '' }) });
       newFileName = '';
+      showNewFileModal = false;
       await loadTabData('files');
+      onNotify('File created');
     } catch (e: any) {
       onNotify(e.message, true);
     }
@@ -430,6 +448,7 @@
     if (!input.files?.length) return;
     const form = new FormData();
     for (const f of input.files) form.append('file', f);
+    uploadingFiles = true;
     try {
       await api(`/sites/${site.id}/files/upload?path=${encodeURIComponent(currentDir)}`, {
         method: 'POST',
@@ -439,6 +458,9 @@
       onNotify('File uploaded');
     } catch (err: any) {
       onNotify(err.message, true);
+    } finally {
+      uploadingFiles = false;
+      input.value = '';
     }
   }
 
@@ -973,66 +995,118 @@
 
   <!-- Tab 7: File Manager -->
   {:else if activeTab === 'files'}
-    <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2 text-sm">
-          <button type="button" onclick={() => openDir('')} class="font-medium text-teal-700 hover:underline">root</button>
+    <div class="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 pb-4 dark:border-slate-800">
+        <div class="flex items-center gap-2 text-sm font-medium">
+          <button type="button" onclick={() => openDir('')} class="font-semibold text-teal-700 hover:underline dark:text-teal-400">root</button>
           {#if currentDir}
-            <span>/ {currentDir}</span>
+            <span class="font-mono text-slate-600 dark:text-slate-300">/ {currentDir}</span>
           {/if}
         </div>
-        <div class="flex flex-wrap gap-2">
-          <input type="text" placeholder="New folder" bind:value={newFolderName} class="rounded-xl border border-slate-200 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={createFolder} class="rounded-xl border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">+ Folder</button>
-          <input type="text" placeholder="New file" bind:value={newFileName} class="rounded-xl border border-slate-200 px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={createEmptyFile} class="rounded-xl border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">+ File</button>
-          <label class="rounded-xl bg-teal-700 px-2.5 py-1 text-xs text-white">
-            Upload <input type="file" multiple class="hidden" onchange={uploadFiles} />
-          </label>
+
+        <div class="relative">
+          <input bind:this={fileUploadInput} type="file" multiple class="hidden" onchange={uploadFiles} />
+          <button
+            type="button"
+            disabled={uploadingFiles}
+            onclick={() => (showAddMenu = !showAddMenu)}
+            class="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-800 disabled:opacity-50"
+          >
+            <span>{uploadingFiles ? 'Uploading...' : 'Add New'}</span>
+            <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+              <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />
+            </svg>
+          </button>
+
+          {#if showAddMenu}
+            <div class="absolute right-0 z-20 mt-2 w-52 overflow-hidden rounded-xl border border-slate-200/80 bg-white py-1.5 shadow-xl dark:border-slate-700 dark:bg-[#11191D]">
+              <button
+                type="button"
+                onclick={() => {
+                  showAddMenu = false;
+                  showNewFileModal = true;
+                }}
+                class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M14 2v6h6M12 18v-6M9 15h6" />
+                </svg>
+                <span>Add new file</span>
+              </button>
+              <button
+                type="button"
+                onclick={() => {
+                  showAddMenu = false;
+                  showNewFolderModal = true;
+                }}
+                class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v6M9 14h6" />
+                </svg>
+                <span>Add new folder</span>
+              </button>
+              <button
+                type="button"
+                onclick={() => {
+                  showAddMenu = false;
+                  fileUploadInput?.click();
+                }}
+                class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" />
+                </svg>
+                <span>Upload file</span>
+              </button>
+            </div>
+          {/if}
         </div>
       </div>
 
       {#if editingFile}
-        <div class="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
-          <div class="flex items-center justify-between text-xs font-semibold">
+        <div class="space-y-2 pt-2">
+          <div class="flex items-center justify-between text-sm font-semibold">
             <span>Editing: {editingFile.path}</span>
             <button type="button" onclick={() => (editingFile = null)} class="text-slate-500 hover:underline">Close</button>
           </div>
-          <textarea rows="14" bind:value={editingFile.content} class="w-full rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-slate-100 dark:border-slate-700"></textarea>
-          <button type="button" onclick={saveEditingFile} class="rounded-xl bg-teal-700 px-4 py-1.5 text-xs font-medium text-white">Save File</button>
+          <textarea rows="16" bind:value={editingFile.content} class="w-full rounded-xl border border-slate-200 bg-slate-950 p-3.5 font-mono text-sm text-slate-100 dark:border-slate-700"></textarea>
+          <button type="button" onclick={saveEditingFile} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Save File</button>
         </div>
       {:else}
         <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
+          <table class="w-full text-left text-sm">
             <thead>
-              <tr class="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                <th class="py-2">Name</th>
-                <th class="py-2">Size</th>
-                <th class="py-2">Perms</th>
-                <th class="py-2 text-right">Actions</th>
+              <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                <th class="py-3">Name</th>
+                <th class="py-3">Size</th>
+                <th class="py-3">Perms</th>
+                <th class="py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody>
               {#each fileEntries as item}
-                <tr class="border-b border-slate-100 dark:border-slate-800/60">
-                  <td class="py-2 font-medium">
+                <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
+                  <td class="py-3 font-medium">
                     {#if item.is_dir}
-                      <button type="button" onclick={() => openDir(item.path)} class="text-teal-700 hover:underline dark:text-teal-400">[{item.name}]</button>
+                      <button type="button" onclick={() => openDir(item.path)} class="font-semibold text-teal-700 hover:underline dark:text-teal-400">[{item.name}]</button>
                     {:else}
                       <button type="button" onclick={() => openFile(item.path)} class="hover:underline">{item.name}</button>
                     {/if}
                   </td>
-                  <td class="py-2 tabular-nums">{item.is_dir ? '-' : `${item.size} B`}</td>
-                  <td class="py-2 font-mono">{item.permissions}</td>
-                  <td class="py-2 text-right space-x-2">
+                  <td class="py-3 font-mono text-xs tabular-nums text-slate-500">{item.is_dir ? '-' : formatBytes(item.size)}</td>
+                  <td class="py-3 font-mono text-xs text-slate-500">{item.permissions}</td>
+                  <td class="py-3 text-right space-x-3">
                     {#if !item.is_dir}
-                      <a href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(item.path)}&token=${getToken()}`} class="text-teal-700 hover:underline">Download</a>
+                      <a href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(item.path)}&token=${getToken()}`} class="font-medium text-teal-700 hover:underline dark:text-teal-400">Download</a>
                     {/if}
-                    <button type="button" onclick={() => compressItem(item.path)} class="text-slate-600 hover:underline dark:text-slate-300">Zip</button>
-                    {#if item.name.endsWith('.zip') || item.name.endsWith('.tar.gz')}
-                      <button type="button" onclick={() => extractItem(item.path)} class="text-emerald-600 hover:underline">Extract</button>
+                    <button type="button" onclick={() => compressItem(item.path)} class="font-medium text-slate-600 hover:underline dark:text-slate-300">Zip</button>
+                    {#if item.name.toLowerCase().endsWith('.zip') || item.name.toLowerCase().endsWith('.tar.gz') || item.name.toLowerCase().endsWith('.tgz')}
+                      <button type="button" onclick={() => extractItem(item.path)} class="font-semibold text-emerald-600 hover:underline">Extract</button>
                     {/if}
-                    <button type="button" onclick={() => removeFile(item.path)} class="text-rose-600 hover:underline">Delete</button>
+                    <button type="button" onclick={() => removeFile(item.path)} class="font-medium text-rose-600 hover:underline">Delete</button>
                   </td>
                 </tr>
               {/each}
@@ -1041,6 +1115,48 @@
         </div>
       {/if}
     </div>
+
+    {#if showNewFileModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Add New File</h3>
+            <button type="button" onclick={() => (showNewFileModal = false)} class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20">Close</button>
+          </div>
+          <form onsubmit={createEmptyFile} class="space-y-4 p-6">
+            <div>
+              <label for="newfilename" class="block text-sm font-medium text-slate-700 dark:text-slate-300">File Name</label>
+              <input id="newfilename" type="text" required bind:value={newFileName} placeholder="index.php" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div class="flex justify-end gap-2.5">
+              <button type="button" onclick={() => (showNewFileModal = false)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Create File</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
+
+    {#if showNewFolderModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Add New Folder</h3>
+            <button type="button" onclick={() => (showNewFolderModal = false)} class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20">Close</button>
+          </div>
+          <form onsubmit={createFolder} class="space-y-4 p-6">
+            <div>
+              <label for="newfoldername" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Folder Name</label>
+              <input id="newfoldername" type="text" required bind:value={newFolderName} placeholder="assets" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div class="flex justify-end gap-2.5">
+              <button type="button" onclick={() => (showNewFolderModal = false)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Create Folder</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
 
   <!-- Tab 8: Cron Jobs -->
   {:else if activeTab === 'crons'}
