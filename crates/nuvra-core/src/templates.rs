@@ -19,14 +19,9 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
         .clone()
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", app_port));
 
-    let effective_root = match site.vhost_template {
-        VhostTemplate::Laravel
-        | VhostTemplate::Symfony
-        | VhostTemplate::CodeIgniter
-        | VhostTemplate::CakePhp
-        | VhostTemplate::Yii => format!("{}/public", site.root_dir),
-        VhostTemplate::Magento | VhostTemplate::Shopware => format!("{}/pub", site.root_dir),
-        _ => site.root_dir.clone(),
+    let effective_root = match site.vhost_template.public_subdir() {
+        Some(sub) => format!("{}/{}", site.root_dir, sub),
+        None => site.root_dir.clone(),
     };
 
     let mut ctx = Context::new();
@@ -72,7 +67,7 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
     try_files $uri $uri/ /index.html;
   }"#
         }
-        (_, VhostTemplate::Laravel | VhostTemplate::Symfony | VhostTemplate::CodeIgniter | VhostTemplate::CakePhp | VhostTemplate::Yii) => {
+        (_, VhostTemplate::Laravel | VhostTemplate::Symfony | VhostTemplate::CodeIgniter | VhostTemplate::CakePhp | VhostTemplate::Yii | VhostTemplate::Contao | VhostTemplate::Laminas | VhostTemplate::Neos | VhostTemplate::Slim | VhostTemplate::Typo3 | VhostTemplate::Drupal) => {
             r#"  index index.php index.html;
   location / {
     try_files $uri $uri/ /index.php?$query_string;

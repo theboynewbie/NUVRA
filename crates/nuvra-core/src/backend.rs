@@ -97,20 +97,15 @@ pub trait SystemBackend: Send + Sync {
 // --- Shared Real Filesystem Helpers ---
 
 pub fn write_starter_files(site: &Site, htdocs: &Path) -> BackendResult<()> {
-    use crate::models::{SiteType, VhostTemplate};
+    use crate::models::SiteType;
     fs::create_dir_all(htdocs)?;
 
     match site.site_type {
         SiteType::WordPress => {}
         SiteType::Php => {
-            let sub = match site.vhost_template {
-                VhostTemplate::Laravel
-                | VhostTemplate::Symfony
-                | VhostTemplate::CodeIgniter
-                | VhostTemplate::CakePhp
-                | VhostTemplate::Yii => htdocs.join("public"),
-                VhostTemplate::Magento | VhostTemplate::Shopware => htdocs.join("pub"),
-                _ => htdocs.to_path_buf(),
+            let sub = match site.vhost_template.public_subdir() {
+                Some(dir) => htdocs.join(dir),
+                None => htdocs.to_path_buf(),
             };
             fs::create_dir_all(&sub)?;
             let idx = sub.join("index.php");

@@ -57,6 +57,22 @@ pub enum VhostTemplate {
     Yii,
     #[serde(rename = "cakephp")]
     CakePhp,
+    Contao,
+    Laminas,
+    Matomo,
+    Mautic,
+    Moodle,
+    Neos,
+    Nextcloud,
+    #[serde(rename = "owncloud")]
+    OwnCloud,
+    Slim,
+    #[serde(rename = "typo3")]
+    Typo3,
+    #[serde(rename = "whmcs")]
+    Whmcs,
+    #[serde(rename = "woocommerce")]
+    WooCommerce,
     GenericPhp,
     #[serde(rename = "nodejs")]
     NodeJs,
@@ -79,11 +95,40 @@ impl VhostTemplate {
             VhostTemplate::Shopware => "shopware",
             VhostTemplate::Yii => "yii",
             VhostTemplate::CakePhp => "cakephp",
+            VhostTemplate::Contao => "contao",
+            VhostTemplate::Laminas => "laminas",
+            VhostTemplate::Matomo => "matomo",
+            VhostTemplate::Mautic => "mautic",
+            VhostTemplate::Moodle => "moodle",
+            VhostTemplate::Neos => "neos",
+            VhostTemplate::Nextcloud => "nextcloud",
+            VhostTemplate::OwnCloud => "owncloud",
+            VhostTemplate::Slim => "slim",
+            VhostTemplate::Typo3 => "typo3",
+            VhostTemplate::Whmcs => "whmcs",
+            VhostTemplate::WooCommerce => "woocommerce",
             VhostTemplate::GenericPhp => "generic_php",
             VhostTemplate::NodeJs => "nodejs",
             VhostTemplate::Python => "python",
             VhostTemplate::StaticHtml => "static_html",
             VhostTemplate::ReverseProxy => "reverse_proxy",
+        }
+    }
+
+    pub fn public_subdir(&self) -> Option<&'static str> {
+        match self {
+            VhostTemplate::Laravel
+            | VhostTemplate::Symfony
+            | VhostTemplate::CodeIgniter
+            | VhostTemplate::CakePhp
+            | VhostTemplate::Yii
+            | VhostTemplate::Contao
+            | VhostTemplate::Laminas
+            | VhostTemplate::Slim
+            | VhostTemplate::Typo3 => Some("public"),
+            VhostTemplate::Magento | VhostTemplate::Shopware => Some("pub"),
+            VhostTemplate::Neos => Some("Web"),
+            _ => None,
         }
     }
 
@@ -100,6 +145,18 @@ impl VhostTemplate {
             "shopware" => Some(VhostTemplate::Shopware),
             "yii" => Some(VhostTemplate::Yii),
             "cakephp" => Some(VhostTemplate::CakePhp),
+            "contao" => Some(VhostTemplate::Contao),
+            "laminas" => Some(VhostTemplate::Laminas),
+            "matomo" => Some(VhostTemplate::Matomo),
+            "mautic" => Some(VhostTemplate::Mautic),
+            "moodle" => Some(VhostTemplate::Moodle),
+            "neos" => Some(VhostTemplate::Neos),
+            "nextcloud" => Some(VhostTemplate::Nextcloud),
+            "owncloud" => Some(VhostTemplate::OwnCloud),
+            "slim" => Some(VhostTemplate::Slim),
+            "typo3" => Some(VhostTemplate::Typo3),
+            "whmcs" => Some(VhostTemplate::Whmcs),
+            "woocommerce" => Some(VhostTemplate::WooCommerce),
             "generic_php" | "generic" => Some(VhostTemplate::GenericPhp),
             "nodejs" => Some(VhostTemplate::NodeJs),
             "python" => Some(VhostTemplate::Python),

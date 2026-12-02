@@ -1205,133 +1205,151 @@
 
     <!-- Add Site Wizard Modal -->
     {#if showAddSite}
-      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
-        <div class="w-full max-w-xl rounded-xl border border-[#E2E8E9] bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#11191D]">
-          <div class="flex items-center justify-between">
-            <h2 class="text-lg font-bold">Add New Site</h2>
-            <button type="button" onclick={() => (showAddSite = false)} class="text-sm text-slate-500 hover:underline">Close</button>
-          </div>
-
-          <div class="mt-4 grid grid-cols-3 gap-2">
-            {#each [
-              { id: 'wordpress', label: 'WordPress' },
-              { id: 'php', label: 'PHP Site' },
-              { id: 'nodejs', label: 'Node.js' },
-              { id: 'static_html', label: 'Static HTML' },
-              { id: 'python', label: 'Python' },
-              { id: 'reverse_proxy', label: 'Reverse Proxy' },
-            ] as t}
-              <button
-                type="button"
-                onclick={() => (newSiteType = t.id as any)}
-                class="rounded-lg border px-3 py-2 text-xs font-medium transition {newSiteType === t.id
-                  ? 'border-teal-700 bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
-                  : 'border-[#E2E8E9] dark:border-slate-700'}"
-              >
-                {t.label}
-              </button>
-            {/each}
-          </div>
-
-          <form class="mt-4 space-y-3" onsubmit={createSite}>
-            <div class="grid gap-3 md:grid-cols-2">
-              <div>
-                <label for="ndom" class="block text-xs font-medium">Domain Name</label>
-                <input id="ndom" type="text" required placeholder="example.com" bind:value={newDomain} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
-              </div>
-              <div>
-                <label for="nuser" class="block text-xs font-medium">Site User (Linux)</label>
-                <input id="nuser" type="text" required placeholder="siteuser" bind:value={newSiteUser} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
-              </div>
-            </div>
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
             <div>
-              <label for="npw" class="block text-xs font-medium">Site User Password</label>
-              <PasswordInput id="npw" bind:value={newSitePass} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+              <div class="text-[11px] font-semibold uppercase tracking-widest text-teal-300">Deploy Application</div>
+              <h2 class="text-xl font-bold tracking-tight">Add New Site</h2>
+            </div>
+            <button type="button" onclick={() => (showAddSite = false)} class="rounded-lg bg-white/10 px-3 py-1.5 text-sm font-medium text-teal-100 transition hover:bg-white/20">Close</button>
+          </div>
+
+          <div class="p-6">
+            <div class="grid grid-cols-3 gap-2">
+              {#each [
+                { id: 'wordpress', label: 'WordPress' },
+                { id: 'php', label: 'PHP Site' },
+                { id: 'nodejs', label: 'Node.js' },
+                { id: 'static_html', label: 'Static HTML' },
+                { id: 'python', label: 'Python' },
+                { id: 'reverse_proxy', label: 'Reverse Proxy' },
+              ] as t}
+                <button
+                  type="button"
+                  onclick={() => (newSiteType = t.id as any)}
+                  class="rounded-xl border px-3 py-2.5 text-sm font-semibold transition {newSiteType === t.id
+                    ? 'border-teal-700 bg-teal-50 text-teal-800 ring-1 ring-teal-700/20 dark:bg-teal-950/60 dark:text-teal-300'
+                    : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/60'}"
+                >
+                  {t.label}
+                </button>
+              {/each}
             </div>
 
-            {#if newSiteType === 'wordpress'}
-              <div class="grid gap-3 md:grid-cols-2">
+            <form class="mt-5 space-y-4" onsubmit={createSite}>
+              <div class="grid gap-4 md:grid-cols-2">
                 <div>
-                  <label for="wptitle" class="block text-xs font-medium">WordPress Site Title</label>
-                  <input id="wptitle" type="text" bind:value={newWpTitle} placeholder="My Blog" class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  <label for="ndom" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Domain Name</label>
+                  <input id="ndom" type="text" required placeholder="example.com" bind:value={newDomain} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
                 </div>
                 <div>
-                  <label for="wppver" class="block text-xs font-medium">PHP Version</label>
-                  <select id="wppver" bind:value={newPhpVersion} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
-                    {#each ['8.2', '8.3', '8.4', '8.5', '8.6'] as v}
-                      <option value={v}>PHP {v}</option>
-                    {/each}
-                  </select>
-                </div>
-                <div>
-                  <label for="wpadmin" class="block text-xs font-medium">WP Admin Username</label>
-                  <input id="wpadmin" type="text" bind:value={newWpAdmin} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
-                </div>
-                <div>
-                  <label for="wpadminpw" class="block text-xs font-medium">WP Admin Password</label>
-                  <PasswordInput id="wpadminpw" bind:value={newWpAdminPass} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
-                </div>
-                <div class="md:col-span-2">
-                  <label for="wpemail" class="block text-xs font-medium">WP Admin Email</label>
-                  <input id="wpemail" type="email" bind:value={newWpAdminEmail} placeholder="admin@example.com" class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  <label for="nuser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Site User (Linux)</label>
+                  <input id="nuser" type="text" required placeholder="siteuser" bind:value={newSiteUser} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
                 </div>
               </div>
-            {:else if newSiteType === 'php'}
-              <div class="grid gap-3 md:grid-cols-2">
-                <div>
-                  <label for="vtpl" class="block text-xs font-medium">Vhost Template</label>
-                  <select id="vtpl" bind:value={newVhostTemplate} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
-                    <option value="laravel">Laravel</option>
-                    <option value="symfony">Symfony</option>
-                    <option value="magento">Magento</option>
-                    <option value="drupal">Drupal</option>
-                    <option value="joomla">Joomla</option>
-                    <option value="codeigniter">CodeIgniter</option>
-                    <option value="prestashop">PrestaShop</option>
-                    <option value="shopware">Shopware</option>
-                    <option value="yii">Yii</option>
-                    <option value="cakephp">CakePHP</option>
-                    <option value="generic_php">Generic PHP</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="pver" class="block text-xs font-medium">PHP Version</label>
-                  <select id="pver" bind:value={newPhpVersion} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900">
-                    {#each ['8.2', '8.3', '8.4', '8.5', '8.6'] as v}
-                      <option value={v}>PHP {v}</option>
-                    {/each}
-                  </select>
-                </div>
-              </div>
-            {:else if newSiteType === 'nodejs' || newSiteType === 'python'}
-              <div class="grid gap-3 md:grid-cols-2">
-                <div>
-                  <label for="rver" class="block text-xs font-medium">{newSiteType === 'nodejs' ? 'Node.js' : 'Python'} Version</label>
-                  <input id="rver" type="text" bind:value={newRuntimeVersion} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
-                </div>
-                <div>
-                  <label for="aport" class="block text-xs font-medium">App Port</label>
-                  <input id="aport" type="number" bind:value={newAppPort} class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
-                </div>
-              </div>
-            {:else if newSiteType === 'reverse_proxy'}
               <div>
-                <label for="rpurl" class="block text-xs font-medium">Reverse Proxy Target URL</label>
-                <input id="rpurl" type="text" bind:value={newProxyUrl} placeholder="http://127.0.0.1:8080" class="mt-1 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                <label for="npw" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Site User Password</label>
+                <PasswordInput id="npw" bind:value={newSitePass} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
               </div>
-            {/if}
 
-            <div class="flex justify-end gap-2 pt-2">
-              <button type="button" disabled={creatingSite} onclick={() => (showAddSite = false)} class="rounded-lg border border-[#E2E8E9] px-4 py-2 text-sm dark:border-slate-700 disabled:opacity-50">Cancel</button>
-              <button type="submit" disabled={creatingSite} class="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50">
-                {creatingSite
-                  ? newSiteType === 'wordpress'
-                    ? 'Downloading & Installing WordPress...'
-                    : 'Creating Site...'
-                  : 'Create Site'}
-              </button>
-            </div>
-          </form>
+              {#if newSiteType === 'wordpress'}
+                <div class="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <label for="wptitle" class="block text-sm font-medium text-slate-700 dark:text-slate-300">WordPress Site Title</label>
+                    <input id="wptitle" type="text" bind:value={newWpTitle} placeholder="My Blog" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                  <div>
+                    <label for="wppver" class="block text-sm font-medium text-slate-700 dark:text-slate-300">PHP Version</label>
+                    <select id="wppver" bind:value={newPhpVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                      {#each ['8.2', '8.3', '8.4', '8.5', '8.6'] as v}
+                        <option value={v}>PHP {v}</option>
+                      {/each}
+                    </select>
+                  </div>
+                  <div>
+                    <label for="wpadmin" class="block text-sm font-medium text-slate-700 dark:text-slate-300">WP Admin Username</label>
+                    <input id="wpadmin" type="text" bind:value={newWpAdmin} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                  <div>
+                    <label for="wpadminpw" class="block text-sm font-medium text-slate-700 dark:text-slate-300">WP Admin Password</label>
+                    <PasswordInput id="wpadminpw" bind:value={newWpAdminPass} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="wpemail" class="block text-sm font-medium text-slate-700 dark:text-slate-300">WP Admin Email</label>
+                    <input id="wpemail" type="email" bind:value={newWpAdminEmail} placeholder="admin@example.com" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                </div>
+              {:else if newSiteType === 'php'}
+                <div class="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <label for="vtpl" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Application / Framework *</label>
+                    <select id="vtpl" bind:value={newVhostTemplate} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                      <option value="generic_php">Generic PHP</option>
+                      <option value="cakephp">CakePHP 5</option>
+                      <option value="codeigniter">CodeIgniter 4</option>
+                      <option value="contao">Contao 4 / 5</option>
+                      <option value="drupal">Drupal 10 / 11</option>
+                      <option value="joomla">Joomla 6</option>
+                      <option value="laminas">Laminas</option>
+                      <option value="laravel">Laravel 12 / 13</option>
+                      <option value="magento">Magento 2</option>
+                      <option value="matomo">Matomo 5</option>
+                      <option value="mautic">Mautic 7</option>
+                      <option value="moodle">Moodle 5</option>
+                      <option value="neos">Neos 9</option>
+                      <option value="nextcloud">Nextcloud 34</option>
+                      <option value="owncloud">OwnCloud 12</option>
+                      <option value="prestashop">PrestaShop 1.7 / 8</option>
+                      <option value="shopware">Shopware 6</option>
+                      <option value="slim">Slim 4</option>
+                      <option value="symfony">Symfony 7 / 8</option>
+                      <option value="typo3">TYPO3 14</option>
+                      <option value="whmcs">WHMCS</option>
+                      <option value="woocommerce">WooCommerce</option>
+                      <option value="wordpress">WordPress</option>
+                      <option value="yii">Yii 2</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="pver" class="block text-sm font-medium text-slate-700 dark:text-slate-300">PHP Version</label>
+                    <select id="pver" bind:value={newPhpVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                      {#each ['8.2', '8.3', '8.4', '8.5', '8.6'] as v}
+                        <option value={v}>PHP {v}</option>
+                      {/each}
+                    </select>
+                  </div>
+                </div>
+              {:else if newSiteType === 'nodejs' || newSiteType === 'python'}
+                <div class="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <label for="rver" class="block text-sm font-medium text-slate-700 dark:text-slate-300">{newSiteType === 'nodejs' ? 'Node.js' : 'Python'} Version</label>
+                    <input id="rver" type="text" bind:value={newRuntimeVersion} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                  <div>
+                    <label for="aport" class="block text-sm font-medium text-slate-700 dark:text-slate-300">App Port</label>
+                    <input id="aport" type="number" bind:value={newAppPort} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                </div>
+              {:else if newSiteType === 'reverse_proxy'}
+                <div>
+                  <label for="rpurl" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Reverse Proxy Target URL</label>
+                  <input id="rpurl" type="text" bind:value={newProxyUrl} placeholder="http://127.0.0.1:8080" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                </div>
+              {/if}
+
+              <div class="flex justify-end gap-2.5 border-t border-slate-200/80 pt-4 dark:border-slate-800">
+                <button type="button" disabled={creatingSite} onclick={() => (showAddSite = false)} class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-medium dark:border-slate-700 disabled:opacity-50">Cancel</button>
+                <button type="submit" disabled={creatingSite} class="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50">
+                  {creatingSite
+                    ? newSiteType === 'wordpress'
+                      ? 'Downloading & Installing WordPress...'
+                      : 'Creating Site...'
+                    : 'Create Site'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       </div>
     {/if}
