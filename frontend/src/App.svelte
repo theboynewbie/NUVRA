@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, getToken, setToken } from './lib/api';
   import nuvraLogo from './assets/nuvra-logo.webp';
-  import nuvraIcon from './assets/nuvra-icon.webp';
+  import nuvraIcon from './assets/nuvra-icon-cropped.png';
   import MetricChart from './lib/components/MetricChart.svelte';
   import SiteDetail from './lib/components/SiteDetail.svelte';
   import AdminArea from './lib/components/AdminArea.svelte';
@@ -476,8 +476,8 @@
         </button>
 
         <div class="flex flex-col items-center text-center">
-          <img src={nuvraIcon} alt="Logo" class="h-16 w-16 object-contain select-none" />
-          <p class="mt-2 text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
+          <img src={nuvraIcon} alt="Logo" class="h-20 w-20 object-contain select-none" />
+          <p class="mt-3 text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
             {needsSetup ? 'Initial Administrator Setup' : 'Calm Cloud Server Console'}
           </p>
         </div>
