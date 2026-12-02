@@ -55,6 +55,8 @@
 
   // 3. Databases
   let databases = $state<any[]>([]);
+  let showAddDbModal = $state(false);
+  let showAddDbUserModal = $state(false);
   let newDbName = $state('');
   let newDbUser = $state('');
   let newDbPass = $state('');
@@ -62,6 +64,15 @@
   let extraDbUsername = $state('');
   let extraDbPassword = $state('');
   let extraDbPriv = $state<'read_write' | 'read_only'>('read_write');
+  const dbUserRows = $derived(
+    databases.flatMap((db) =>
+      (db.users || []).map((u: any) => ({
+        ...u,
+        dbId: db.id,
+        dbName: db.name,
+      }))
+    )
+  );
 
   // 4. SSL
   let certs = $state<any[]>([]);
@@ -189,7 +200,8 @@
     }
   }
 
-  async function createDb() {
+  async function createDb(e?: Event) {
+    e?.preventDefault();
     try {
       await api(`/sites/${site.id}/databases`, {
         method: 'POST',
@@ -198,6 +210,7 @@
       newDbName = '';
       newDbUser = '';
       newDbPass = '';
+      showAddDbModal = false;
       await loadTabData('databases');
       onNotify('Database created');
     } catch (e: any) {
@@ -215,17 +228,30 @@
     }
   }
 
-  async function addDbUser(dbId: string) {
+  async function addDbUser(e?: Event) {
+    e?.preventDefault();
+    if (!addDbUserTarget) return;
     try {
-      await api(`/sites/${site.id}/databases/${dbId}/users`, {
+      await api(`/sites/${site.id}/databases/${addDbUserTarget}/users`, {
         method: 'POST',
         body: JSON.stringify({ username: extraDbUsername, password: extraDbPassword, privilege: extraDbPriv }),
       });
+      showAddDbUserModal = false;
       addDbUserTarget = '';
       extraDbUsername = '';
       extraDbPassword = '';
       await loadTabData('databases');
       onNotify('Database user added');
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function removeDbUser(dbId: string, userId: string) {
+    try {
+      await api(`/sites/${site.id}/databases/${dbId}/users/${userId}`, { method: 'DELETE' });
+      await loadTabData('databases');
+      onNotify('Database user deleted');
     } catch (e: any) {
       onNotify(e.message, true);
     }
@@ -665,60 +691,186 @@
 
   <!-- Tab 3: Databases -->
   {:else if activeTab === 'databases'}
-    <div class="space-y-4">
-      <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-        <h2 class="text-base font-semibold">Add Database</h2>
-        <div class="mt-3 grid gap-3 md:grid-cols-4">
-          <input type="text" placeholder="Database name" bind:value={newDbName} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <input type="text" placeholder="DB username" bind:value={newDbUser} class="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <PasswordInput bind:value={newDbPass} ariaLabel="Database Password" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          <button type="button" onclick={createDb} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Create Database</button>
+    <div class="space-y-6">
+      <!-- Card 1: Databases -->
+      <div class="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200/80 px-6 py-4 dark:border-slate-800">
+          <div>
+            <h2 class="text-lg font-semibold text-slate-900 dark:text-white">Databases</h2>
+            <p class="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
+              Host: <span class="font-semibold text-slate-700 dark:text-slate-200">127.0.0.1</span>
+              <span class="mx-2">·</span>
+              Port: <span class="font-semibold text-slate-700 dark:text-slate-200">3306</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onclick={() => (showAddDbModal = true)}
+            class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-teal-800"
+          >
+            + Add Database
+          </button>
         </div>
+
+        {#if databases.length === 0}
+          <div class="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+            No databases attached to this site yet. Click <strong class="text-teal-700 dark:text-teal-400">+ Add Database</strong> to create one.
+          </div>
+        {:else}
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-[15px]">
+              <thead>
+                <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                  <th class="px-6 py-3.5">Database</th>
+                  <th class="px-6 py-3.5">Charset</th>
+                  <th class="px-6 py-3.5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each databases as db}
+                  <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
+                    <td class="px-6 py-4 font-semibold text-slate-900 dark:text-white">{db.name}</td>
+                    <td class="px-6 py-4 font-mono text-xs text-slate-500 dark:text-slate-400">{db.charset}</td>
+                    <td class="px-6 py-4 text-right space-x-4">
+                      <button type="button" onclick={() => exportDb(db.id)} class="text-sm font-medium text-teal-700 hover:underline dark:text-teal-400">Export SQL</button>
+                      <button type="button" onclick={() => removeDb(db.id)} class="text-sm font-medium text-rose-600 hover:underline">Delete</button>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
       </div>
 
-      {#if databases.length === 0}
-        <div class="rounded-lg border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500 dark:border-slate-700">
-          No databases attached to this site yet.
+      <!-- Card 2: Database Users -->
+      <div class="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200/80 px-6 py-4 dark:border-slate-800">
+          <h2 class="text-lg font-semibold text-slate-900 dark:text-white">Database Users</h2>
+          <button
+            type="button"
+            disabled={databases.length === 0}
+            onclick={() => {
+              addDbUserTarget = databases[0]?.id || '';
+              showAddDbUserModal = true;
+            }}
+            class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
+          >
+            + Add Database User
+          </button>
         </div>
-      {:else}
-        <div class="space-y-3">
-          {#each databases as db}
-            <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span class="font-semibold text-slate-900 dark:text-white">{db.name}</span>
-                  <span class="ml-2 text-xs text-slate-500">({db.charset})</span>
-                </div>
-                <div class="flex flex-wrap gap-2">
-                  <button type="button" onclick={() => openPhpMyAdmin(db.id)} class="rounded-xl border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">phpMyAdmin</button>
-                  <button type="button" onclick={() => exportDb(db.id)} class="rounded-xl border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">Export SQL</button>
-                  <button type="button" onclick={() => (addDbUserTarget = addDbUserTarget === db.id ? '' : db.id)} class="rounded-xl border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800">+ DB User</button>
-                  <button type="button" onclick={() => removeDb(db.id)} class="rounded bg-rose-600 px-2.5 py-1 text-xs text-white hover:bg-rose-700">Delete</button>
-                </div>
-              </div>
-              {#if db.users?.length}
-                <div class="mt-2 flex flex-wrap gap-2">
-                  {#each db.users as u}
-                    <span class="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{u.username} ({u.privilege})</span>
-                  {/each}
-                </div>
-              {/if}
-              {#if addDbUserTarget === db.id}
-                <div class="mt-3 grid gap-2 border-t border-slate-200 pt-3 dark:border-slate-800 md:grid-cols-4">
-                  <input type="text" placeholder="Username" bind:value={extraDbUsername} class="rounded-xl border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
-                  <PasswordInput bind:value={extraDbPassword} ariaLabel="Database User Password" class="w-full rounded-xl border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
-                  <select bind:value={extraDbPriv} class="rounded-xl border border-slate-200 px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
-                    <option value="read_write">Read / Write</option>
-                    <option value="read_only">Read Only</option>
-                  </select>
-                  <button type="button" onclick={() => addDbUser(db.id)} class="rounded-xl bg-teal-700 px-3 py-1.5 text-xs text-white">Save User</button>
-                </div>
-              {/if}
-            </div>
-          {/each}
-        </div>
-      {/if}
+
+        {#if dbUserRows.length === 0}
+          <div class="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+            No database users found.
+          </div>
+        {:else}
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-[15px]">
+              <thead>
+                <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                  <th class="px-6 py-3.5">User Name</th>
+                  <th class="px-6 py-3.5">Database</th>
+                  <th class="px-6 py-3.5">phpMyAdmin</th>
+                  <th class="px-6 py-3.5">Permissions</th>
+                  <th class="px-6 py-3.5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each dbUserRows as u}
+                  <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
+                    <td class="px-6 py-4 font-semibold text-slate-900 dark:text-white">{u.username}</td>
+                    <td class="px-6 py-4 text-slate-600 dark:text-slate-300">{u.dbName}</td>
+                    <td class="px-6 py-4">
+                      <button type="button" onclick={() => openPhpMyAdmin(u.dbId)} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage</button>
+                    </td>
+                    <td class="px-6 py-4">
+                      <span class="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        {u.privilege === 'read_only' ? 'Read Only' : 'Read and Write'}
+                      </span>
+                    </td>
+                    <td class="px-6 py-4 text-right">
+                      <button type="button" onclick={() => removeDbUser(u.dbId, u.id)} class="text-sm font-medium text-rose-600 hover:underline">Delete</button>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </div>
     </div>
+
+    <!-- Add Database Modal -->
+    {#if showAddDbModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Add Database</h3>
+            <button type="button" onclick={() => (showAddDbModal = false)} class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20">Close</button>
+          </div>
+          <form onsubmit={createDb} class="space-y-4 p-6">
+            <div>
+              <label for="newdbname" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Database Name</label>
+              <input id="newdbname" type="text" required bind:value={newDbName} placeholder="my_database" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div>
+              <label for="newdbuser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Database User Name</label>
+              <input id="newdbuser" type="text" required bind:value={newDbUser} placeholder="my_db_user" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div>
+              <label for="newdbpass" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Database User Password</label>
+              <PasswordInput id="newdbpass" required bind:value={newDbPass} ariaLabel="Database Password" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div class="flex justify-end gap-2.5 pt-2">
+              <button type="button" onclick={() => (showAddDbModal = false)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Add Database</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Add Database User Modal -->
+    {#if showAddDbUserModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Add Database User</h3>
+            <button type="button" onclick={() => (showAddDbUserModal = false)} class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20">Close</button>
+          </div>
+          <form onsubmit={addDbUser} class="space-y-4 p-6">
+            <div>
+              <label for="seldb" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Database</label>
+              <select id="seldb" required bind:value={addDbUserTarget} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                {#each databases as db}
+                  <option value={db.id}>{db.name}</option>
+                {/each}
+              </select>
+            </div>
+            <div>
+              <label for="extradbu" class="block text-sm font-medium text-slate-700 dark:text-slate-300">User Name</label>
+              <input id="extradbu" type="text" required bind:value={extraDbUsername} placeholder="db_user" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div>
+              <label for="extradbp" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Password</label>
+              <PasswordInput id="extradbp" required bind:value={extraDbPassword} ariaLabel="Database User Password" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            </div>
+            <div>
+              <label for="extradbpriv" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Permissions</label>
+              <select id="extradbpriv" bind:value={extraDbPriv} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                <option value="read_write">Read and Write</option>
+                <option value="read_only">Read Only</option>
+              </select>
+            </div>
+            <div class="flex justify-end gap-2.5 pt-2">
+              <button type="button" onclick={() => (showAddDbUserModal = false)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
+              <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Add Database User</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
 
   <!-- Tab 4: SSL/TLS -->
   {:else if activeTab === 'ssl'}
