@@ -68,6 +68,7 @@
   let creatingSite = $state(false);
 
   // 2FA Modal
+  let showUserMenu = $state(false);
   let show2faModal = $state(false);
   let totpSetup = $state<{ secret: string; otpauth_url: string } | null>(null);
   let totpVerifyCode = $state('');
@@ -434,6 +435,8 @@
   }
 </script>
 
+<svelte:window onclick={() => (showUserMenu = false)} />
+
 <div class="min-h-screen bg-[#F4F7F8] text-slate-900 dark:bg-[#0A1014] dark:text-slate-100">
   {#if toast}
     <div
@@ -748,23 +751,131 @@
           </div>
 
           <div class="flex items-center gap-2.5 text-sm">
+            <!-- Theme Toggle Pill -->
             <button
               type="button"
-              onclick={openProfileModal}
-              class="flex items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-1.5 font-medium text-slate-800 transition hover:border-teal-600/40 hover:bg-teal-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:bg-slate-800"
+              onclick={() => (dark = !dark)}
+              title={dark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label="Toggle theme"
+              class="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200/90 bg-white text-slate-600 shadow-xs transition hover:border-teal-500/40 hover:bg-teal-50/50 hover:text-teal-700 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-teal-500/40 dark:hover:bg-slate-800 dark:hover:text-teal-300"
             >
-              <span class="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-teal-500 to-teal-700 text-xs font-bold text-white uppercase">
-                {user.username.slice(0, 1)}
-              </span>
-              <span class="font-semibold">{user.username}</span>
-              <span class="rounded-md bg-slate-200/70 px-1.5 py-0.5 text-xs text-slate-600 dark:bg-slate-700 dark:text-slate-300">{user.role}</span>
+              {#if dark}
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="4" />
+                  <path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41" />
+                </svg>
+              {:else}
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                </svg>
+              {/if}
             </button>
-            <button type="button" onclick={openProfileModal} class="hidden rounded-lg px-2.5 py-1.5 font-medium text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-slate-800 sm:inline-block">Profile</button>
-            <button type="button" onclick={open2faSetup} class="rounded-lg px-2.5 py-1.5 font-medium text-teal-700 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-slate-800">2FA</button>
-            <button type="button" onclick={() => (dark = !dark)} class="rounded-lg px-2.5 py-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">
-              {dark ? 'Light' : 'Dark'}
-            </button>
-            <button type="button" onclick={handleLogout} class="rounded-lg px-2.5 py-1.5 font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40">Logout</button>
+
+            <!-- User Account Dropdown -->
+            <div class="relative">
+              <button
+                type="button"
+                onclick={(e) => { e.stopPropagation(); showUserMenu = !showUserMenu; }}
+                class={`flex h-10 items-center gap-2.5 rounded-xl border px-2.5 pr-3 transition shadow-xs ${
+                  showUserMenu
+                    ? 'border-teal-600/50 bg-teal-50/60 dark:border-teal-500/50 dark:bg-teal-950/40'
+                    : 'border-slate-200/90 bg-white hover:border-teal-500/40 hover:bg-slate-50/80 dark:border-slate-700/80 dark:bg-slate-900 dark:hover:bg-slate-800'
+                }`}
+              >
+                <div class="relative flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-teal-500 via-teal-600 to-emerald-700 text-xs font-bold text-white uppercase shadow-xs">
+                  {user.username.slice(0, 1)}
+                  <span class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-emerald-400 dark:border-slate-900"></span>
+                </div>
+                <div class="hidden text-left leading-tight sm:block">
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">{user.username}</span>
+                    <span class="rounded-md bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-teal-700 dark:bg-teal-400/15 dark:text-teal-300">{user.role}</span>
+                  </div>
+                </div>
+                <svg class={`h-4 w-4 text-slate-400 transition-transform ${showUserMenu ? 'rotate-180 text-teal-600' : ''}`} viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />
+                </svg>
+              </button>
+
+              {#if showUserMenu}
+                <div
+                  onclick={(e) => e.stopPropagation()}
+                  class="absolute right-0 z-50 mt-2 w-64 overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-2xl backdrop-blur-md dark:border-slate-700/80 dark:bg-[#11191D]/95"
+                >
+                  <!-- Account Header -->
+                  <div class="mb-1 flex items-center gap-3 rounded-xl bg-gradient-to-br from-[#0B1F24] via-[#0F2D33] to-[#114247] p-3 text-white">
+                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/15 text-sm font-bold uppercase backdrop-blur-xs">
+                      {user.username.slice(0, 1)}
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="truncate text-sm font-semibold">{user.username}</div>
+                      <div class="flex items-center gap-1.5 text-[11px] text-teal-200">
+                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+                        <span class="uppercase tracking-wider">{user.role}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Menu Items -->
+                  <button
+                    type="button"
+                    onclick={() => { showUserMenu = false; openProfileModal(); }}
+                    class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800/80 dark:hover:text-teal-300"
+                  >
+                    <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                      <circle cx="12" cy="7" r="4" />
+                    </svg>
+                    <span>Profile & Password</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onclick={() => { showUserMenu = false; open2faSetup(); }}
+                    class="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800/80 dark:hover:text-teal-300"
+                  >
+                    <span class="flex items-center gap-3">
+                      <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                      </svg>
+                      <span>Two-Factor Auth (2FA)</span>
+                    </span>
+                    <span class={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${user.totp_enabled ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}>
+                      {user.totp_enabled ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onclick={() => { dark = !dark; }}
+                    class="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm font-medium text-slate-700 transition hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800/80 dark:hover:text-teal-300"
+                  >
+                    <span class="flex items-center gap-3">
+                      <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                      </svg>
+                      <span>Appearance</span>
+                    </span>
+                    <span class="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      {dark ? 'Dark' : 'Light'}
+                    </span>
+                  </button>
+
+                  <div class="my-1 border-t border-slate-100 dark:border-slate-800"></div>
+
+                  <button
+                    type="button"
+                    onclick={() => { showUserMenu = false; handleLogout(); }}
+                    class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-semibold text-rose-600 transition hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                  >
+                    <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />
+                    </svg>
+                    <span>Logout</span>
+                  </button>
+                </div>
+              {/if}
+            </div>
           </div>
         </header>
 
