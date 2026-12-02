@@ -71,6 +71,36 @@ pub async fn list_sites(
     Ok(Json(filtered))
 }
 
+static SITE_CREATE_PROGRESS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u8, String)>>> =
+    std::sync::OnceLock::new();
+
+fn set_job_progress(job_id: Option<&str>, percent: u8, message: &str) {
+    if let Some(id) = job_id {
+        if !id.is_empty() {
+            let map = SITE_CREATE_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut guard) = map.lock() {
+                if guard.len() > 200 {
+                    guard.clear();
+                }
+                guard.insert(id.to_string(), (percent, message.to_string()));
+            }
+        }
+    }
+}
+
+pub async fn get_site_progress(
+    _auth: AuthUser,
+    Path(job_id): Path<String>,
+) -> ApiResult<Value> {
+    let map = SITE_CREATE_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let (percent, message) = map
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&job_id).cloned())
+        .unwrap_or((0, "Starting...".to_string()));
+    Ok(Json(json!({ "percent": percent, "message": message })))
+}
+
 pub async fn create_site(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -79,6 +109,8 @@ pub async fn create_site(
     if auth.user.role == UserRole::User {
         return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions to create sites"));
     }
+    let job_id = req.job_id.clone();
+    set_job_progress(job_id.as_deref(), 5, "Validating domain & user configuration...");
     validate_domain(&req.domain).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     validate_username(&req.site_user).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
@@ -140,14 +172,18 @@ pub async fn create_site(
     };
     site.vhost_content = render_vhost(&site, None);
 
-    state
-        .backend
-        .init_site_filesystem(&site)
+    set_job_progress(job_id.as_deref(), 25, "Creating Linux user, PHP-FPM pool & NGINX vhost...");
+    let fs_backend = state.backend.clone();
+    let fs_site = site.clone();
+    tokio::task::spawn_blocking(move || fs_backend.init_site_filesystem(&fs_site))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let ssh_pw = req.site_user_password.as_deref().unwrap_or("ChangeMe123!").to_string();
 
     if site.site_type == SiteType::WordPress {
+        set_job_progress(job_id.as_deref(), 45, "Provisioning MariaDB database & user...");
         let db_name = format!("wp_{}", site.site_user.replace('-', "_"));
         let db_user = site.site_user.replace('-', "_");
         let wp_title = req.wp_title.clone().unwrap_or_else(|| "WordPress Site".to_string());
@@ -160,6 +196,7 @@ pub async fn create_site(
             return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("Database setup failed: {}", e)));
         }
 
+        set_job_progress(job_id.as_deref(), 70, "Deploying WordPress files & running wp core install...");
         let bg_backend = state.backend.clone();
         let bg_site = site.clone();
         let bg_db_name = db_name.clone();
@@ -215,6 +252,7 @@ pub async fn create_site(
         &format!("Created {:?} site", site.site_type),
         &auth.ip,
     );
+    set_job_progress(job_id.as_deref(), 100, "Website deployed successfully!");
 
     Ok(Json(site))
 }

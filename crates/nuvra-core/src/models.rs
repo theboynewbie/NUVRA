@@ -271,6 +271,8 @@ pub struct CreateSiteRequest {
     pub wp_admin_user: Option<String>,
     pub wp_admin_password: Option<String>,
     pub wp_admin_email: Option<String>,
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

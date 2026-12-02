@@ -109,6 +109,7 @@ async fn main() {
         .route("/dashboard/stream", get(dashboard::metrics_stream))
         // Sites
         .route("/sites", get(sites::list_sites).post(sites::create_site))
+        .route("/sites/progress/:job_id", get(sites::get_site_progress))
         .route("/sites/:id", get(sites::get_site).delete(sites::delete_site))
         .route("/sites/:id/status", put(sites::toggle_site_status))
         .route("/sites/:id/vhost", get(sites::get_vhost).put(sites::update_vhost))

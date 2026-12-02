@@ -68,6 +68,8 @@
   let newWpAdminPass = $state('');
   let newWpAdminEmail = $state('');
   let creatingSite = $state(false);
+  let createProgress = $state(0);
+  let createStatus = $state('');
 
   // 2FA Modal
   let showUserMenu = $state(false);
@@ -285,29 +287,52 @@
       } else if (newSiteType === 'reverse_proxy') {
         payload.proxy_url = newProxyUrl;
       }
-      const created = await api('/sites', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      showAddSite = false;
-      newDomain = '';
-      newSiteUser = '';
-      newSitePass = '';
-      newWpAdminPass = '';
-      newWpAdminEmail = '';
-      await loadSites();
-      await loadDashboard();
-      selectedSite = created;
-      view = 'sites';
-      notify(
-        created.site_type === 'wordpress'
-          ? `WordPress installed for ${created.domain} (DB: wp_${created.site_user.replace(/-/g, '_')})`
-          : `Site ${created.domain} created`
-      );
+      const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      payload.job_id = jobId;
+      createProgress = 5;
+      createStatus = 'Starting deployment...';
+      const pollTimer = setInterval(async () => {
+        try {
+          const prog = await api(`/sites/progress/${jobId}`);
+          if (prog && typeof prog.percent === 'number') {
+            createProgress = prog.percent;
+            if (prog.message) createStatus = prog.message;
+          }
+        } catch {
+          // ignore transient polling errors
+        }
+      }, 200);
+      try {
+        const created = await api('/sites', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        createProgress = 100;
+        createStatus = 'Completed!';
+        showAddSite = false;
+        newDomain = '';
+        newSiteUser = '';
+        newSitePass = '';
+        newWpAdminPass = '';
+        newWpAdminEmail = '';
+        await loadSites();
+        await loadDashboard();
+        selectedSite = created;
+        view = 'sites';
+        notify(
+          created.site_type === 'wordpress'
+            ? `WordPress installed for ${created.domain} (DB: wp_${created.site_user.replace(/-/g, '_')})`
+            : `Site ${created.domain} created`
+        );
+      } finally {
+        clearInterval(pollTimer);
+      }
     } catch (err: any) {
       notify(err.message, true);
     } finally {
       creatingSite = false;
+      createProgress = 0;
+      createStatus = '';
     }
   }
 
@@ -1601,13 +1626,26 @@
                 </div>
               {/if}
 
+              {#if creatingSite}
+                <div class="rounded-xl border border-teal-200/80 bg-teal-50/70 p-3.5 dark:border-teal-800/60 dark:bg-teal-950/30">
+                  <div class="mb-1.5 flex items-center justify-between text-xs font-semibold text-teal-800 dark:text-teal-300">
+                    <span>{createStatus || 'Deploying site...'}</span>
+                    <span class="tabular-nums">{createProgress}%</span>
+                  </div>
+                  <div class="h-2 w-full overflow-hidden rounded-full bg-teal-100 dark:bg-teal-900/60">
+                    <div
+                      class="h-full rounded-full bg-gradient-to-r from-teal-600 to-emerald-500 transition-all duration-300 ease-out"
+                      style="width: {createProgress}%"
+                    ></div>
+                  </div>
+                </div>
+              {/if}
+
               <div class="flex justify-end gap-2.5 border-t border-slate-200/80 pt-4 dark:border-slate-800">
                 <button type="button" disabled={creatingSite} onclick={() => (showAddSite = false)} class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-medium dark:border-slate-700 disabled:opacity-50">Cancel</button>
                 <button type="submit" disabled={creatingSite} class="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50">
                   {creatingSite
-                    ? newSiteType === 'wordpress'
-                      ? 'Downloading & Installing WordPress...'
-                      : 'Creating Site...'
+                    ? `Deploying (${createProgress}%)...`
                     : 'Create Site'}
                 </button>
               </div>
