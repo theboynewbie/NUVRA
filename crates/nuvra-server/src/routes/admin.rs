@@ -309,8 +309,15 @@ pub async fn update_settings(
             "Username and password are required to enable Panel Basic Auth",
         ));
     }
+    if let Some(ref dom) = req.custom_domain {
+        let trimmed = dom.trim();
+        if !trimmed.is_empty() {
+            nuvra_core::validation::validate_domain(trimmed)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+    }
     let settings = ServerSettings {
-        custom_domain: req.custom_domain,
+        custom_domain: req.custom_domain.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         custom_domain_ssl: req.custom_domain_ssl,
         language: req.language,
         timezone: req.timezone,
@@ -319,7 +326,8 @@ pub async fn update_settings(
         panel_basic_auth_password_hash: new_pw_hash,
     };
     state.db.set_kv("server_settings", &settings).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.settings.update", "server_settings", &format!("Updated settings (panel_basic_auth={})", settings.panel_basic_auth_enabled), &auth.ip);
+    state.backend.apply_panel_settings(&settings).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.settings.update", "server_settings", &format!("Updated settings (domain={:?}, tz={}, panel_basic_auth={})", settings.custom_domain, settings.timezone, settings.panel_basic_auth_enabled), &auth.ip);
     Ok(Json(settings))
 }
 
@@ -361,6 +369,25 @@ pub async fn delete_db_server(
     state.db.delete_db_server(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.db_server.delete", &id, "Deleted external DB server", &auth.ip);
     Ok(Json(json!({ "deleted": true })))
+}
+
+pub async fn test_db_server(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&auth)?;
+    let (name, host, port, master_user, master_password, is_local) = state
+        .db
+        .get_db_server_credentials(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let pw = if is_local { "" } else { master_password.as_str() };
+    let msg = state
+        .backend
+        .test_db_server(&host, port, &master_user, pw)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.db_server.test", &name, &msg, &auth.ip);
+    Ok(Json(json!({ "message": msg })))
 }
 
 // --- Cloud Integration ---

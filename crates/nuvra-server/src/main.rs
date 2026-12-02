@@ -142,6 +142,7 @@ async fn main() {
         .route("/admin/settings", get(admin::get_settings).put(admin::update_settings))
         .route("/admin/db-servers", get(admin::list_db_servers).post(admin::create_db_server))
         .route("/admin/db-servers/:id", delete(admin::delete_db_server))
+        .route("/admin/db-servers/:id/test", post(admin::test_db_server))
         .route("/admin/cloud", get(admin::get_cloud).put(admin::update_cloud))
         .route("/admin/cloud/cloudflare/sync", post(admin::sync_cloudflare))
         .route("/admin/cloud/snapshot", post(admin::trigger_cloud_snapshot));

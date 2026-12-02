@@ -1,5 +1,5 @@
 use crate::models::{
-    BackupConfig, CronJob, FileEntry, FirewallRule, ServiceStatus, Site, SslCertificate,
+    BackupConfig, CronJob, FileEntry, FirewallRule, ServerSettings, ServiceStatus, Site, SslCertificate,
 };
 use crate::templates::{render_php_fpm_pool, render_varnish_vcl};
 use crate::validation::safe_join_path;
@@ -49,6 +49,8 @@ pub trait SystemBackend: Send + Sync {
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)>;
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>>;
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String>;
+    fn apply_panel_settings(&self, settings: &ServerSettings) -> BackendResult<String>;
+    fn test_db_server(&self, host: &str, port: u16, user: &str, password: &str) -> BackendResult<String>;
     fn read_site_log(&self, site: &Site, log_type: &str, filter: Option<&str>) -> BackendResult<String>;
 
     // WordPress & Database provisioning
@@ -741,6 +743,12 @@ impl SystemBackend for LocalSandboxBackend {
     }
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()> {
         fs_extract_archive(&self.site_htdocs(site), archive_rel, dest_rel)
+    }
+    fn apply_panel_settings(&self, _settings: &ServerSettings) -> BackendResult<String> {
+        Ok("Panel settings applied (sandbox mode)".to_string())
+    }
+    fn test_db_server(&self, host: &str, port: u16, _user: &str, _password: &str) -> BackendResult<String> {
+        Ok(format!("Connected to {}:{} (sandbox mode)", host, port))
     }
 }
 

@@ -498,6 +498,26 @@ impl Db {
         Ok(())
     }
 
+    pub fn get_db_server_credentials(&self, id: &str) -> DbResult<(String, String, u16, String, String, bool)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT name, host, port, master_user, master_password, is_local FROM db_servers WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as u16,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound("Database server not found".into()))
+    }
+
     pub fn list_site_databases(&self, site_id: &str) -> DbResult<Vec<Database>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

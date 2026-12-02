@@ -467,6 +467,95 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(format!("Permissions reset under {}", p_str))
     }
 
+    fn apply_panel_settings(&self, settings: &ServerSettings) -> BackendResult<String> {
+        let tz = settings.timezone.trim();
+        if !tz.is_empty() {
+            let _ = Self::run_cmd("timedatectl", &["set-timezone", tz]);
+        }
+
+        let vhost_path = Path::new("/etc/nginx/sites-enabled/nuvra-panel.conf");
+        if let Some(domain) = settings.custom_domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_domain(domain)?;
+            let port = std::env::var("NUVRA_PORT").unwrap_or_else(|_| "8443".to_string());
+            let conf = format!(
+                "server {{\n\
+                 \tlisten 80;\n\
+                 \tlisten [::]:80;\n\
+                 \tserver_name {domain};\n\
+                 \tclient_max_body_size 0;\n\
+                 \tlocation / {{\n\
+                 \t\tproxy_pass http://127.0.0.1:{port};\n\
+                 \t\tproxy_http_version 1.1;\n\
+                 \t\tproxy_set_header Upgrade $http_upgrade;\n\
+                 \t\tproxy_set_header Connection \"upgrade\";\n\
+                 \t\tproxy_set_header Host $host;\n\
+                 \t\tproxy_set_header X-Real-IP $remote_addr;\n\
+                 \t\tproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+                 \t\tproxy_set_header X-Forwarded-Proto $scheme;\n\
+                 \t\tproxy_buffering off;\n\
+                 \t}}\n\
+                 }}\n",
+                domain = domain,
+                port = port
+            );
+            fs::write(vhost_path, conf)?;
+            Self::run_cmd("nginx", &["-t"])?;
+            let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
+            if settings.custom_domain_ssl {
+                Self::run_cmd(
+                    "certbot",
+                    &[
+                        "--nginx",
+                        "--non-interactive",
+                        "--agree-tos",
+                        "--register-unsafely-without-email",
+                        "--redirect",
+                        "-d",
+                        domain,
+                    ],
+                )?;
+            }
+            Ok(format!("Panel domain '{}' configured", domain))
+        } else {
+            if vhost_path.exists() {
+                let _ = fs::remove_file(vhost_path);
+                let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
+            }
+            Ok("Panel settings applied".to_string())
+        }
+    }
+
+    fn test_db_server(&self, host: &str, port: u16, user: &str, password: &str) -> BackendResult<String> {
+        let port_str = port.to_string();
+        let mut cmd = Command::new("mysql");
+        if !password.is_empty() {
+            cmd.env("MYSQL_PWD", password);
+        }
+        let out = cmd
+            .args([
+                "--connect-timeout=5",
+                "-h",
+                host,
+                "-P",
+                &port_str,
+                "-u",
+                user,
+                "-N",
+                "-B",
+                "-e",
+                "SELECT VERSION();",
+            ])
+            .output()?;
+        if out.status.success() {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(format!("Connected ({})", if ver.is_empty() { "OK" } else { &ver }))
+        } else {
+            Err(BackendError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ))
+        }
+    }
+
     fn read_site_log(&self, site: &Site, log_type: &str, filter: Option<&str>) -> BackendResult<String> {
         let path = match log_type {
             "nginx_access" => PathBuf::from(format!("/home/{}/logs/nginx/access.log", site.site_user)),

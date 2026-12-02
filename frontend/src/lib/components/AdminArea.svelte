@@ -338,6 +338,15 @@
     }
   }
 
+  async function testDbServer(id: string) {
+    try {
+      const res = await api(`/admin/db-servers/${id}/test`, { method: 'POST' });
+      onNotify(res.message);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
   async function saveCloud() {
     try {
       cloudCfg = await api('/admin/cloud', { method: 'PUT', body: JSON.stringify(cloudCfg) });
@@ -747,11 +756,14 @@
         </div>
         <button type="button" onclick={addDbServer} class="rounded-xl bg-teal-700 px-3 py-1.5 text-sm text-white">Add External DB Server</button>
         {#each dbServers as ds}
-          <div class="flex items-center justify-between rounded border border-slate-200 p-2.5 text-xs dark:border-slate-800">
-            <span><strong>{ds.name}</strong> ({ds.engine}) — {ds.host}:{ds.port} {ds.is_local ? '[Local]' : '[External]'}</span>
-            {#if !ds.is_local}
-              <button type="button" onclick={() => deleteDbServer(ds.id)} class="text-rose-600 hover:underline">Delete</button>
-            {/if}
+          <div class="flex items-center justify-between rounded-xl border border-slate-200 p-3 text-sm dark:border-slate-800">
+            <span><strong>{ds.name}</strong> ({ds.engine}) — <code class="font-mono text-xs">{ds.host}:{ds.port}</code> {ds.is_local ? '[Local]' : '[External]'}</span>
+            <div class="flex items-center gap-3">
+              <button type="button" onclick={() => testDbServer(ds.id)} class="text-xs font-semibold text-teal-700 hover:underline dark:text-teal-400">Test Connection</button>
+              {#if !ds.is_local}
+                <button type="button" onclick={() => deleteDbServer(ds.id)} class="text-xs font-medium text-rose-600 hover:underline">Delete</button>
+              {/if}
+            </div>
           </div>
         {/each}
       </div>
