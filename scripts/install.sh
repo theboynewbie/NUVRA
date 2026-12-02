@@ -11,19 +11,102 @@ fi
 REPO_URL="https://github.com/theboynewbie/NUVRA"
 NUVRA_VERSION="${NUVRA_VERSION:-latest}"
 NUVRA_FROM_SOURCE="${NUVRA_FROM_SOURCE:-0}"
+NUVRA_ALL_RUNTIMES="${NUVRA_ALL_RUNTIMES:-0}"
 ARCH="$(uname -m)"
+
+mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
+
+# Start independent downloads (WP-CLI, phpMyAdmin, Node.js 22, and prebuilt NUVRA binaries) in parallel with apt-get
+dl_pids=()
+PMA_DIR="/usr/share/nuvra-phpmyadmin"
+NUVRA_BIN_TMP=""
+
+if ! command -v wp &>/dev/null; then
+  (
+    curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp
+  ) &
+  dl_pids+=($!)
+fi
+
+if [[ ! -f "${PMA_DIR}/index.php" ]]; then
+  (
+    echo "Downloading phpMyAdmin in background..."
+    pma_tmp="$(mktemp -d)"
+    if curl -fsSL -o "${pma_tmp}/pma.tar.gz" "https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-english.tar.gz"; then
+      rm -rf "$PMA_DIR"
+      mkdir -p "$PMA_DIR"
+      tar -xzf "${pma_tmp}/pma.tar.gz" -C "$PMA_DIR" --strip-components=1
+    fi
+    rm -rf "$pma_tmp"
+  ) &
+  dl_pids+=($!)
+fi
+
+NODE_ARCH=""
+case "$ARCH" in
+  x86_64|amd64) NODE_ARCH="linux-x64" ;;
+  aarch64|arm64) NODE_ARCH="linux-arm64" ;;
+esac
+
+if [[ -n "$NODE_ARCH" ]]; then
+  mkdir -p /usr/local/nuvra-node
+  if [[ "$NUVRA_ALL_RUNTIMES" == "1" ]]; then
+    NODE_MAJORS=(20 22 24)
+  else
+    NODE_MAJORS=(22)
+  fi
+  for node_major in "${NODE_MAJORS[@]}"; do
+    if [[ ! -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
+      (
+        echo "Downloading Node.js v${node_major} (${NODE_ARCH}) in background..."
+        node_tar="$(curl -fsSL "https://nodejs.org/dist/latest-v${node_major}.x/SHASUMS256.txt" 2>/dev/null | awk "/${NODE_ARCH}\\.tar\\.xz\$/ {print \$2; exit}")" || true
+        if [[ -n "$node_tar" ]]; then
+          node_tmp="$(mktemp -d)"
+          if curl -fsSL -o "${node_tmp}/${node_tar}" "https://nodejs.org/dist/latest-v${node_major}.x/${node_tar}"; then
+            rm -rf "/usr/local/nuvra-node/${node_major}"
+            mkdir -p "/usr/local/nuvra-node/${node_major}"
+            tar -xJf "${node_tmp}/${node_tar}" -C "/usr/local/nuvra-node/${node_major}" --strip-components=1
+          fi
+          rm -rf "$node_tmp"
+        fi
+        if [[ -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
+          ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
+          ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
+        fi
+      ) &
+      dl_pids+=($!)
+    else
+      ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
+      ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
+    fi
+  done
+fi
+
+if [[ "$NUVRA_FROM_SOURCE" != "1" ]] && [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
+  NUVRA_BIN_TMP="$(mktemp -d)"
+  if [[ "$NUVRA_VERSION" == "latest" ]]; then
+    archive_url="${REPO_URL}/releases/latest/download/nuvra-linux-x86_64.tar.gz"
+    sha_url="${REPO_URL}/releases/latest/download/nuvra-linux-x86_64.tar.gz.sha256"
+  else
+    archive_url="${REPO_URL}/releases/download/${NUVRA_VERSION}/nuvra-linux-x86_64.tar.gz"
+    sha_url="${REPO_URL}/releases/download/${NUVRA_VERSION}/nuvra-linux-x86_64.tar.gz.sha256"
+  fi
+  (
+    curl -fsSL -o "${NUVRA_BIN_TMP}/nuvra-linux-x86_64.tar.gz" "$archive_url" && \
+    (curl -fsSL -o "${NUVRA_BIN_TMP}/nuvra-linux-x86_64.tar.gz.sha256" "$sha_url" || true)
+  ) &
+  dl_pids+=($!)
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 
 BASE_PKGS=(
   ca-certificates curl git tar unzip xz-utils gnupg2 lsb-release software-properties-common
   nginx mariadb-server redis-server varnish vsftpd
-  nodejs npm python3 python3-venv python3-pip
+  python3 python3-venv
   ufw rclone certbot python3-certbot-nginx
 )
 
-# Check if core packages are already installed so re-runs/updates are near-instant
-need_apt_update=0
 missing_pkgs=()
 for pkg in "${BASE_PKGS[@]}"; do
   if ! dpkg -s "$pkg" >/dev/null 2>&1; then
@@ -34,15 +117,14 @@ done
 if (( ${#missing_pkgs[@]} > 0 )); then
   apt-get update -y
   apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
-  need_apt_update=1
 fi
 
-# Configure Multi-Python & Multi-PHP repositories once, then run a single apt-get update + install
+# Configure PHP repository (default: PHP 8.4 only for fast fresh install; other versions install on-demand or via NUVRA_ALL_RUNTIMES=1)
 ppa_added=0
 if [[ -f /etc/os-release ]]; then
   . /etc/os-release
   if [[ "${ID:-}" == "ubuntu" ]]; then
-    if ! ls /etc/apt/sources.list.d/*deadsnakes* >/dev/null 2>&1; then
+    if [[ "$NUVRA_ALL_RUNTIMES" == "1" ]] && ! ls /etc/apt/sources.list.d/*deadsnakes* >/dev/null 2>&1; then
       add-apt-repository -n -y ppa:deadsnakes/ppa || true
       ppa_added=1
     fi
@@ -64,15 +146,19 @@ if (( ppa_added == 1 )); then
   apt-get update -y || true
 fi
 
-# Collect all missing Multi-Python and Multi-PHP packages into a single apt-get install call
 runtime_pkgs=()
-for py_ver in 3.12 3.13 3.14; do
-  if ! dpkg -s "python${py_ver}" >/dev/null 2>&1 && apt-cache show "python${py_ver}" >/dev/null 2>&1; then
-    runtime_pkgs+=("python${py_ver}" "python${py_ver}-venv")
-  fi
-done
+if [[ "$NUVRA_ALL_RUNTIMES" == "1" ]]; then
+  PHP_VERSIONS=(8.2 8.3 8.4 8.5 8.6)
+  for py_ver in 3.12 3.13 3.14; do
+    if ! dpkg -s "python${py_ver}" >/dev/null 2>&1 && apt-cache show "python${py_ver}" >/dev/null 2>&1; then
+      runtime_pkgs+=("python${py_ver}" "python${py_ver}-venv")
+    fi
+  done
+else
+  PHP_VERSIONS=(8.4)
+fi
 
-for php_ver in 8.2 8.3 8.4 8.5 8.6; do
+for php_ver in "${PHP_VERSIONS[@]}"; do
   if ! dpkg -s "php${php_ver}-fpm" >/dev/null 2>&1 && apt-cache show "php${php_ver}-fpm" >/dev/null 2>&1; then
     runtime_pkgs+=(
       "php${php_ver}-fpm" "php${php_ver}-mysql" "php${php_ver}-curl"
@@ -83,98 +169,36 @@ for php_ver in 8.2 8.3 8.4 8.5 8.6; do
 done
 
 if (( ${#runtime_pkgs[@]} > 0 )); then
-  if (( ppa_added == 0 && need_apt_update == 0 )); then
+  if (( ppa_added == 0 && ${#missing_pkgs[@]} == 0 )); then
     apt-get update -y || true
   fi
-  echo "Installing Python & PHP runtime packages (${#runtime_pkgs[@]} packages)..."
+  echo "Installing runtime packages (${#runtime_pkgs[@]} packages)..."
   apt-get install -y --no-install-recommends "${runtime_pkgs[@]}" || true
 fi
 
-# Download WP-CLI and Multi-Node.js versions (20, 22, 24) in parallel
-bg_pids=()
-if ! command -v wp &>/dev/null; then
-  (
-    curl -sSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
-    chmod +x /usr/local/bin/wp
-  ) &
-  bg_pids+=($!)
-fi
-
-NODE_ARCH=""
-case "$ARCH" in
-  x86_64|amd64) NODE_ARCH="linux-x64" ;;
-  aarch64|arm64) NODE_ARCH="linux-arm64" ;;
-esac
-
-if [[ -n "$NODE_ARCH" ]]; then
-  mkdir -p /usr/local/nuvra-node
-  for node_major in 20 22 24; do
-    if [[ ! -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
-      (
-        echo "Installing Node.js v${node_major} (${NODE_ARCH})..."
-        node_tar="$(curl -fsSL "https://nodejs.org/dist/latest-v${node_major}.x/SHASUMS256.txt" 2>/dev/null | awk "/${NODE_ARCH}\\.tar\\.xz\$/ {print \$2; exit}")" || true
-        if [[ -n "$node_tar" ]]; then
-          node_tmp="$(mktemp -d)"
-          if curl -fsSL -o "${node_tmp}/${node_tar}" "https://nodejs.org/dist/latest-v${node_major}.x/${node_tar}"; then
-            rm -rf "/usr/local/nuvra-node/${node_major}"
-            mkdir -p "/usr/local/nuvra-node/${node_major}"
-            tar -xJf "${node_tmp}/${node_tar}" -C "/usr/local/nuvra-node/${node_major}" --strip-components=1
-          fi
-          rm -rf "$node_tmp"
-        fi
-        if [[ -x "/usr/local/nuvra-node/${node_major}/bin/node" ]]; then
-          ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
-          ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
-        fi
-      ) &
-      bg_pids+=($!)
-    else
-      ln -sf "/usr/local/nuvra-node/${node_major}/bin/node" "/usr/local/bin/node-${node_major}"
-      ln -sf "/usr/local/nuvra-node/${node_major}/bin/npm" "/usr/local/bin/npm-${node_major}"
-    fi
-  done
-fi
-
-for pid in "${bg_pids[@]}"; do
+# Wait for parallel background downloads to complete
+for pid in "${dl_pids[@]}"; do
   wait "$pid" || true
 done
 
-mkdir -p /var/lib/nuvra /run/nuvra /etc/nginx/sites-enabled /etc/varnish/sites
-
 install_from_release() {
-  if [[ "$NUVRA_FROM_SOURCE" == "1" ]]; then
+  if [[ "$NUVRA_FROM_SOURCE" == "1" ]] || [[ -z "$NUVRA_BIN_TMP" ]]; then
     return 1
   fi
-  if [[ "$ARCH" != "x86_64" && "$ARCH" != "amd64" ]]; then
-    echo "Prebuilt binary not available for architecture '${ARCH}'; falling back to source build."
-    return 1
-  fi
-
-  local tmp_dir archive_url sha_url
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' RETURN
-
-  if [[ "$NUVRA_VERSION" == "latest" ]]; then
-    archive_url="${REPO_URL}/releases/latest/download/nuvra-linux-x86_64.tar.gz"
-    sha_url="${REPO_URL}/releases/latest/download/nuvra-linux-x86_64.tar.gz.sha256"
-  else
-    archive_url="${REPO_URL}/releases/download/${NUVRA_VERSION}/nuvra-linux-x86_64.tar.gz"
-    sha_url="${REPO_URL}/releases/download/${NUVRA_VERSION}/nuvra-linux-x86_64.tar.gz.sha256"
-  fi
-
-  echo "Downloading prebuilt NUVRA binaries (${NUVRA_VERSION})..."
-  if ! curl -fsSL -o "${tmp_dir}/nuvra-linux-x86_64.tar.gz" "$archive_url"; then
+  if [[ ! -s "${NUVRA_BIN_TMP}/nuvra-linux-x86_64.tar.gz" ]]; then
     echo "Prebuilt release download unavailable; falling back to source build."
+    rm -rf "$NUVRA_BIN_TMP"
     return 1
   fi
 
-  if curl -fsSL -o "${tmp_dir}/nuvra-linux-x86_64.tar.gz.sha256" "$sha_url"; then
-    (cd "$tmp_dir" && sha256sum -c nuvra-linux-x86_64.tar.gz.sha256)
+  if [[ -s "${NUVRA_BIN_TMP}/nuvra-linux-x86_64.tar.gz.sha256" ]]; then
+    (cd "$NUVRA_BIN_TMP" && sha256sum -c nuvra-linux-x86_64.tar.gz.sha256)
   fi
 
   systemctl stop nuvra-server nuvra-agent 2>/dev/null || true
-  tar -xzf "${tmp_dir}/nuvra-linux-x86_64.tar.gz" -C /usr/local/bin nuvra-server nuvra-agent nuvractl
+  tar -xzf "${NUVRA_BIN_TMP}/nuvra-linux-x86_64.tar.gz" -C /usr/local/bin nuvra-server nuvra-agent nuvractl
   chmod 0755 /usr/local/bin/nuvra-server /usr/local/bin/nuvra-agent /usr/local/bin/nuvractl
+  rm -rf "$NUVRA_BIN_TMP"
   echo "Installed prebuilt NUVRA binaries."
   return 0
 }

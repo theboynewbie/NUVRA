@@ -77,6 +77,29 @@ impl LinuxSystemBackend {
         if Path::new(&preferred_dir).exists() {
             return preferred.to_string();
         }
+        // On-demand install if a site requests an uninstalled PHP 8.x version
+        if matches!(preferred, "8.2" | "8.3" | "8.4" | "8.5" | "8.6") {
+            let fpm = format!("php{}-fpm", preferred);
+            let mysql = format!("php{}-mysql", preferred);
+            let curl = format!("php{}-curl", preferred);
+            let gd = format!("php{}-gd", preferred);
+            let mb = format!("php{}-mbstring", preferred);
+            let xml = format!("php{}-xml", preferred);
+            let zip = format!("php{}-zip", preferred);
+            let intl = format!("php{}-intl", preferred);
+            let bc = format!("php{}-bcmath", preferred);
+            let _ = Command::new("apt-get")
+                .env("DEBIAN_FRONTEND", "noninteractive")
+                .args([
+                    "install", "-y", "--no-install-recommends",
+                    &fpm, &mysql, &curl, &gd, &mb, &xml, &zip, &intl, &bc,
+                ])
+                .status();
+            let _ = Self::run_cmd("systemctl", &["enable", "--now", &fpm]);
+            if Path::new(&preferred_dir).exists() {
+                return preferred.to_string();
+            }
+        }
         for ver in ["8.6", "8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
             if Path::new(&format!("/etc/php/{}/fpm/pool.d", ver)).exists() {
                 return ver.to_string();
@@ -150,6 +173,18 @@ impl SystemBackend for LinuxSystemBackend {
                 let major = raw_ver.trim_start_matches('v').split('.').next().unwrap_or("22");
                 let versioned_bin = format!("/usr/local/bin/node-{}", major);
                 let node_dir = format!("/usr/local/nuvra-node/{}/bin", major);
+                if !Path::new(&versioned_bin).exists() && matches!(major, "20" | "22" | "24") {
+                    let cmd = format!(
+                        "arch=$(uname -m); na=linux-x64; [ \"$arch\" = aarch64 ] || [ \"$arch\" = arm64 ] && na=linux-arm64; \
+                        nt=$(curl -fsSL https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt | awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\"); \
+                        if [ -n \"$nt\" ]; then td=$(mktemp -d); curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
+                        mkdir -p /usr/local/nuvra-node/{m} && tar -xJf \"$td/$nt\" -C /usr/local/nuvra-node/{m} --strip-components=1 && \
+                        ln -sf /usr/local/nuvra-node/{m}/bin/node /usr/local/bin/node-{m} && \
+                        ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; rm -rf \"$td\"; fi",
+                        m = major
+                    );
+                    let _ = Command::new("bash").args(["-c", &cmd]).status();
+                }
                 let bin = if Path::new(&versioned_bin).exists() {
                     versioned_bin
                 } else {
