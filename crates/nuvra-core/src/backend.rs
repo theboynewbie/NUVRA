@@ -202,24 +202,26 @@ pub fn write_starter_files(site: &Site, htdocs: &Path) -> BackendResult<()> {
     Ok(())
 }
 
+pub const CLOUDFLARE_IPV4_DEFAULT: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+];
+
 pub fn fetch_cloudflare_ips_live(nginx_conf_dir: &Path) -> BackendResult<Vec<String>> {
-    let fallback = vec![
-        "173.245.48.0/20".to_string(),
-        "103.21.244.0/22".to_string(),
-        "103.22.200.0/22".to_string(),
-        "103.31.4.0/22".to_string(),
-        "141.101.64.0/18".to_string(),
-        "108.162.192.0/18".to_string(),
-        "190.93.240.0/20".to_string(),
-        "188.114.96.0/20".to_string(),
-        "197.234.240.0/22".to_string(),
-        "198.41.128.0/17".to_string(),
-        "162.158.0.0/15".to_string(),
-        "104.16.0.0/13".to_string(),
-        "104.24.0.0/14".to_string(),
-        "172.64.0.0/13".to_string(),
-        "131.0.72.0/22".to_string(),
-    ];
+    let fallback: Vec<String> = CLOUDFLARE_IPV4_DEFAULT.iter().map(|s| (*s).to_string()).collect();
 
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(5))
