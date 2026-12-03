@@ -171,6 +171,31 @@ fn run_rclone(rclone_bin: &str, conf_path: &Path, args: &[&str]) -> BackendResul
     }
 }
 
+fn resolve_parallel_gzip() -> &'static str {
+    let has_pigz = |bin: &str| {
+        Command::new(bin)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    for bin in ["/usr/bin/pigz", "/usr/local/bin/pigz", "pigz"] {
+        if has_pigz(bin) {
+            return bin;
+        }
+    }
+    let _ = Command::new("apt-get")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .args(["install", "-y", "--no-install-recommends", "pigz"])
+        .status();
+    for bin in ["/usr/bin/pigz", "/usr/local/bin/pigz", "pigz"] {
+        if has_pigz(bin) {
+            return bin;
+        }
+    }
+    "gzip"
+}
+
 pub fn test_backup_destination(config: &BackupConfig, target: &str) -> BackendResult<String> {
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
@@ -326,7 +351,8 @@ pub fn run_full_backup(
         let _ = Command::new("tar").args(&tar_args).status()?;
     }
 
-    let gzip_status = Command::new("gzip")
+    let comp_bin = resolve_parallel_gzip();
+    let gzip_status = Command::new(comp_bin)
         .args(["-f", &raw_tar_path.to_string_lossy()])
         .status()?;
     if !gzip_status.success() {
