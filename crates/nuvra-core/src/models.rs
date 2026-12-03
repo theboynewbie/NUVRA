@@ -272,6 +272,8 @@ pub struct CreateSiteRequest {
     pub wp_admin_password: Option<String>,
     pub wp_admin_email: Option<String>,
     #[serde(default)]
+    pub wp_multisite: Option<String>,
+    #[serde(default)]
     pub job_id: Option<String>,
 }
 

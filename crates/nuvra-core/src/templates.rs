@@ -2,7 +2,21 @@ use crate::models::{PhpSettings, Site, SiteType, VarnishConfig, VhostTemplate};
 use tera::{Context, Tera};
 
 pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String {
+    render_vhost_with_wp_multisite(site, ssl_cert_path, None)
+}
+
+pub fn render_vhost_with_wp_multisite(
+    site: &Site,
+    ssl_cert_path: Option<(&str, &str)>,
+    wp_multisite: Option<&str>,
+) -> String {
     let mut domains = vec![site.domain.clone()];
+    if wp_multisite == Some("subdomain") {
+        let wildcard = format!("*.{}", site.domain);
+        if !site.aliases.iter().any(|a| a == &wildcard) {
+            domains.push(wildcard);
+        }
+    }
     domains.extend(site.aliases.clone());
     let server_names = domains.join(" ");
 
@@ -104,7 +118,13 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
   }"#
         }
         _ => {
-            r#"  index index.php index.html;
+            if wp_multisite == Some("subdirectory") {
+                r#"  index index.php index.html;
+  if (!-e $request_filename) {
+    rewrite /wp-admin$ $scheme://$host$uri/ permanent;
+    rewrite ^(/[^/]+)?(/wp-.*) $2 last;
+    rewrite ^(/[^/]+)?(/.*\.php)$ $2 last;
+  }
   location / {
     try_files $uri $uri/ /index.php?$args;
   }
@@ -121,6 +141,25 @@ pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String 
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
     fastcgi_pass {{ php_socket }};
   }"#
+            } else {
+                r#"  index index.php index.html;
+  location / {
+    try_files $uri $uri/ /index.php?$args;
+  }
+  location ~* \.(?:css|js|jpg|jpeg|gif|png|webp|avif|svg|ico|woff2?|ttf|eot)$ {
+    expires 30d;
+    add_header Cache-Control "public, no-transform";
+    access_log off;
+    try_files $uri /index.php?$args;
+  }
+  location ~ \.php$ {
+    include fastcgi_params;
+    fastcgi_intercept_errors on;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_pass {{ php_socket }};
+  }"#
+            }
         }
     }
     };

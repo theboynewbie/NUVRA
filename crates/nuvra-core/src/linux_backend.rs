@@ -691,6 +691,31 @@ impl SystemBackend for LinuxSystemBackend {
         wp_admin_pass: &str,
         wp_admin_email: &str,
     ) -> BackendResult<String> {
+        self.install_wordpress_with_mode(
+            site,
+            db_name,
+            db_user,
+            db_pass,
+            wp_title,
+            wp_admin_user,
+            wp_admin_pass,
+            wp_admin_email,
+            None,
+        )
+    }
+
+    fn install_wordpress_with_mode(
+        &self,
+        site: &Site,
+        db_name: &str,
+        db_user: &str,
+        db_pass: &str,
+        wp_title: &str,
+        wp_admin_user: &str,
+        wp_admin_pass: &str,
+        wp_admin_email: &str,
+        wp_multisite: Option<&str>,
+    ) -> BackendResult<String> {
         let htdocs = Self::site_htdocs(site);
         let cache_dir = self.data_dir.join("cache");
         wordpress::download_and_extract_wordpress(&htdocs, &cache_dir)?;
@@ -703,28 +728,73 @@ impl SystemBackend for LinuxSystemBackend {
         let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
         fs::write(htdocs.join("wp-config.php"), wp_config)?;
 
-        // If WP-CLI (`wp`) is installed on the server, complete `wp core install` automatically
+        // If WP-CLI (`wp`) is installed on the server, complete `wp core install` or `multisite-install` automatically
         let htdocs_str = htdocs.to_string_lossy().to_string();
         let url = format!("http://{}", site.domain);
         if Path::new("/usr/local/bin/wp").exists() || Path::new("/usr/bin/wp").exists() {
             let path_arg = format!("--path={}", htdocs_str);
-            Self::run_cmd(
-                "wp",
-                &[
-                    "core",
-                    "install",
-                    &path_arg,
-                    &format!("--url={}", url),
-                    &format!("--title={}", wp_title),
-                    &format!("--admin_user={}", wp_admin_user),
-                    &format!("--admin_password={}", wp_admin_pass),
-                    &format!("--admin_email={}", wp_admin_email),
-                    "--skip-email",
-                    "--skip-plugins",
-                    "--skip-themes",
-                    "--allow-root",
-                ],
-            )?;
+            let url_arg = format!("--url={}", url);
+            let title_arg = format!("--title={}", wp_title);
+            let user_arg = format!("--admin_user={}", wp_admin_user);
+            let pass_arg = format!("--admin_password={}", wp_admin_pass);
+            let email_arg = format!("--admin_email={}", wp_admin_email);
+
+            match wp_multisite {
+                Some("subdirectory") => {
+                    Self::run_cmd(
+                        "wp",
+                        &[
+                            "core",
+                            "multisite-install",
+                            &path_arg,
+                            &url_arg,
+                            &title_arg,
+                            &user_arg,
+                            &pass_arg,
+                            &email_arg,
+                            "--skip-email",
+                            "--allow-root",
+                        ],
+                    )?;
+                }
+                Some("subdomain") => {
+                    Self::run_cmd(
+                        "wp",
+                        &[
+                            "core",
+                            "multisite-install",
+                            "--subdomains",
+                            &path_arg,
+                            &url_arg,
+                            &title_arg,
+                            &user_arg,
+                            &pass_arg,
+                            &email_arg,
+                            "--skip-email",
+                            "--allow-root",
+                        ],
+                    )?;
+                }
+                _ => {
+                    Self::run_cmd(
+                        "wp",
+                        &[
+                            "core",
+                            "install",
+                            &path_arg,
+                            &url_arg,
+                            &title_arg,
+                            &user_arg,
+                            &pass_arg,
+                            &email_arg,
+                            "--skip-email",
+                            "--skip-plugins",
+                            "--skip-themes",
+                            "--allow-root",
+                        ],
+                    )?;
+                }
+            }
         }
         Self::chown_site(&site.site_user);
 

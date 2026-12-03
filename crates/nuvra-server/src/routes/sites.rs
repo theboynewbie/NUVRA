@@ -183,7 +183,11 @@ pub async fn create_site(
         created_at: now.clone(),
         updated_at: now,
     };
-    site.vhost_content = render_vhost(&site, None);
+    site.vhost_content = nuvra_core::templates::render_vhost_with_wp_multisite(
+        &site,
+        None,
+        req.wp_multisite.as_deref(),
+    );
 
     set_job_progress(job_id.as_deref(), 25, "Creating Linux user, PHP-FPM pool & NGINX vhost...");
     let fs_backend = state.backend.clone();
@@ -215,8 +219,9 @@ pub async fn create_site(
         let bg_db_name = db_name.clone();
         let bg_db_user = db_user.clone();
         let bg_db_pass = ssh_pw.clone();
+        let bg_multisite = req.wp_multisite.clone();
         let wp_res = tokio::task::spawn_blocking(move || {
-            bg_backend.install_wordpress(
+            bg_backend.install_wordpress_with_mode(
                 &bg_site,
                 &bg_db_name,
                 &bg_db_user,
@@ -225,6 +230,7 @@ pub async fn create_site(
                 &wp_admin_user,
                 &wp_admin_pass,
                 &wp_admin_email,
+                bg_multisite.as_deref(),
             )
         })
         .await

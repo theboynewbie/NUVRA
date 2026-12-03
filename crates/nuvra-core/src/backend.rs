@@ -108,6 +108,29 @@ pub trait SystemBackend: Send + Sync {
         wp_admin_pass: &str,
         wp_admin_email: &str,
     ) -> BackendResult<String>;
+    fn install_wordpress_with_mode(
+        &self,
+        site: &Site,
+        db_name: &str,
+        db_user: &str,
+        db_pass: &str,
+        wp_title: &str,
+        wp_admin_user: &str,
+        wp_admin_pass: &str,
+        wp_admin_email: &str,
+        _wp_multisite: Option<&str>,
+    ) -> BackendResult<String> {
+        self.install_wordpress(
+            site,
+            db_name,
+            db_user,
+            db_pass,
+            wp_title,
+            wp_admin_user,
+            wp_admin_pass,
+            wp_admin_email,
+        )
+    }
     fn reinit_wordpress_db(&self, _site: &Site, _db_name: &str, _db_user: &str, _db_pass: &str) -> BackendResult<()> {
         Ok(())
     }

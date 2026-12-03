@@ -67,6 +67,7 @@
   let newWpAdmin = $state('admin');
   let newWpAdminPass = $state('');
   let newWpAdminEmail = $state('');
+  let newWpMultisite = $state<'single' | 'subdirectory' | 'subdomain'>('single');
   let creatingSite = $state(false);
   let createProgress = $state(0);
   let createStatus = $state('');
@@ -282,6 +283,7 @@
         payload.wp_admin_user = newWpAdmin || 'admin';
         payload.wp_admin_password = newWpAdminPass || newSitePass || 'ChangeMe123!';
         payload.wp_admin_email = newWpAdminEmail || `admin@${newDomain.trim()}`;
+        payload.wp_multisite = newWpMultisite;
       } else if (newSiteType === 'nodejs' || newSiteType === 'python') {
         payload.runtime_version = newRuntimeVersion;
         payload.app_port = Number(newAppPort);
@@ -317,6 +319,7 @@
         newSitePass = '';
         newWpAdminPass = '';
         newWpAdminEmail = '';
+        newWpMultisite = 'single';
         await loadSites();
         await loadDashboard();
         selectedSite = created;
@@ -1557,6 +1560,14 @@
                   <div class="md:col-span-2">
                     <label for="wpemail" class="block text-sm font-medium text-slate-700 dark:text-slate-300">WP Admin Email</label>
                     <input id="wpemail" type="email" bind:value={newWpAdminEmail} placeholder="admin@example.com" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="wpmultisite" class="block text-sm font-medium text-slate-700 dark:text-slate-300">WordPress Mode</label>
+                    <select id="wpmultisite" bind:value={newWpMultisite} class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900">
+                      <option value="single">Single Site (Standard)</option>
+                      <option value="subdirectory">Multisite — Subdirectory (domain.com/site2)</option>
+                      <option value="subdomain">Multisite — Subdomain (site2.domain.com)</option>
+                    </select>
                   </div>
                 </div>
               {:else if newSiteType === 'php'}
