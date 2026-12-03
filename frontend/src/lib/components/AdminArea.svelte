@@ -23,6 +23,7 @@
 
   // Users
   let users = $state<any[]>([]);
+  let allSites = $state<any[]>([]);
   let uUsername = $state('');
   let uEmail = $state('');
   let uFirst = $state('');
@@ -30,6 +31,7 @@
   let uPassword = $state('');
   let uRole = $state<'admin' | 'site_manager' | 'user'>('site_manager');
   let uTimezone = $state('UTC');
+  let uAssignedSites = $state<string[]>([]);
 
   // Edit User Modal
   let editingUser = $state<any | null>(null);
@@ -41,6 +43,7 @@
   let editTimezone = $state('UTC');
   let editActive = $state(true);
   let editPassword = $state('');
+  let editAssignedSites = $state<string[]>([]);
   let savingUser = $state(false);
 
   // Events
@@ -136,7 +139,9 @@
   async function loadSection(sec: string) {
     try {
       if (sec === 'users') {
-        users = await api('/admin/users');
+        const [uList, sList] = await Promise.all([api('/admin/users'), api('/sites')]);
+        users = uList;
+        allSites = sList || [];
       } else if (sec === 'events') {
         events = await api('/admin/events');
       } else if (sec === 'instance') {
@@ -163,6 +168,10 @@
     }
   }
 
+  function toggleAssignedSite(list: string[], siteId: string): string[] {
+    return list.includes(siteId) ? list.filter((id) => id !== siteId) : [...list, siteId];
+  }
+
   async function createUser() {
     try {
       await api('/admin/users', {
@@ -174,6 +183,7 @@
           last_name: uLast,
           password: uPassword,
           role: uRole,
+          assigned_sites: uRole === 'user' ? uAssignedSites : [],
           timezone: uTimezone,
         }),
       });
@@ -182,6 +192,7 @@
       uFirst = '';
       uLast = '';
       uPassword = '';
+      uAssignedSites = [];
       await loadSection('users');
       onNotify('Panel user created');
     } catch (e: any) {
@@ -209,6 +220,7 @@
     editTimezone = u.timezone || 'UTC';
     editActive = u.active !== false;
     editPassword = '';
+    editAssignedSites = Array.isArray(u.assigned_sites) ? [...u.assigned_sites] : [];
   }
 
   async function saveEditUser(e: Event) {
@@ -224,7 +236,7 @@
           first_name: editFirst,
           last_name: editLast,
           role: editRole,
-          assigned_sites: editingUser.assigned_sites || [],
+          assigned_sites: editRole === 'user' ? editAssignedSites : [],
           timezone: editTimezone || 'UTC',
           active: editActive,
           password: editPassword || null,
@@ -629,6 +641,29 @@
           <input type="text" placeholder="Timezone (UTC)" bind:value={uTimezone} class="rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
           <button type="button" onclick={createUser} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Create User</button>
         </div>
+        {#if uRole === 'user'}
+          <div class="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+            <p class="mb-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Assigned Websites ({uAssignedSites.length} selected) — User can only access selected sites
+            </p>
+            {#if allSites.length === 0}
+              <p class="text-xs text-slate-400">No websites created yet.</p>
+            {:else}
+              <div class="flex flex-wrap gap-2">
+                {#each allSites as s}
+                  <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={uAssignedSites.includes(s.id)}
+                      onchange={() => (uAssignedSites = toggleAssignedSite(uAssignedSites, s.id))}
+                    />
+                    <span class="font-medium">{s.domain}</span>
+                  </label>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
 
       <div class="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
@@ -648,7 +683,12 @@
               <tr class="border-b border-slate-100 dark:border-slate-800/60">
                 <td class="p-3 font-medium">{u.username}</td>
                 <td class="p-3 text-slate-500">{u.email}</td>
-                <td class="p-3"><span class="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{u.role}</span></td>
+                <td class="p-3">
+                  <span class="rounded bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">{u.role}</span>
+                  {#if u.role === 'user'}
+                    <span class="ml-1 text-[11px] text-slate-500">({(u.assigned_sites || []).length} site)</span>
+                  {/if}
+                </td>
                 <td class="p-3 text-xs">{u.totp_enabled ? 'Enabled' : 'Off'}</td>
                 <td class="p-3 text-xs">{u.active ? 'Active' : 'Disabled'}</td>
                 <td class="p-3 text-right space-x-3">
@@ -712,6 +752,29 @@
                 <input type="checkbox" bind:checked={editActive} />
                 <span>Active</span>
               </label>
+              {#if editRole === 'user'}
+                <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+                  <p class="mb-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Assigned Websites ({editAssignedSites.length} selected)
+                  </p>
+                  {#if allSites.length === 0}
+                    <p class="text-xs text-slate-400">No websites created yet.</p>
+                  {:else}
+                    <div class="flex max-h-36 flex-wrap gap-2 overflow-y-auto">
+                      {#each allSites as s}
+                        <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                          <input
+                            type="checkbox"
+                            checked={editAssignedSites.includes(s.id)}
+                            onchange={() => (editAssignedSites = toggleAssignedSite(editAssignedSites, s.id))}
+                          />
+                          <span class="font-medium">{s.domain}</span>
+                        </label>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
               <div class="flex justify-end gap-2 pt-2">
                 <button type="button" onclick={() => (editingUser = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm dark:border-slate-700">Cancel</button>
                 <button type="submit" disabled={savingUser} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50">
