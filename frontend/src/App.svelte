@@ -521,7 +521,7 @@
         <div class="flex flex-col items-center text-center">
           <img src={nuvraIcon} alt="Logo" class="h-20 w-20 object-contain select-none" />
           <p class="mt-3 text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
-            {needsSetup ? 'Initial Administrator Setup' : 'Calm Cloud Server Console'}
+            {needsSetup ? 'Initial Administrator Setup' : 'Manage your website with ease'}
           </p>
         </div>
 
