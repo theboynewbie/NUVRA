@@ -80,7 +80,9 @@
     schedule_time: '02:00',
     schedule_day_of_week: 0,
     schedule_day_of_month: 1,
+    selected_domains: [],
   });
+  let backupScopeMode = $state<'all' | 'selected'>('all');
   let backupExcludesText = $state('*/cache/*\n*/node_modules/*');
   let backupRuns = $state<any[]>([]);
   let backupSnapshots = $state<any[]>([]);
@@ -148,9 +150,16 @@
         const res = await api('/admin/instance');
         services = res.services || [];
       } else if (sec === 'backups') {
-        backupCfg = await api('/admin/backups/config');
+        const [bCfg, bRuns, sList] = await Promise.all([
+          api('/admin/backups/config'),
+          api('/admin/backups/runs'),
+          api('/sites'),
+        ]);
+        backupCfg = bCfg;
+        backupRuns = bRuns;
+        allSites = sList || [];
         backupExcludesText = (backupCfg.excludes || []).join('\n');
-        backupRuns = await api('/admin/backups/runs');
+        backupScopeMode = (backupCfg.selected_domains || []).length > 0 ? 'selected' : 'all';
         if (backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
           refreshSnapshots();
         }
@@ -290,6 +299,13 @@
     }
   }
 
+  function toggleBackupDomain(domain: string) {
+    const cur: string[] = Array.isArray(backupCfg.selected_domains) ? backupCfg.selected_domains : [];
+    backupCfg.selected_domains = cur.includes(domain)
+      ? cur.filter((d) => d !== domain)
+      : [...cur, domain];
+  }
+
   function buildBackupPayload() {
     syncCronFromScheduleUI();
     return {
@@ -297,6 +313,7 @@
       ftp_port: Number(backupCfg.ftp_port) || (backupCfg.ftp_protocol === 'sftp' ? 22 : 21),
       retention_days: Number(backupCfg.retention_days) || 7,
       excludes: backupExcludesText.split('\n').map((s) => s.trim()).filter(Boolean),
+      selected_domains: backupScopeMode === 'selected' ? (backupCfg.selected_domains || []) : [],
     };
   }
 
@@ -365,6 +382,10 @@
   }
 
   async function runBackupNow() {
+    if (backupScopeMode === 'selected' && (!backupCfg.selected_domains || backupCfg.selected_domains.length === 0)) {
+      onNotify('Select at least 1 website to backup', true);
+      return;
+    }
     backupBusy = true;
     backupProgress = 10;
     backupStatusMsg = 'Preparing full backup...';
@@ -937,6 +958,52 @@
         <p class="text-[11px] text-slate-500">
           Active Cron: <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">{backupCfg.schedule}</code> · Temporary archive in <code class="font-mono">/tmp</code> is deleted automatically right after upload finishes.
         </p>
+
+        <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">Websites to Backup</span>
+            <div class="flex gap-1.5">
+              <button
+                type="button"
+                onclick={() => {
+                  backupScopeMode = 'all';
+                  backupCfg.selected_domains = [];
+                }}
+                class="rounded-lg px-3 py-1 text-xs font-medium {backupScopeMode === 'all' ? 'bg-teal-700 text-white' : 'border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800'}"
+              >
+                All Websites ({allSites.length})
+              </button>
+              <button
+                type="button"
+                onclick={() => (backupScopeMode = 'selected')}
+                class="rounded-lg px-3 py-1 text-xs font-medium {backupScopeMode === 'selected' ? 'bg-teal-700 text-white' : 'border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800'}"
+              >
+                Select Websites ({(backupCfg.selected_domains || []).length})
+              </button>
+            </div>
+          </div>
+          {#if backupScopeMode === 'selected'}
+            <div class="mt-2.5">
+              {#if allSites.length === 0}
+                <p class="text-xs text-slate-400">No websites created yet.</p>
+              {:else}
+                <div class="flex flex-wrap gap-2">
+                  {#each allSites as s}
+                    <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={(backupCfg.selected_domains || []).includes(s.domain)}
+                        onchange={() => toggleBackupDomain(s.domain)}
+                      />
+                      <span class="font-medium">{s.domain}</span>
+                      <span class="rounded bg-slate-100 px-1 py-0.5 text-[10px] uppercase text-slate-500 dark:bg-slate-700 dark:text-slate-300">{s.site_type}</span>
+                    </label>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
 
         <div>
           <label for="bexcl" class="block text-xs font-medium">Excluded Directories (one per line)</label>

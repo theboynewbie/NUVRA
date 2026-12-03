@@ -239,7 +239,17 @@ pub async fn list_backup_runs(State(state): State<AppState>, auth: AuthUser) -> 
 
 pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, String> {
     let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
-    let sites = state.db.list_sites().map_err(|e| e.to_string())?;
+    let mut sites = state.db.list_sites().map_err(|e| e.to_string())?;
+    if !cfg.selected_domains.is_empty() {
+        sites.retain(|s| {
+            cfg.selected_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&s.domain))
+        });
+    }
+    if sites.is_empty() {
+        return Err("No matching websites found to backup".to_string());
+    }
     let mut db_records = Vec::new();
     for s in &sites {
         if let Ok(mut dbs) = state.db.list_site_databases(&s.id) {

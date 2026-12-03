@@ -478,6 +478,8 @@ pub struct BackupConfig {
     pub schedule_time: String,
     pub schedule_day_of_week: u8,
     pub schedule_day_of_month: u8,
+    // Empty = all websites; non-empty = backup only these domains
+    pub selected_domains: Vec<String>,
 }
 
 impl Default for BackupConfig {
@@ -509,6 +511,7 @@ impl Default for BackupConfig {
             schedule_time: "02:00".to_string(),
             schedule_day_of_week: 0,
             schedule_day_of_month: 1,
+            selected_domains: Vec::new(),
         }
     }
 }
