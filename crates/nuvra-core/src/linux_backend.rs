@@ -947,6 +947,26 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn create_pma_sso_session(&self, db_name: &str, read_only: bool) -> BackendResult<Option<(String, String)>> {
         validate_db_name(db_name)?;
+        // Prune expired SSO users older than 30 minutes
+        static PMA_SSO_USERS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, std::time::Instant)>>> =
+            std::sync::OnceLock::new();
+        let store = PMA_SSO_USERS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut stale = Vec::new();
+        if let Ok(mut guard) = store.lock() {
+            let now = std::time::Instant::now();
+            guard.retain(|(u, created)| {
+                if now.duration_since(*created).as_secs() >= 1800 {
+                    stale.push(u.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for old_u in stale {
+            let _ = self.drop_db_user(&old_u);
+        }
+
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
         let sso_user = format!("nuvra_sso_{}", suffix);
         let sso_pass = uuid::Uuid::new_v4().simple().to_string();
@@ -963,33 +983,49 @@ impl SystemBackend for LinuxSystemBackend {
             db = db_name
         );
         Self::run_mysql_sql(&sql)?;
+        if let Ok(mut guard) = store.lock() {
+            guard.push((sso_user.clone(), std::time::Instant::now()));
+        }
         Ok(Some((sso_user, sso_pass)))
     }
 
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
         validate_db_name(db_name)?;
-        let out = Command::new("mysqldump").args(["-u", "root", db_name]).output()?;
+        let out_file = fs::File::create(dest_path)?;
+        let dump_bin = Self::resolve_trusted_bin("mysqldump");
+        let out = Command::new(&dump_bin)
+            .args(["-u", "root", "--single-transaction", db_name])
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::piped())
+            .output()?;
         if !out.status.success() {
+            let _ = fs::remove_file(dest_path);
             return Err(BackendError::CommandFailed(
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ));
         }
-        fs::write(dest_path, &out.stdout)?;
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        let size = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+        if size <= 2 * 1024 * 1024 {
+            Ok(fs::read_to_string(dest_path).unwrap_or_default())
+        } else {
+            Ok(format!(
+                "-- Exported '{}' ({} bytes) to {}. Download it from File Manager.\n",
+                db_name,
+                size,
+                dest_path.display()
+            ))
+        }
     }
 
     fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String> {
         validate_db_name(db_name)?;
-        let sql = fs::read_to_string(src_path)?;
-        let mut child = Command::new("mysql")
+        let in_file = fs::File::open(src_path)?;
+        let mysql_bin = Self::resolve_trusted_bin("mysql");
+        let out = Command::new(&mysql_bin)
             .args(["-u", "root", db_name])
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(in_file))
             .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(sql.as_bytes())?;
-        }
-        let out = child.wait_with_output()?;
+            .output()?;
         if !out.status.success() {
             return Err(BackendError::CommandFailed(
                 String::from_utf8_lossy(&out.stderr).to_string(),

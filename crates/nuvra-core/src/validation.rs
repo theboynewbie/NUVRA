@@ -1,7 +1,13 @@
 use regex::Regex;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use thiserror::Error;
+
+static DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
+static USERNAME_RE: OnceLock<Regex> = OnceLock::new();
+static DB_NAME_RE: OnceLock<Regex> = OnceLock::new();
+static IP_CIDR_RE: OnceLock<Regex> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
@@ -24,7 +30,7 @@ pub enum ValidationError {
 }
 
 pub fn validate_domain(domain: &str) -> Result<(), ValidationError> {
-    let re = Regex::new(r"^(\*\.)?([a-zA-Z0-9-]{1,63}\.)+[a-zA-Z]{2,63}$").unwrap();
+    let re = DOMAIN_RE.get_or_init(|| Regex::new(r"^(\*\.)?([a-zA-Z0-9-]{1,63}\.)+[a-zA-Z]{2,63}$").unwrap());
     if domain == "localhost" || re.is_match(domain) {
         Ok(())
     } else {
@@ -33,7 +39,7 @@ pub fn validate_domain(domain: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate_username(username: &str) -> Result<(), ValidationError> {
-    let re = Regex::new(r"^[a-z][a-z0-9_-]{2,31}$").unwrap();
+    let re = USERNAME_RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9_-]{2,31}$").unwrap());
     if re.is_match(username) {
         Ok(())
     } else {
@@ -42,7 +48,7 @@ pub fn validate_username(username: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate_db_name(name: &str) -> Result<(), ValidationError> {
-    let re = Regex::new(r"^[a-zA-Z][a-zA-Z0-9_-]{1,62}$").unwrap();
+    let re = DB_NAME_RE.get_or_init(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9_-]{1,62}$").unwrap());
     if re.is_match(name) {
         Ok(())
     } else {
@@ -59,7 +65,7 @@ pub fn validate_port(port: u16) -> Result<(), ValidationError> {
 }
 
 pub fn validate_ip_or_cidr(input: &str) -> Result<(), ValidationError> {
-    let re = Regex::new(r"^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$").unwrap();
+    let re = IP_CIDR_RE.get_or_init(|| Regex::new(r"^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$").unwrap());
     if re.is_match(input.trim()) {
         Ok(())
     } else {

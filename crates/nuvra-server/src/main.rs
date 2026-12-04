@@ -361,7 +361,7 @@ async fn panel_basic_auth_mw(
         return next.run(req).await;
     };
 
-    let authorized = req
+    let creds_opt = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -372,9 +372,20 @@ async fn panel_basic_auth_mw(
             creds
                 .split_once(':')
                 .map(|(u, p)| (u.to_string(), p.to_string()))
-        })
-        .map(|(u, p)| u == expected_user && auth::verify_password(&p, expected_hash))
-        .unwrap_or(false);
+        });
+
+    let authorized = if let Some((u, p)) = creds_opt {
+        if u == expected_user {
+            let expected_hash_owned = expected_hash.to_string();
+            tokio::task::spawn_blocking(move || auth::verify_password(&p, &expected_hash_owned))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     if authorized {
         next.run(req).await

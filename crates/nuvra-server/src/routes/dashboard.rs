@@ -143,30 +143,55 @@ pub fn collect_metric_point(
 }
 
 pub async fn server_info(State(state): State<AppState>, _auth: AuthUser) -> ApiResult<ServerInfo> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    static INFO_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, ServerInfo)>>> =
+        std::sync::OnceLock::new();
     let sites_count = state.db.list_sites().map(|s| s.len()).unwrap_or(0);
-    let ip_address = std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
-        })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let cache = INFO_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed().as_secs() < 30 {
+                let mut info = cached.clone();
+                info.uptime_seconds = System::uptime();
+                info.sites_count = sites_count;
+                return Ok(Json(info));
+            }
+        }
+    }
 
-    Ok(Json(ServerInfo {
-        hostname: System::host_name().unwrap_or_else(|| "nuvra-host".into()),
-        os_name: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.into()),
-        kernel_version: System::kernel_version().unwrap_or_else(|| "unknown".into()),
-        arch: std::env::consts::ARCH.to_string(),
-        ip_address,
-        nuvra_version: env!("CARGO_PKG_VERSION").to_string(),
-        uptime_seconds: System::uptime(),
-        cpu_cores: sys.cpus().len(),
-        total_ram_mb: sys.total_memory() / (1024 * 1024),
-        sites_count,
-        execution_mode: state.backend.mode_name().to_string(),
-    }))
+    let mode = state.backend.mode_name().to_string();
+    let info = tokio::task::spawn_blocking(move || {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let ip_address = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| {
+                s.connect("8.8.8.8:80")?;
+                s.local_addr()
+            })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+
+        ServerInfo {
+            hostname: System::host_name().unwrap_or_else(|| "nuvra-host".into()),
+            os_name: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.into()),
+            kernel_version: System::kernel_version().unwrap_or_else(|| "unknown".into()),
+            arch: std::env::consts::ARCH.to_string(),
+            ip_address,
+            nuvra_version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_seconds: System::uptime(),
+            cpu_cores: sys.cpus().len(),
+            total_ram_mb: sys.total_memory() / (1024 * 1024),
+            sites_count,
+            execution_mode: mode,
+        }
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), info.clone()));
+    }
+    Ok(Json(info))
 }
 
 #[derive(Deserialize)]

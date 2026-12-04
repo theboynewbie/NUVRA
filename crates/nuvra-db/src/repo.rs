@@ -65,11 +65,10 @@ impl Db {
 
     pub fn get_metrics(&self, since_ts: i64) -> DbResult<Vec<MetricPoint>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT timestamp, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, disk_percent, disk_used_gb, disk_total_gb, load_1m, load_5m, load_15m
-             FROM metrics_history WHERE timestamp >= ?1 ORDER BY timestamp ASC",
-        )?;
-        let rows = stmt.query_map([since_ts], |r| {
+        let span = (Utc::now().timestamp() - since_ts).max(1);
+        let bucket_secs = (span / 400).max(10);
+
+        let map_row = |r: &Row<'_>| -> rusqlite::Result<MetricPoint> {
             Ok(MetricPoint {
                 timestamp: r.get(0)?,
                 cpu_percent: r.get(1)?,
@@ -88,8 +87,23 @@ impl Db {
                 net_total_tx_mb: 0.0,
                 net_interfaces: Vec::new(),
             })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+
+        if bucket_secs <= 10 {
+            let mut stmt = conn.prepare(
+                "SELECT timestamp, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, disk_percent, disk_used_gb, disk_total_gb, load_1m, load_5m, load_15m
+                 FROM metrics_history WHERE timestamp >= ?1 ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map([since_ts], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT MAX(timestamp), AVG(cpu_percent), AVG(ram_percent), CAST(AVG(ram_used_mb) AS INTEGER), MAX(ram_total_mb), AVG(disk_percent), AVG(disk_used_gb), MAX(disk_total_gb), AVG(load_1m), AVG(load_5m), AVG(load_15m)
+                 FROM metrics_history WHERE timestamp >= ?1 GROUP BY (timestamp / ?2) ORDER BY MIN(timestamp) ASC",
+            )?;
+            let rows = stmt.query_map(params![since_ts, bucket_secs], map_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
     }
 
     // --- Users & Sessions ---

@@ -328,10 +328,26 @@ pub fn fetch_cloudflare_ips_live(nginx_conf_dir: &Path) -> BackendResult<Vec<Str
 }
 
 pub fn fs_read_log(path: &Path, filter: Option<&str>) -> BackendResult<String> {
+    use std::io::{Seek, SeekFrom};
     if !path.exists() {
         return Ok(String::new());
     }
-    let raw = fs::read_to_string(path)?;
+    const MAX_LOG_BYTES: u64 = 256 * 1024;
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut truncated = false;
+    if len > MAX_LOG_BYTES {
+        file.seek(SeekFrom::Start(len - MAX_LOG_BYTES))?;
+        truncated = true;
+    }
+    let mut buf = Vec::with_capacity(len.min(MAX_LOG_BYTES) as usize);
+    file.read_to_end(&mut buf)?;
+    let mut raw = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        if let Some(pos) = raw.find('\n') {
+            raw = raw[pos + 1..].to_string();
+        }
+    }
     if let Some(q) = filter {
         if !q.is_empty() {
             let q_lower = q.to_lowercase();
@@ -346,24 +362,28 @@ pub fn fs_read_log(path: &Path, filter: Option<&str>) -> BackendResult<String> {
 }
 
 #[cfg(unix)]
-fn resolve_unix_name(file: &str, target_id: u32) -> String {
+fn load_unix_id_map(file: &str) -> std::collections::HashMap<u32, String> {
+    let mut map = std::collections::HashMap::new();
     if let Ok(content) = fs::read_to_string(file) {
-        let id_str = target_id.to_string();
         for line in content.lines() {
             let mut parts = line.split(':');
-            if let (Some(name), Some(_), Some(id)) = (parts.next(), parts.next(), parts.next()) {
-                if id == id_str {
-                    return name.to_string();
+            if let (Some(name), Some(_), Some(id_str)) = (parts.next(), parts.next(), parts.next()) {
+                if let Ok(id) = id_str.parse::<u32>() {
+                    map.entry(id).or_insert_with(|| name.to_string());
                 }
             }
         }
     }
-    target_id.to_string()
+    map
 }
 
 pub fn fs_list_files(root: &Path, rel: &str) -> BackendResult<Vec<FileEntry>> {
     fs::create_dir_all(root)?;
     let target = safe_join_path(root, rel)?;
+    #[cfg(unix)]
+    let uid_map = load_unix_id_map("/etc/passwd");
+    #[cfg(unix)]
+    let gid_map = load_unix_id_map("/etc/group");
     let mut entries = Vec::new();
     for entry in fs::read_dir(&target)? {
         let entry = entry?;
@@ -386,8 +406,10 @@ pub fn fs_list_files(root: &Path, rel: &str) -> BackendResult<Vec<FileEntry>> {
         let (permissions, owner) = {
             use std::os::unix::fs::MetadataExt;
             let mode = meta.mode() & 0o7777;
-            let u = resolve_unix_name("/etc/passwd", meta.uid());
-            let g = resolve_unix_name("/etc/group", meta.gid());
+            let uid = meta.uid();
+            let gid = meta.gid();
+            let u = uid_map.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+            let g = gid_map.get(&gid).cloned().unwrap_or_else(|| gid.to_string());
             (format!("{:04o}", mode), format!("{}:{}", u, g))
         };
         #[cfg(not(unix))]
@@ -534,18 +556,14 @@ pub fn fs_compress_paths(
                     if ep.is_file() {
                         zip.start_file(name, options).map_err(|e| BackendError::Archive(e.to_string()))?;
                         let mut f = fs::File::open(ep)?;
-                        let mut buf = Vec::new();
-                        f.read_to_end(&mut buf)?;
-                        zip.write_all(&buf)?;
+                        std::io::copy(&mut f, &mut zip)?;
                     }
                 }
             } else if p.is_file() {
                 let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 zip.start_file(name, options).map_err(|e| BackendError::Archive(e.to_string()))?;
                 let mut f = fs::File::open(&p)?;
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf)?;
-                zip.write_all(&buf)?;
+                std::io::copy(&mut f, &mut zip)?;
             }
         }
         zip.finish().map_err(|e| BackendError::Archive(e.to_string()))?;

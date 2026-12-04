@@ -300,12 +300,18 @@ pub fn run_full_backup_with_progress(
         let mut has_db_dump = false;
         if config.include_databases {
             if let Some(ref name) = db_name {
-                let dump_out = Command::new("mysqldump")
-                    .args(["-u", "root", "--single-transaction", "--routines", "--triggers", name])
-                    .output()?;
-                if dump_out.status.success() && !dump_out.stdout.is_empty() {
-                    fs::write(site_dir.join("database.sql"), &dump_out.stdout)?;
-                    has_db_dump = true;
+                let dump_path = site_dir.join("database.sql");
+                if let Ok(dump_file) = fs::File::create(&dump_path) {
+                    let dump_status = Command::new("mysqldump")
+                        .args(["-u", "root", "--single-transaction", "--routines", "--triggers", name])
+                        .stdout(Stdio::from(dump_file))
+                        .stderr(Stdio::null())
+                        .status()?;
+                    if dump_status.success() && fs::metadata(&dump_path).map(|m| m.len() > 0).unwrap_or(false) {
+                        has_db_dump = true;
+                    } else {
+                        let _ = fs::remove_file(&dump_path);
+                    }
                 }
             }
         }
@@ -657,17 +663,13 @@ pub fn restore_backup_snapshot(
                 let fallback_pw = format!("Nvr!{}", uuid::Uuid::new_v4().simple());
                 let db_pass = entry.db_pass.as_deref().unwrap_or(&fallback_pw);
                 backend.create_db_and_user(db_name, entry.db_user.as_deref(), Some(db_pass))?;
-                let sql_bytes = fs::read(&sql_file)?;
-                let mut child = Command::new("mysql")
+                let in_file = fs::File::open(&sql_file)?;
+                let out = Command::new("mysql")
                     .args(["-u", "root", db_name])
-                    .stdin(Stdio::piped())
+                    .stdin(Stdio::from(in_file))
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .spawn()?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(&sql_bytes)?;
-                }
-                let out = child.wait_with_output()?;
+                    .output()?;
                 if !out.status.success() {
                     return Err(BackendError::CommandFailed(format!(
                         "Database import failed for {}: {}",

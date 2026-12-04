@@ -179,7 +179,12 @@ pub async fn login(
         return Err(err(StatusCode::FORBIDDEN, "Account is disabled"));
     }
 
-    if !verify_password(&req.password, &hash) {
+    let pw_input = req.password.clone();
+    let hash_clone = hash.clone();
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&pw_input, &hash_clone))
+        .await
+        .unwrap_or(false);
+    if !pw_ok {
         state.login_limiter.record_failure(&client_ip, &req.username);
         let _ = state.db.log_event(
             Some(&user.id),

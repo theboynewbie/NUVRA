@@ -640,9 +640,11 @@ pub async fn export_database(
         .unwrap_or(db_id);
     let filename = format!("backup-{}-{}.sql", db_name, Utc::now().format("%Y%m%d%H%M%S"));
     let dest = std::path::PathBuf::from(&site.root_dir).join(&filename);
-    let sql_dump = state
-        .backend
-        .export_db(&db_name, &dest)
+    let backend = state.backend.clone();
+    let db_name_bg = db_name.clone();
+    let sql_dump = tokio::task::spawn_blocking(move || backend.export_db(&db_name_bg, &dest))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.export", &db_name, &format!("Exported {} on {}", filename, site.domain), &auth.ip);
     Ok(Json(json!({ "file": filename, "sql": sql_dump })))
@@ -1080,18 +1082,56 @@ pub async fn upload_file(
     Query(q): Query<FilePathQuery>,
     mut multipart: Multipart,
 ) -> ApiResult<Value> {
+    use tokio::io::AsyncWriteExt;
+
     let site = load_site_checked(&state, &auth, &id)?;
     let dir = q.path.unwrap_or_default();
+    let max_bytes: u64 = std::env::var("NUVRA_MAX_UPLOAD_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(512)
+        * 1024
+        * 1024;
+
+    let root = std::path::PathBuf::from(&site.root_dir);
     let mut uploaded = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))? {
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))? {
         if let Some(filename) = field.file_name().map(|s| s.to_string()) {
-            let data = field.bytes().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
             let rel = if dir.trim_matches('/').is_empty() {
                 filename.clone()
             } else {
                 format!("{}/{}", dir.trim_matches('/'), filename)
             };
-            state.backend.write_file(&site, &rel, &data).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let dest = nuvra_core::validation::safe_join_path(&root, &rel)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+            let mut out_file = tokio::fs::File::create(&dest)
+                .await
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut written: u64 = 0;
+            while let Some(chunk) = field.chunk().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))? {
+                written += chunk.len() as u64;
+                if written > max_bytes {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return Err(err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!("Upload exceeds maximum allowed size ({} MB)", max_bytes / (1024 * 1024)),
+                    ));
+                }
+                out_file
+                    .write_all(&chunk)
+                    .await
+                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+            out_file
+                .flush()
+                .await
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             uploaded.push(rel);
         }
     }
@@ -1160,19 +1200,36 @@ pub async fn download_file(
         return Err(err(StatusCode::UNAUTHORIZED, "Invalid or expired download authorization"));
     }
 
-    let content = state.backend.read_file_bytes(&site, &rel).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let target_path = nuvra_core::validation::safe_join_path(std::path::Path::new(&site.root_dir), &rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let file = tokio::fs::File::open(&target_path)
+        .await
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
     let raw_name = rel.split('/').last().unwrap_or("download.bin");
     let filename: String = raw_name
         .chars()
         .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != '/')
         .collect();
     let filename = if filename.is_empty() { "download.bin".to_string() } else { filename };
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((buf, f)))
+            }
+            Err(e) => Err(e),
+        }
+    });
+    let body = axum::body::Body::from_stream(stream);
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", filename)),
         ],
-        content,
+        body,
     ))
 }
 
@@ -1272,7 +1329,14 @@ pub async fn compress_files(
     Json(req): Json<CompressReq>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.compress_paths(&site, &req.paths, &req.dest, req.format.as_deref().unwrap_or("zip"))
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let paths = req.paths.clone();
+    let dest = req.dest.clone();
+    let fmt = req.format.unwrap_or_else(|| "zip".to_string());
+    tokio::task::spawn_blocking(move || backend.compress_paths(&site_bg, &paths, &dest, &fmt))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.compress", &req.dest, &site.domain, &auth.ip);
     Ok(Json(json!({ "compressed": true })))
@@ -1291,7 +1355,13 @@ pub async fn extract_file(
     Json(req): Json<ExtractReq>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.extract_archive(&site, &req.archive, &req.dest)
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let archive = req.archive.clone();
+    let dest = req.dest.clone();
+    tokio::task::spawn_blocking(move || backend.extract_archive(&site_bg, &archive, &dest))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.extract", &req.archive, &site.domain, &auth.ip);
     Ok(Json(json!({ "extracted": true })))
@@ -1444,8 +1514,15 @@ pub async fn get_logs(
     Query(q): Query<LogsQuery>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    let log_type = q.log_type.as_deref().unwrap_or("nginx_access");
-    let content = state.backend.read_site_log(&site, log_type, q.q.as_deref())
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let log_type = q.log_type.unwrap_or_else(|| "nginx_access".to_string());
+    let log_type_bg = log_type.clone();
+    let filter_bg = q.q.clone();
+    let backend = state.backend.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        backend.read_site_log(&site, &log_type_bg, filter_bg.as_deref())
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "log_type": log_type, "content": content })))
 }
