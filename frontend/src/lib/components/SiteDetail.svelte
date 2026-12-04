@@ -119,7 +119,7 @@
 
   // Context menu & clipboard
   let contextMenu = $state<{ x: number; y: number; item: any | null } | null>(null);
-  let fileClipboard = $state<{ mode: 'copy' | 'cut'; item: any } | null>(null);
+  let fileClipboard = $state<{ mode: 'copy' | 'cut'; items: any[] } | null>(null);
 
   // Modals: Rename, Chmod, Delete
   let renameModal = $state<{ item: any; newName: string } | null>(null);
@@ -561,58 +561,83 @@
   }
 
   function copyItem(item: any) {
-    fileClipboard = { mode: 'copy', item };
+    fileClipboard = { mode: 'copy', items: [item] };
     contextMenu = null;
     onNotify(`Copied "${item.name}" to clipboard`);
   }
 
   function cutItem(item: any) {
-    fileClipboard = { mode: 'cut', item };
+    fileClipboard = { mode: 'cut', items: [item] };
     contextMenu = null;
     onNotify(`Cut "${item.name}" to clipboard`);
   }
 
-  async function pasteItem() {
-    if (!fileClipboard) return;
-    const { mode, item } = fileClipboard;
+  function copySelected() {
+    const items = fileEntries.filter((e) => selectedPaths.includes(e.path));
+    if (items.length === 0) return;
+    fileClipboard = { mode: 'copy', items };
     contextMenu = null;
-    const baseName = item.name;
-    let targetPath = currentDir ? `${currentDir}/${baseName}` : baseName;
+    onNotify(items.length === 1 ? `Copied "${items[0].name}" to clipboard` : `Copied ${items.length} items to clipboard`);
+  }
 
-    if (mode === 'copy') {
-      if (targetPath === item.path || fileEntries.some((e) => e.path === targetPath)) {
-        const dot = baseName.lastIndexOf('.');
-        const copyName = !item.is_dir && dot > 0
-          ? `${baseName.slice(0, dot)}_copy${baseName.slice(dot)}`
-          : `${baseName}_copy`;
-        targetPath = currentDir ? `${currentDir}/${copyName}` : copyName;
+  function cutSelected() {
+    const items = fileEntries.filter((e) => selectedPaths.includes(e.path));
+    if (items.length === 0) return;
+    fileClipboard = { mode: 'cut', items };
+    contextMenu = null;
+    onNotify(items.length === 1 ? `Cut "${items[0].name}" to clipboard` : `Cut ${items.length} items to clipboard`);
+  }
+
+  async function pasteItem() {
+    if (!fileClipboard || fileClipboard.items.length === 0) return;
+    const { mode, items } = fileClipboard;
+    contextMenu = null;
+    let processed = 0;
+
+    try {
+      for (const item of items) {
+        const baseName = item.name;
+        let targetPath = currentDir ? `${currentDir}/${baseName}` : baseName;
+
+        if (mode === 'copy') {
+          if (targetPath === item.path || fileEntries.some((e) => e.path === targetPath)) {
+            const dot = baseName.lastIndexOf('.');
+            const copyName = !item.is_dir && dot > 0
+              ? `${baseName.slice(0, dot)}_copy${baseName.slice(dot)}`
+              : `${baseName}_copy`;
+            targetPath = currentDir ? `${currentDir}/${copyName}` : copyName;
+          }
+          await api(`/sites/${site.id}/files/copy`, {
+            method: 'POST',
+            body: JSON.stringify({ from: item.path, to: targetPath }),
+          });
+          processed++;
+        } else {
+          if (targetPath === item.path) continue;
+          await api(`/sites/${site.id}/files/rename`, {
+            method: 'POST',
+            body: JSON.stringify({ from: item.path, to: targetPath }),
+          });
+          processed++;
+        }
       }
-      try {
-        await api(`/sites/${site.id}/files/copy`, {
-          method: 'POST',
-          body: JSON.stringify({ from: item.path, to: targetPath }),
-        });
-        await refreshFiles();
-        onNotify(`Pasted copy as "${targetPath.split('/').pop()}"`);
-      } catch (e: any) {
-        onNotify(e.message, true);
-      }
-    } else {
-      if (targetPath === item.path) {
-        onNotify('Item is already in this folder');
-        return;
-      }
-      try {
-        await api(`/sites/${site.id}/files/rename`, {
-          method: 'POST',
-          body: JSON.stringify({ from: item.path, to: targetPath }),
-        });
+
+      if (mode === 'cut') {
+        if (processed === 0) {
+          onNotify('Item(s) already in this folder');
+          return;
+        }
         fileClipboard = null;
-        await refreshFiles();
-        onNotify(`Moved "${baseName}"`);
-      } catch (e: any) {
-        onNotify(e.message, true);
       }
+
+      await refreshFiles();
+      onNotify(
+        mode === 'copy'
+          ? `Pasted ${processed} copied item(s)`
+          : `Moved ${processed} item(s)`
+      );
+    } catch (e: any) {
+      onNotify(e.message, true);
     }
   }
 
@@ -802,12 +827,14 @@
       return;
     }
     const selected = fileEntries.find((f) => f.path === selectedFilePath);
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selected) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && (selectedPaths.length > 0 || selected)) {
       e.preventDefault();
-      copyItem(selected);
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x' && selected) {
+      if (selectedPaths.length > 0) copySelected();
+      else if (selected) copyItem(selected);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x' && (selectedPaths.length > 0 || selected)) {
       e.preventDefault();
-      cutItem(selected);
+      if (selectedPaths.length > 0) cutSelected();
+      else if (selected) cutItem(selected);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && fileClipboard) {
       e.preventDefault();
       pasteItem();
@@ -1499,6 +1526,20 @@
                   <span>{selectedPaths.length} selected</span>
                   <button
                     type="button"
+                    onclick={copySelected}
+                    class="rounded-md border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 dark:hover:bg-slate-600"
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    onclick={cutSelected}
+                    class="rounded-md border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100 dark:hover:bg-slate-600"
+                  >
+                    Cut
+                  </button>
+                  <button
+                    type="button"
                     onclick={compressSelected}
                     class="rounded-md bg-teal-700 px-2 py-0.5 font-semibold text-white hover:bg-teal-800"
                   >
@@ -1523,7 +1564,7 @@
               {/if}
               {#if fileClipboard}
                 <div class="flex items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50/80 px-2.5 py-1 text-xs font-medium text-teal-800 dark:border-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
-                  <span>{fileClipboard.mode === 'cut' ? 'Cut' : 'Copy'}: {fileClipboard.item.name}</span>
+                  <span>{fileClipboard.mode === 'cut' ? 'Cut' : 'Copy'}: {fileClipboard.items.length === 1 ? fileClipboard.items[0].name : `${fileClipboard.items.length} items`}</span>
                   <button
                     type="button"
                     onclick={pasteItem}
@@ -1602,7 +1643,7 @@
                         selectedFilePath === item.path || isChecked
                           ? 'bg-teal-50/80 dark:bg-teal-950/40'
                           : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/30'
-                      } ${fileClipboard?.mode === 'cut' && fileClipboard.item.path === item.path ? 'opacity-50' : ''}`}
+                      } ${fileClipboard?.mode === 'cut' && fileClipboard.items.some((c) => c.path === item.path) ? 'opacity-50' : ''}`}
                     >
                       <td class="w-10 px-4 py-2.5" onclick={(e) => e.stopPropagation()}>
                         <input
