@@ -81,34 +81,43 @@ impl LinuxSystemBackend {
         // On-demand install if a site requests an uninstalled PHP 8.x version
         if matches!(preferred, "8.2" | "8.3" | "8.4" | "8.5" | "8.6") {
             let fpm = format!("php{}-fpm", preferred);
-            let mysql = format!("php{}-mysql", preferred);
-            let curl = format!("php{}-curl", preferred);
-            let gd = format!("php{}-gd", preferred);
-            let mb = format!("php{}-mbstring", preferred);
-            let xml = format!("php{}-xml", preferred);
-            let zip = format!("php{}-zip", preferred);
-            let intl = format!("php{}-intl", preferred);
-            let bc = format!("php{}-bcmath", preferred);
-            let _ = Command::new("apt-get")
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .args([
-                    "install",
-                    "-y",
-                    "--no-install-recommends",
-                    fpm.as_str(),
-                    mysql.as_str(),
-                    curl.as_str(),
-                    gd.as_str(),
-                    mb.as_str(),
-                    xml.as_str(),
-                    zip.as_str(),
-                    intl.as_str(),
-                    bc.as_str(),
-                ])
-                .status();
-            let _ = Self::run_cmd("systemctl", &["enable", "--now", &fpm]);
-            if Path::new(&preferred_dir).exists() {
-                return preferred.to_string();
+            let pkg_available = Command::new("apt-cache")
+                .args(["show", fpm.as_str()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if pkg_available {
+                let mysql = format!("php{}-mysql", preferred);
+                let curl = format!("php{}-curl", preferred);
+                let gd = format!("php{}-gd", preferred);
+                let mb = format!("php{}-mbstring", preferred);
+                let xml = format!("php{}-xml", preferred);
+                let zip = format!("php{}-zip", preferred);
+                let intl = format!("php{}-intl", preferred);
+                let bc = format!("php{}-bcmath", preferred);
+                let _ = Command::new("apt-get")
+                    .env("DEBIAN_FRONTEND", "noninteractive")
+                    .args([
+                        "install",
+                        "-y",
+                        "--no-install-recommends",
+                        fpm.as_str(),
+                        mysql.as_str(),
+                        curl.as_str(),
+                        gd.as_str(),
+                        mb.as_str(),
+                        xml.as_str(),
+                        zip.as_str(),
+                        intl.as_str(),
+                        bc.as_str(),
+                    ])
+                    .status();
+                let _ = Self::run_cmd("systemctl", &["enable", "--now", &fpm]);
+                if Path::new(&preferred_dir).exists() {
+                    return preferred.to_string();
+                }
             }
         }
         for ver in ["8.6", "8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
@@ -365,7 +374,16 @@ impl SystemBackend for LinuxSystemBackend {
             fs::write(path, pool)?;
             let svc = format!("php{}-fpm", ver);
             let sock = format!("/run/php/php{}-fpm-{}.sock", ver, site.site_user);
-            if Self::run_cmd("systemctl", &["reload", &svc]).is_err() || !Path::new(&sock).exists() {
+            let reload_ok = Self::run_cmd("systemctl", &["reload", &svc]).is_ok();
+            if reload_ok {
+                for _ in 0..15 {
+                    if Path::new(&sock).exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            if !reload_ok || !Path::new(&sock).exists() {
                 Self::run_cmd("systemctl", &["restart", &svc])?;
             }
         }

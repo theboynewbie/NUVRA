@@ -256,6 +256,7 @@ pub async fn create_site(
             Some(&ssh_pw),
         );
     } else {
+        set_job_progress(job_id.as_deref(), 80, "Saving site configuration...");
         if let Err(e) = state.db.insert_site(&site) {
             let _ = state.backend.delete_site_filesystem(&site);
             return Err(err(StatusCode::CONFLICT, e.to_string()));
