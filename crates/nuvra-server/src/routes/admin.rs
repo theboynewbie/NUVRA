@@ -103,7 +103,7 @@ pub async fn update_user(
         )
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let pw_changed = req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some();
-    if pw_changed || req.active == Some(false) {
+    if pw_changed || !req.active {
         let _ = state.db.delete_user_sessions(&id);
     }
     let _ = state.db.log_event(
