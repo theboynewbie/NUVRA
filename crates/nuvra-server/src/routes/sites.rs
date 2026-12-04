@@ -436,12 +436,12 @@ pub async fn update_settings(
     if req.app_port.is_some() {
         site.app_port = req.app_port;
     }
-    if let Some(ref p_url) = req.proxy_url {
+    if let Some(p_url) = req.proxy_url {
         if !p_url.trim().is_empty() {
-            nuvra_core::validation::validate_proxy_url(p_url)
+            nuvra_core::validation::validate_proxy_url(&p_url)
                 .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
         }
-        site.proxy_url = req.proxy_url;
+        site.proxy_url = Some(p_url);
     }
     if req.runtime_version.is_some() {
         site.runtime_version = req.runtime_version;
@@ -1049,14 +1049,62 @@ pub async fn upload_file(
     Ok(Json(json!({ "uploaded": uploaded })))
 }
 
-pub async fn download_file(
+#[derive(Deserialize)]
+pub struct DownloadTicketReq {
+    pub path: String,
+}
+
+pub async fn create_download_ticket(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    Query(q): Query<FilePathQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+    Json(req): Json<DownloadTicketReq>,
+) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
+    let ticket = state.download_tickets.issue(&site.id, &req.path);
+    Ok(Json(json!({ "ticket": ticket })))
+}
+
+#[derive(Deserialize)]
+pub struct DownloadFileQuery {
+    pub path: Option<String>,
+    pub ticket: Option<String>,
+}
+
+pub async fn download_file(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<DownloadFileQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     let rel = q.path.unwrap_or_default();
+    let site = state
+        .db
+        .get_site(&id)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "Site not found"))?;
+
+    let authorized = if let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    {
+        match state.db.get_session_user(token).ok().flatten() {
+            Some(u) if u.active => match u.role {
+                UserRole::Admin | UserRole::SiteManager => true,
+                UserRole::User => u.assigned_sites.iter().any(|s| s == &site.id),
+            },
+            _ => false,
+        }
+    } else if let Some(ref ticket) = q.ticket {
+        state.download_tickets.consume(ticket, &site.id, &rel)
+    } else {
+        false
+    };
+
+    if !authorized {
+        return Err(err(StatusCode::UNAUTHORIZED, "Invalid or expired download authorization"));
+    }
+
     let content = state.backend.read_file_bytes(&site, &rel).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let filename = rel.split('/').last().unwrap_or("download.bin").to_string();
     Ok((

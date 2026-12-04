@@ -6,7 +6,7 @@ mod state;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, State},
-    http::{header, Request, Response, StatusCode},
+    http::{header, HeaderValue, Method, Request, Response, StatusCode},
     middleware::{self, Next},
     routing::{any, delete, get, post, put},
     Router,
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sysinfo::{Disks, Networks, System};
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::info;
 
 use crate::routes::{admin, auth as auth_routes, dashboard, phpmyadmin, sites};
@@ -96,6 +96,7 @@ async fn main() {
         data_dir,
         server_settings: Arc::new(tokio::sync::RwLock::new(cached_settings)),
         login_limiter: Arc::new(auth::LoginRateLimiter::new()),
+        download_tickets: Arc::new(auth::DownloadTicketStore::new()),
     };
 
     // Periodic data retention cleanup (expired sessions, metrics > 30d, audit events > 180d)
@@ -120,7 +121,7 @@ async fn main() {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             let cfg = sched_state
                 .db
-                .get_kv::<nuvra_core::models::BackupConfig>("backup_config")
+                .get_backup_config()
                 .unwrap_or_default();
             if !cfg.enabled {
                 continue;
@@ -202,6 +203,7 @@ async fn main() {
         .route("/sites/:id/files/mkdir", post(sites::mkdir_file))
         .route("/sites/:id/files/upload", post(sites::upload_file).layer(DefaultBodyLimit::disable()))
         .route("/sites/:id/files/download", get(sites::download_file))
+        .route("/sites/:id/files/download-ticket", post(sites::create_download_ticket))
         .route("/sites/:id/files/rename", post(sites::rename_file))
         .route("/sites/:id/files/copy", post(sites::copy_file))
         .route("/sites/:id/files/chmod", post(sites::chmod_file))
@@ -239,6 +241,37 @@ async fn main() {
         .route("/admin/cloud/cloudflare/sync", post(admin::sync_cloudflare))
         .route("/admin/cloud/snapshot", post(admin::trigger_cloud_snapshot));
 
+    let allowed_origins_env: Vec<String> = std::env::var("NUVRA_ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, req_parts| {
+            let origin_str = match origin.to_str() {
+                Ok(s) => s.to_ascii_lowercase(),
+                Err(_) => return false,
+            };
+            if allowed_origins_env.iter().any(|o| o == &origin_str) {
+                return true;
+            }
+            let origin_host = origin_str
+                .strip_prefix("https://")
+                .or_else(|| origin_str.strip_prefix("http://"))
+                .and_then(|s| s.split('/').next())
+                .unwrap_or("");
+            let req_host = req_parts
+                .headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            !origin_host.is_empty() && origin_host == req_host
+        }));
+
     let app = Router::new()
         .nest("/api", api)
         .route("/phpmyadmin", any(phpmyadmin::proxy_phpmyadmin))
@@ -247,7 +280,7 @@ async fn main() {
         .fallback(embed::static_handler)
         .layer(middleware::from_fn_with_state(app_state.clone(), panel_basic_auth_mw))
         .layer(middleware::from_fn(security_headers_mw))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(app_state);
 
     let port = std::env::var("NUVRA_PORT").unwrap_or_else(|_| "8443".to_string());
@@ -275,25 +308,25 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response<Body> {
     let headers = res.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
+        HeaderValue::from_static("nosniff"),
     );
     headers.insert(
         header::HeaderName::from_static("referrer-policy"),
-        header::HeaderValue::from_static("strict-origin-when-cross-origin"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     if path.starts_with("/phpmyadmin") {
         headers.insert(
             header::X_FRAME_OPTIONS,
-            header::HeaderValue::from_static("SAMEORIGIN"),
+            HeaderValue::from_static("SAMEORIGIN"),
         );
     } else {
         headers.insert(
             header::X_FRAME_OPTIONS,
-            header::HeaderValue::from_static("DENY"),
+            HeaderValue::from_static("DENY"),
         );
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
-            header::HeaderValue::from_static(
+            HeaderValue::from_static(
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
             ),
         );
@@ -301,7 +334,7 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response<Body> {
     if is_https {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
-            header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
     }
     res

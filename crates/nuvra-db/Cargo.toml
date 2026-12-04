@@ -13,3 +13,5 @@ uuid.workspace = true
 thiserror.workspace = true
 argon2.workspace = true
 rand.workspace = true
+aes-gcm = "0.10"
+data-encoding = "2.6"

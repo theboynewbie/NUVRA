@@ -1,4 +1,4 @@
-use crate::auth::LoginRateLimiter;
+use crate::auth::{DownloadTicketStore, LoginRateLimiter};
 use nuvra_core::models::{MetricPoint, ServerSettings};
 use nuvra_core::SystemBackend;
 use nuvra_db::Db;
@@ -13,4 +13,5 @@ pub struct AppState {
     pub data_dir: std::path::PathBuf,
     pub server_settings: Arc<RwLock<ServerSettings>>,
     pub login_limiter: Arc<LoginRateLimiter>,
+    pub download_tickets: Arc<DownloadTicketStore>,
 }

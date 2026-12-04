@@ -34,7 +34,16 @@ NUVRA_BIN_TMP=""
 
 if ! command -v wp &>/dev/null; then
   (
-    curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp
+    wpcli_tmp="$(mktemp -d)"
+    if curl -fsSL -o "${wpcli_tmp}/wp-cli.phar" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && \
+       curl -fsSL -o "${wpcli_tmp}/wp-cli.phar.sha512" https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar.sha512; then
+      if (cd "$wpcli_tmp" && echo "$(cat wp-cli.phar.sha512)  wp-cli.phar" | sha512sum -c - >/dev/null 2>&1); then
+        install -m 0755 "${wpcli_tmp}/wp-cli.phar" /usr/local/bin/wp
+      else
+        echo "WARNING: WP-CLI checksum verification failed; skipping install."
+      fi
+    fi
+    rm -rf "$wpcli_tmp"
   ) &
   dl_pids+=($!)
 fi
@@ -43,10 +52,16 @@ if [[ ! -f "${PMA_DIR}/index.php" ]]; then
   (
     echo "Downloading phpMyAdmin in background..."
     pma_tmp="$(mktemp -d)"
-    if curl -fsSL -o "${pma_tmp}/pma.tar.gz" "https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-english.tar.gz"; then
-      rm -rf "$PMA_DIR"
-      mkdir -p "$PMA_DIR"
-      tar -xzf "${pma_tmp}/pma.tar.gz" -C "$PMA_DIR" --strip-components=1
+    if curl -fsSL -o "${pma_tmp}/pma.tar.gz" "https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-english.tar.gz" && \
+       curl -fsSL -o "${pma_tmp}/pma.tar.gz.sha256" "https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-english.tar.gz.sha256"; then
+      expected_sha="$(awk '{print $1}' "${pma_tmp}/pma.tar.gz.sha256")"
+      if [[ -n "$expected_sha" ]] && echo "${expected_sha}  ${pma_tmp}/pma.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+        rm -rf "$PMA_DIR"
+        mkdir -p "$PMA_DIR"
+        tar -xzf "${pma_tmp}/pma.tar.gz" -C "$PMA_DIR" --strip-components=1
+      else
+        echo "WARNING: phpMyAdmin checksum verification failed; skipping install."
+      fi
     fi
     rm -rf "$pma_tmp"
   ) &

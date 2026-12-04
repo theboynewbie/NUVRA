@@ -27,6 +27,7 @@ jobs:
         working-directory: frontend
         run: |
           npm install --no-audit --no-fund
+          npm audit --omit=dev --audit-level=high
           npm run build
 
       - name: Setup Rust toolchain
@@ -34,6 +35,12 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Security audit (Rust)
+        uses: rustsec/audit-check@v2
+        continue-on-error: true
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run workspace tests
         run: cargo test --workspace

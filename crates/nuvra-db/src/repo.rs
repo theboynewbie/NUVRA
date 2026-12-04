@@ -488,13 +488,17 @@ impl Db {
 
     pub fn get_master_credentials(&self) -> DbResult<(String, u16, String, String)> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT host, port, master_user, master_password FROM db_servers WHERE is_local=1 LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u16, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound("No local DB server configured".into()))
+        let row = conn
+            .query_row(
+                "SELECT host, port, master_user, master_password FROM db_servers WHERE is_local=1 LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u16, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound("No local DB server configured".into()))?;
+        drop(conn);
+        let plain_pw = self.crypto.decrypt(&row.3)?;
+        Ok((row.0, row.1, row.2, plain_pw))
     }
 
     pub fn add_db_server(
@@ -508,11 +512,12 @@ impl Db {
     ) -> DbResult<DbServer> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        let enc_pw = self.crypto.encrypt(master_password)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO db_servers (id, name, engine, host, port, master_user, master_password, is_local, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-            params![id, name, engine, host, port as i64, master_user, master_password, now],
+            params![id, name, engine, host, port as i64, master_user, enc_pw, now],
         )?;
         Ok(DbServer {
             id,
@@ -534,22 +539,26 @@ impl Db {
 
     pub fn get_db_server_credentials(&self, id: &str) -> DbResult<(String, String, u16, String, String, bool)> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT name, host, port, master_user, master_password, is_local FROM db_servers WHERE id=?1",
-            [id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get::<_, i64>(2)? as u16,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get::<_, i64>(5)? != 0,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound("Database server not found".into()))
+        let row = conn
+            .query_row(
+                "SELECT name, host, port, master_user, master_password, is_local FROM db_servers WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u16,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound("Database server not found".into()))?;
+        drop(conn);
+        let plain_pw = self.crypto.decrypt(&row.4)?;
+        Ok((row.0, row.1, row.2, row.3, plain_pw, row.5))
     }
 
     pub fn list_site_databases(&self, site_id: &str) -> DbResult<Vec<Database>> {
@@ -999,6 +1008,22 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM firewall_rules WHERE id=?1", [id])?;
         Ok(())
+    }
+
+    pub fn get_backup_config(&self) -> DbResult<BackupConfig> {
+        let mut cfg: BackupConfig = self.get_kv("backup_config")?;
+        cfg.ftp_password = self.crypto.decrypt(&cfg.ftp_password)?;
+        cfg.gdrive_client_secret = self.crypto.decrypt(&cfg.gdrive_client_secret)?;
+        cfg.gdrive_token_json = self.crypto.decrypt(&cfg.gdrive_token_json)?;
+        Ok(cfg)
+    }
+
+    pub fn set_backup_config(&self, cfg: &BackupConfig) -> DbResult<()> {
+        let mut enc = cfg.clone();
+        enc.ftp_password = self.crypto.encrypt(&cfg.ftp_password)?;
+        enc.gdrive_client_secret = self.crypto.encrypt(&cfg.gdrive_client_secret)?;
+        enc.gdrive_token_json = self.crypto.encrypt(&cfg.gdrive_token_json)?;
+        self.set_kv("backup_config", &enc)
     }
 
     // --- Backup Runs ---

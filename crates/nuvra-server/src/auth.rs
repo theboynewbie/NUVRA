@@ -179,6 +179,51 @@ impl LoginRateLimiter {
     }
 }
 
+struct DownloadTicket {
+    site_id: String,
+    rel_path: String,
+    expires_at: Instant,
+}
+
+pub struct DownloadTicketStore {
+    tickets: Mutex<HashMap<String, DownloadTicket>>,
+}
+
+impl DownloadTicketStore {
+    pub fn new() -> Self {
+        Self {
+            tickets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn issue(&self, site_id: &str, rel_path: &str) -> String {
+        let now = Instant::now();
+        let mut map = self.tickets.lock().unwrap();
+        map.retain(|_, v| v.expires_at > now);
+        let ticket = format!("dl_{}", uuid::Uuid::new_v4().simple());
+        map.insert(
+            ticket.clone(),
+            DownloadTicket {
+                site_id: site_id.to_string(),
+                rel_path: rel_path.to_string(),
+                expires_at: now + Duration::from_secs(60),
+            },
+        );
+        ticket
+    }
+
+    pub fn consume(&self, ticket: &str, site_id: &str, rel_path: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.tickets.lock().unwrap();
+        map.retain(|_, v| v.expires_at > now);
+        if let Some(entry) = map.remove(ticket) {
+            entry.expires_at > now && entry.site_id == site_id && entry.rel_path == rel_path
+        } else {
+            false
+        }
+    }
+}
+
 pub struct AuthUser {
     pub user: PanelUser,
     pub token: String,
@@ -193,22 +238,12 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let mut token = parts
+        let token = parts
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .map(|s| s.to_string());
-
-        if token.is_none() {
-            if let Some(q) = parts.uri.query() {
-                for pair in q.split('&') {
-                    if let Some(t) = pair.strip_prefix("token=") {
-                        token = Some(t.to_string());
-                    }
-                }
-            }
-        }
 
         let token = token.ok_or_else(|| {
             (
@@ -262,5 +297,84 @@ pub fn can_access_site(auth: &AuthUser, site_id: &str) -> bool {
     match auth.user.role {
         UserRole::Admin | UserRole::SiteManager => true,
         UserRole::User => auth.user.assigned_sites.iter().any(|s| s == site_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn make_auth(role: UserRole, assigned_sites: Vec<&str>) -> AuthUser {
+        AuthUser {
+            user: PanelUser {
+                id: "u1".into(),
+                username: "tester".into(),
+                email: "tester@example.com".into(),
+                first_name: "Test".into(),
+                last_name: "User".into(),
+                role,
+                assigned_sites: assigned_sites.into_iter().map(String::from).collect(),
+                timezone: "UTC".into(),
+                active: true,
+                totp_enabled: false,
+                created_at: String::new(),
+            },
+            token: "tok".into(),
+            ip: "127.0.0.1".into(),
+        }
+    }
+
+    #[test]
+    fn test_rbac_can_access_site() {
+        let admin = make_auth(UserRole::Admin, vec![]);
+        let mgr = make_auth(UserRole::SiteManager, vec![]);
+        let user = make_auth(UserRole::User, vec!["site-1"]);
+
+        assert!(can_access_site(&admin, "site-99"));
+        assert!(can_access_site(&mgr, "site-99"));
+        assert!(can_access_site(&user, "site-1"));
+        assert!(!can_access_site(&user, "site-2"));
+    }
+
+    #[test]
+    fn test_extract_client_ip_trusts_only_loopback_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.10, 10.0.0.1"));
+        assert_eq!(
+            extract_client_ip(&headers, IpAddr::from([127, 0, 0, 1])),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            extract_client_ip(&headers, IpAddr::from([198, 51, 100, 42])),
+            "198.51.100.42"
+        );
+    }
+
+    #[test]
+    fn test_login_rate_limiter_locks_and_resets() {
+        let limiter = LoginRateLimiter::new();
+        for _ in 0..4 {
+            assert!(limiter.check("1.2.3.4", "admin").is_ok());
+            limiter.record_failure("1.2.3.4", "admin");
+        }
+        assert!(limiter.check("1.2.3.4", "admin").is_ok());
+        limiter.record_failure("1.2.3.4", "admin");
+        assert!(limiter.check("1.2.3.4", "admin").is_err());
+
+        limiter.record_success("1.2.3.4", "admin");
+        assert!(limiter.check("1.2.3.4", "admin").is_ok());
+    }
+
+    #[test]
+    fn test_download_ticket_single_use_and_scoped() {
+        let store = DownloadTicketStore::new();
+        let t = store.issue("site-1", "wp-config.php");
+        assert!(!store.consume(&t, "site-2", "wp-config.php"));
+        assert!(!store.consume(&t, "site-1", "other.php"));
+        // Note: wrong attempts above should not match; valid attempt consumes once
+        let t2 = store.issue("site-1", "index.php");
+        assert!(store.consume(&t2, "site-1", "index.php"));
+        assert!(!store.consume(&t2, "site-1", "index.php"));
     }
 }

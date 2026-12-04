@@ -1,3 +1,4 @@
+pub mod crypto;
 pub mod repo;
 
 use argon2::{
@@ -5,6 +6,7 @@ use argon2::{
     Argon2,
 };
 use chrono::Utc;
+use crypto::SecretBox;
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -30,13 +32,17 @@ pub type DbResult<T> = Result<T, DbError>;
 #[derive(Clone)]
 pub struct Db {
     pub conn: Arc<Mutex<Connection>>,
+    pub crypto: Arc<SecretBox>,
 }
 
 impl Db {
     pub fn open(path: &Path) -> DbResult<Self> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let key_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let _ = std::fs::create_dir_all(key_dir);
+        let crypto = Arc::new(SecretBox::load_or_create(key_dir)?);
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -45,6 +51,7 @@ impl Db {
         )?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            crypto,
         };
         db.migrate()?;
         db.seed()?;
@@ -246,10 +253,11 @@ impl Db {
         let db_srv_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM db_servers", [], |r| r.get(0))?;
         if db_srv_count == 0 {
+            let enc_pw = self.crypto.encrypt("nuvra_master_secret")?;
             conn.execute(
                 "INSERT INTO db_servers (id, name, engine, host, port, master_user, master_password, is_local, created_at)
-                 VALUES (?1, 'Local MariaDB', 'MariaDB 11.4', '127.0.0.1', 3306, 'root', 'nuvra_master_secret', 1, ?2)",
-                params![Uuid::new_v4().to_string(), Utc::now().to_rfc3339()],
+                 VALUES (?1, 'Local MariaDB', 'MariaDB 11.4', '127.0.0.1', 3306, 'root', ?2, 1, ?3)",
+                params![Uuid::new_v4().to_string(), enc_pw, Utc::now().to_rfc3339()],
             )?;
         }
 

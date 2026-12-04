@@ -230,7 +230,7 @@ fn merge_redacted_backup_secrets(incoming: &mut BackupConfig, existing: &BackupC
 
 pub async fn get_backup_config(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupConfig> {
     require_admin(&auth)?;
-    let cfg = state.db.get_kv::<BackupConfig>("backup_config").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cfg = state.db.get_backup_config().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(redact_backup_config(cfg)))
 }
 
@@ -240,10 +240,10 @@ pub async fn update_backup_config(
     Json(mut cfg): Json<BackupConfig>,
 ) -> ApiResult<BackupConfig> {
     require_admin(&auth)?;
-    let existing = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let existing = state.db.get_backup_config().unwrap_or_default();
     merge_redacted_backup_secrets(&mut cfg, &existing);
     cfg.updated_at = Utc::now().to_rfc3339();
-    state.db.set_kv("backup_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.db.set_backup_config(&cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.config", "backup_config", "Updated backup configuration", &auth.ip);
     Ok(Json(redact_backup_config(cfg)))
 }
@@ -260,7 +260,7 @@ pub async fn test_backup_destination(
     Json(req): Json<TestBackupReq>,
 ) -> ApiResult<Value> {
     require_admin(&auth)?;
-    let existing = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let existing = state.db.get_backup_config().unwrap_or_default();
     let cfg = match req.config {
         Some(mut c) => {
             merge_redacted_backup_secrets(&mut c, &existing);
@@ -283,7 +283,7 @@ pub async fn list_backup_runs(State(state): State<AppState>, auth: AuthUser) -> 
 }
 
 pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, String> {
-    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let cfg = state.db.get_backup_config().unwrap_or_default();
     let mut sites = state.db.list_sites().map_err(|e| e.to_string())?;
     if !cfg.selected_domains.is_empty() {
         sites.retain(|s| {
@@ -406,7 +406,7 @@ pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> Ap
 
 pub async fn list_backup_snapshots(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<BackupSnapshotInfo>> {
     require_admin(&auth)?;
-    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let cfg = state.db.get_backup_config().unwrap_or_default();
     let backend = state.backend.clone();
     let list = tokio::task::spawn_blocking(move || backend.list_backup_snapshots(&cfg))
         .await
@@ -427,7 +427,7 @@ pub async fn inspect_backup_snapshot(
     Json(req): Json<InspectBackupReq>,
 ) -> ApiResult<BackupManifest> {
     require_admin(&auth)?;
-    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let cfg = state.db.get_backup_config().unwrap_or_default();
     let backend = state.backend.clone();
     let source = req.source.clone();
     let snapshot_name = req.snapshot_name.clone();
@@ -457,7 +457,7 @@ pub async fn restore_backup_snapshot(
     if is_backup_running() {
         return Err(err(StatusCode::CONFLICT, "A backup or restore job is already running"));
     }
-    let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let cfg = state.db.get_backup_config().unwrap_or_default();
     set_backup_progress(true, 20, &format!("Downloading & restoring {}...", req.snapshot_name), None);
 
     let bg_state = state.clone();
@@ -554,7 +554,7 @@ pub async fn gdrive_oauth_start(
     if req.client_id.trim().is_empty() || req.client_secret.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client ID and Client Secret are required"));
     }
-    let mut cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let mut cfg = state.db.get_backup_config().unwrap_or_default();
     cfg.gdrive_auth_mode = "oauth".to_string();
     cfg.gdrive_client_id = req.client_id.trim().to_string();
     let incoming_secret = req.client_secret.trim();
@@ -567,7 +567,7 @@ pub async fn gdrive_oauth_start(
     cfg.updated_at = Utc::now().to_rfc3339();
     state
         .db
-        .set_kv("backup_config", &cfg)
+        .set_backup_config(&cfg)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let state_token = Uuid::new_v4().simple().to_string();
@@ -615,7 +615,7 @@ pub async fn gdrive_oauth_callback(
         return Html("<html><body><h2>Invalid or expired OAuth state</h2></body></html>".into());
     };
 
-    let mut cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    let mut cfg = state.db.get_backup_config().unwrap_or_default();
     let cid = cfg.gdrive_client_id.clone();
     let csec = cfg.gdrive_client_secret.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -629,7 +629,7 @@ pub async fn gdrive_oauth_callback(
             cfg.gdrive_enabled = true;
             cfg.gdrive_auth_mode = "oauth".to_string();
             cfg.updated_at = Utc::now().to_rfc3339();
-            let _ = state.db.set_kv("backup_config", &cfg);
+            let _ = state.db.set_backup_config(&cfg);
             Html(
                 "<html><body style='font-family:sans-serif;padding:24px;text-align:center'>\
                  <h2>Google Drive Connected!</h2>\

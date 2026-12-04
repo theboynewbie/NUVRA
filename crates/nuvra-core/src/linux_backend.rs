@@ -42,8 +42,22 @@ impl LinuxSystemBackend {
         }
     }
 
+    fn resolve_trusted_bin(bin: &str) -> String {
+        if bin.starts_with('/') {
+            return bin.to_string();
+        }
+        for dir in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
+            let candidate = format!("{}/{}", dir, bin);
+            if Path::new(&candidate).exists() {
+                return candidate;
+            }
+        }
+        bin.to_string()
+    }
+
     fn run_cmd(bin: &str, args: &[&str]) -> BackendResult<String> {
-        let out = Command::new(bin).args(args).output()?;
+        let resolved = Self::resolve_trusted_bin(bin);
+        let out = Command::new(&resolved).args(args).output()?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         } else {
@@ -54,7 +68,8 @@ impl LinuxSystemBackend {
     }
 
     fn run_mysql_sql(sql: &str) -> BackendResult<String> {
-        let mut child = Command::new("mysql")
+        let mysql_bin = Self::resolve_trusted_bin("mysql");
+        let mut child = Command::new(&mysql_bin)
             .args(["-u", "root"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

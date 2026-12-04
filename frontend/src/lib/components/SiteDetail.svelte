@@ -485,6 +485,24 @@
     }
   }
 
+  async function downloadItem(path: string) {
+    contextMenu = null;
+    try {
+      const res = await api(`/sites/${site.id}/files/download-ticket`, {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      });
+      const a = document.createElement('a');
+      a.href = `/api/sites/${site.id}/files/download?path=${encodeURIComponent(path)}&ticket=${encodeURIComponent(res.ticket)}`;
+      a.download = path.split('/').pop() || 'download';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
   async function saveEditingFile() {
     if (!editingFile) return;
     try {
@@ -1736,13 +1754,13 @@
             <button type="button" onclick={() => openFile(ctx.path)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">
               <span>Edit File</span>
             </button>
-            <a
-              href={`/api/sites/${site.id}/files/download?path=${encodeURIComponent(ctx.path)}&token=${getToken()}`}
-              onclick={() => (contextMenu = null)}
+            <button
+              type="button"
+              onclick={() => downloadItem(ctx.path)}
               class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <span>Download</span>
-            </a>
+            </button>
             <div class="my-1 border-t border-slate-100 dark:border-slate-800"></div>
           {/if}
           <button type="button" onclick={() => openChmodModal(ctx)} class="flex w-full items-center justify-between px-3.5 py-2 text-left text-slate-700 hover:bg-teal-50 hover:text-teal-800 dark:text-slate-200 dark:hover:bg-slate-800">

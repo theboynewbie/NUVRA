@@ -169,7 +169,10 @@ enum Commands {
         database_name: String,
     },
     #[command(name = "db:show:master-credentials")]
-    DbShowMasterCredentials,
+    DbShowMasterCredentials {
+        #[arg(long)]
+        reveal: bool,
+    },
     #[command(name = "system:permissions:reset")]
     SystemPermissionsReset {
         #[arg(long, default_value_t = 770)]
@@ -368,10 +371,15 @@ fn main() {
             println!("Backed up database '{}'", database_name);
             Ok(())
         }
-        Commands::DbShowMasterCredentials => {
+        Commands::DbShowMasterCredentials { reveal } => {
             match db.get_master_credentials() {
                 Ok((host, port, user, pass)) => {
-                    println!("Host: {}\nPort: {}\nUser: {}\nPassword: {}", host, port, user, pass);
+                    let display_pass = if reveal {
+                        pass
+                    } else {
+                        "******** (pass --reveal to display)".to_string()
+                    };
+                    println!("Host: {}\nPort: {}\nUser: {}\nPassword: {}", host, port, user, display_pass);
                     Ok(())
                 }
                 Err(e) => Err(e.to_string()),
