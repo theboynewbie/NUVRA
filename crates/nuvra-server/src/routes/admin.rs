@@ -187,18 +187,19 @@ pub struct BackupProgressResp {
     pub error: Option<String>,
 }
 
-pub async fn get_backup_progress(_auth: AuthUser) -> Json<BackupProgressResp> {
+pub async fn get_backup_progress(auth: AuthUser) -> ApiResult<BackupProgressResp> {
+    require_admin(&auth)?;
     let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
     let (running, percent, message, error) = lock
         .lock()
         .map(|g| g.clone())
         .unwrap_or((false, 0, String::new(), None));
-    Json(BackupProgressResp {
+    Ok(Json(BackupProgressResp {
         running,
         percent,
         message,
         error,
-    })
+    }))
 }
 
 const REDACTED_SECRET: &str = "********";
@@ -500,10 +501,11 @@ pub async fn restore_backup_snapshot(
                                 entry.db_pass.as_deref(),
                             );
                         }
+                        let ssh_fallback = format!("Nvr!{}", Uuid::new_v4().simple());
                         let _ = bg_state.db.create_ssh_user(
                             &entry.site.id,
                             &entry.site.site_user,
-                            entry.db_pass.as_deref().unwrap_or("ChangeMe123!"),
+                            entry.db_pass.as_deref().unwrap_or(&ssh_fallback),
                             &entry.site.root_dir,
                         );
                     }
@@ -591,6 +593,15 @@ pub struct GdriveCallbackQuery {
     pub error: Option<String>,
 }
 
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
 pub async fn gdrive_oauth_callback(
     State(state): State<AppState>,
     Query(q): Query<GdriveCallbackQuery>,
@@ -598,7 +609,7 @@ pub async fn gdrive_oauth_callback(
     if let Some(err_str) = q.error {
         return Html(format!(
             "<html><body style='font-family:sans-serif;padding:24px'><h2>Google Drive Authorization Failed</h2><p>{}</p></body></html>",
-            err_str
+            html_escape(&err_str)
         ));
     }
     let Some(code) = q.code else {
@@ -634,17 +645,17 @@ pub async fn gdrive_oauth_callback(
                 "<html><body style='font-family:sans-serif;padding:24px;text-align:center'>\
                  <h2>Google Drive Connected!</h2>\
                  <p>You can close this window and return to NUVRA.</p>\
-                 <script>if(window.opener){window.opener.postMessage({type:'nuvra-gdrive-connected'},'*');}setTimeout(()=>window.close(),1000);</script>\
+                 <script>if(window.opener){window.opener.postMessage({type:'nuvra-gdrive-connected'},window.location.origin);}setTimeout(()=>window.close(),1000);</script>\
                  </body></html>".into(),
             )
         }
         Ok(Err(e)) => Html(format!(
             "<html><body style='font-family:sans-serif;padding:24px'><h2>Token Exchange Failed</h2><p>{}</p></body></html>",
-            e
+            html_escape(&e.to_string())
         )),
         Err(e) => Html(format!(
             "<html><body style='font-family:sans-serif;padding:24px'><h2>Internal Error</h2><p>{}</p></body></html>",
-            e
+            html_escape(&e.to_string())
         )),
     }
 }

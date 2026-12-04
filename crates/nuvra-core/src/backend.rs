@@ -562,11 +562,49 @@ pub fn fs_extract_archive(root: &Path, archive_rel: &str, dest_rel: &str) -> Bac
         let tar_gz = fs::File::open(&archive)?;
         let dec = GzDecoder::new(tar_gz);
         let mut tar = tar::Archive::new(dec);
-        tar.unpack(&dest)?;
+        for entry_res in tar.entries()? {
+            let mut entry = entry_res?;
+            let et = entry.header().entry_type();
+            if !(et.is_file() || et.is_dir()) {
+                // Skip symlinks, hardlinks, FIFOs, and device nodes to prevent symlink/tar-slip attacks
+                continue;
+            }
+            let rel_path = entry.path()?.into_owned();
+            let rel_str = rel_path.to_string_lossy();
+            let out_path = safe_join_path(&dest, &rel_str)?;
+            if et.is_dir() {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out_file = fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
     } else {
         let file = fs::File::open(&archive)?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| BackendError::Archive(e.to_string()))?;
-        zip.extract(&dest).map_err(|e| BackendError::Archive(e.to_string()))?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|e| BackendError::Archive(e.to_string()))?;
+            if entry.unix_mode().map(|m| (m & 0o170000) == 0o120000).unwrap_or(false) {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let rel_str = enclosed.to_string_lossy();
+            let out_path = safe_join_path(&dest, &rel_str)?;
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out_file = fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
     }
     Ok(())
 }

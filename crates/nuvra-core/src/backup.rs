@@ -76,6 +76,14 @@ fn rclone_obscure(rclone_bin: &str, plain: &str) -> BackendResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn sanitize_ini_value(val: &str) -> String {
+    val.chars()
+        .filter(|&c| c != '\n' && c != '\r' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<TempFileGuard> {
     let conf_path = PathBuf::from(format!("/tmp/nuvra-rclone-{}.conf", uuid::Uuid::new_v4()));
     let mut content = String::new();
@@ -88,21 +96,18 @@ fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<T
             config.ftp_port
         };
         let obscured = rclone_obscure(rclone_bin, &config.ftp_password)?;
+        let safe_host = sanitize_ini_value(&config.ftp_host);
+        let safe_user = sanitize_ini_value(&config.ftp_user);
+        let safe_pass = sanitize_ini_value(&obscured);
         if proto == "sftp" {
             content.push_str(&format!(
                 "[ftp_remote]\ntype = sftp\nhost = {}\nport = {}\nuser = {}\npass = {}\n\n",
-                config.ftp_host.trim(),
-                port,
-                config.ftp_user.trim(),
-                obscured
+                safe_host, port, safe_user, safe_pass
             ));
         } else {
             content.push_str(&format!(
                 "[ftp_remote]\ntype = ftp\nhost = {}\nport = {}\nuser = {}\npass = {}\n",
-                config.ftp_host.trim(),
-                port,
-                config.ftp_user.trim(),
-                obscured
+                safe_host, port, safe_user, safe_pass
             ));
             if proto == "ftps" {
                 content.push_str("explicit_tls = true\n");
@@ -112,21 +117,22 @@ fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<T
     }
 
     if config.gdrive_enabled || !config.gdrive_token_json.trim().is_empty() {
-        let single_line_token = config
-            .gdrive_token_json
-            .lines()
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join("");
+        let single_line_token = sanitize_ini_value(
+            &config
+                .gdrive_token_json
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(""),
+        );
         content.push_str("[gdrive_remote]\ntype = drive\nscope = drive\n");
-        if !config.gdrive_client_id.trim().is_empty() {
-            content.push_str(&format!("client_id = {}\n", config.gdrive_client_id.trim()));
+        let safe_cid = sanitize_ini_value(&config.gdrive_client_id);
+        let safe_csec = sanitize_ini_value(&config.gdrive_client_secret);
+        if !safe_cid.is_empty() {
+            content.push_str(&format!("client_id = {}\n", safe_cid));
         }
-        if !config.gdrive_client_secret.trim().is_empty() {
-            content.push_str(&format!(
-                "client_secret = {}\n",
-                config.gdrive_client_secret.trim()
-            ));
+        if !safe_csec.is_empty() {
+            content.push_str(&format!("client_secret = {}\n", safe_csec));
         }
         if !single_line_token.is_empty() {
             content.push_str(&format!("token = {}\n", single_line_token));
@@ -580,7 +586,7 @@ pub fn restore_backup_snapshot(
         .map_err(|e| BackendError::CommandFailed(format!("Invalid manifest.json: {}", e)))?;
 
     let mut restored = Vec::new();
-    for entry in manifest.sites {
+    for mut entry in manifest.sites {
         if let Some(filters) = target_domains {
             if !filters.is_empty()
                 && !filters
@@ -591,9 +597,17 @@ pub fn restore_backup_snapshot(
             }
         }
 
+        // Re-validate manifest fields before trusting archive metadata
+        crate::validation::validate_domain(&entry.site.domain)?;
+        crate::validation::validate_username(&entry.site.site_user)?;
+        entry.site.root_dir = backend
+            .site_root(&entry.site.site_user, &entry.site.domain)
+            .to_string_lossy()
+            .to_string();
+
         backend.init_site_filesystem(&entry.site)?;
 
-        let site_dir = extract_dir.join("sites").join(&entry.site.domain);
+        let site_dir = crate::validation::safe_join_path(&extract_dir.join("sites"), &entry.site.domain)?;
         let files_dir = site_dir.join("files");
         let files_tar = site_dir.join("files.tar.gz");
         if files_dir.exists() {
@@ -634,7 +648,14 @@ pub fn restore_backup_snapshot(
         let sql_file = site_dir.join("database.sql");
         if entry.has_db_dump && sql_file.exists() {
             if let Some(ref db_name) = entry.db_name {
-                let db_pass = entry.db_pass.as_deref().unwrap_or("ChangeMe123!");
+                crate::validation::validate_db_name(db_name)?;
+                if let Some(ref u) = entry.db_user {
+                    if !u.is_empty() {
+                        crate::validation::validate_db_name(u)?;
+                    }
+                }
+                let fallback_pw = format!("Nvr!{}", uuid::Uuid::new_v4().simple());
+                let db_pass = entry.db_pass.as_deref().unwrap_or(&fallback_pw);
                 backend.create_db_and_user(db_name, entry.db_user.as_deref(), Some(db_pass))?;
                 let sql_bytes = fs::read(&sql_file)?;
                 let mut child = Command::new("mysql")

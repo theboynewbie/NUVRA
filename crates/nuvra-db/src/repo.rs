@@ -1,9 +1,19 @@
 use crate::{hash_password, Db, DbError, DbResult};
 use chrono::Utc;
+use data_encoding::HEXLOWER_PERMISSIVE;
 use nuvra_core::models::*;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+fn hash_session_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    format!("sha256:{}", HEXLOWER_PERMISSIVE.encode(&hasher.finalize()))
+}
 
 impl Db {
     // --- KV Store for Config Objects ---
@@ -107,26 +117,40 @@ impl Db {
 
     pub fn get_user_auth(&self, username: &str) -> DbResult<(PanelUser, String, Option<String>)> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT id, username, email, first_name, last_name, password_hash, role, assigned_sites_json, timezone, active, totp_enabled, totp_secret, created_at
-             FROM users WHERE username = ?1",
-            [username],
-            Self::map_user,
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound(format!("User '{}' not found", username)))
+        let row = conn
+            .query_row(
+                "SELECT id, username, email, first_name, last_name, password_hash, role, assigned_sites_json, timezone, active, totp_enabled, totp_secret, created_at
+                 FROM users WHERE username = ?1",
+                [username],
+                Self::map_user,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("User '{}' not found", username)))?;
+        drop(conn);
+        let dec_totp = match row.2 {
+            Some(s) => Some(self.crypto.decrypt(&s)?),
+            None => None,
+        };
+        Ok((row.0, row.1, dec_totp))
     }
 
     pub fn get_user_by_id(&self, id: &str) -> DbResult<(PanelUser, String, Option<String>)> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT id, username, email, first_name, last_name, password_hash, role, assigned_sites_json, timezone, active, totp_enabled, totp_secret, created_at
-             FROM users WHERE id = ?1",
-            [id],
-            Self::map_user,
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound(format!("User '{}' not found", id)))
+        let row = conn
+            .query_row(
+                "SELECT id, username, email, first_name, last_name, password_hash, role, assigned_sites_json, timezone, active, totp_enabled, totp_secret, created_at
+                 FROM users WHERE id = ?1",
+                [id],
+                Self::map_user,
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("User '{}' not found", id)))?;
+        drop(conn);
+        let dec_totp = match row.2 {
+            Some(s) => Some(self.crypto.decrypt(&s)?),
+            None => None,
+        };
+        Ok((row.0, row.1, dec_totp))
     }
 
     pub fn count_users(&self) -> DbResult<i64> {
@@ -263,10 +287,14 @@ impl Db {
     }
 
     pub fn set_user_totp(&self, user_id: &str, enabled: bool, secret: Option<&str>) -> DbResult<()> {
+        let enc_secret = match secret {
+            Some(s) if !s.is_empty() => Some(self.crypto.encrypt(s)?),
+            _ => None,
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE users SET totp_enabled=?1, totp_secret=?2 WHERE id=?3",
-            params![if enabled { 1 } else { 0 }, secret, user_id],
+            params![if enabled { 1 } else { 0 }, enc_secret, user_id],
         )?;
         Ok(())
     }
@@ -287,22 +315,26 @@ impl Db {
     }
 
     pub fn create_session(&self, user_id: &str) -> DbResult<String> {
-        let token = format!("nvr_{}", Uuid::new_v4().simple());
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let token = format!("nvr_{}", HEXLOWER_PERMISSIVE.encode(&raw));
+        let stored_hash = hash_session_token(&token);
         let expires = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (token, user_id, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, user_id, expires],
+            params![stored_hash, user_id, expires],
         )?;
         Ok(token)
     }
 
     pub fn get_session_user(&self, token: &str) -> DbResult<Option<PanelUser>> {
+        let hashed = hash_session_token(token);
         let conn = self.conn.lock().unwrap();
         let row: Option<(String, String)> = conn
             .query_row(
-                "SELECT user_id, expires_at FROM sessions WHERE token = ?1",
-                [token],
+                "SELECT user_id, expires_at FROM sessions WHERE token = ?1 OR token = ?2",
+                params![hashed, token],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -316,8 +348,9 @@ impl Db {
     }
 
     pub fn delete_session(&self, token: &str) -> DbResult<()> {
+        let hashed = hash_session_token(token);
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM sessions WHERE token=?1", [token])?;
+        conn.execute("DELETE FROM sessions WHERE token=?1 OR token=?2", params![hashed, token])?;
         Ok(())
     }
 
@@ -328,10 +361,11 @@ impl Db {
     }
 
     pub fn delete_other_user_sessions(&self, user_id: &str, keep_token: &str) -> DbResult<()> {
+        let hashed = hash_session_token(keep_token);
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "DELETE FROM sessions WHERE user_id=?1 AND token != ?2",
-            params![user_id, keep_token],
+            "DELETE FROM sessions WHERE user_id=?1 AND token != ?2 AND token != ?3",
+            params![user_id, hashed, keep_token],
         )?;
         Ok(())
     }
@@ -723,10 +757,17 @@ impl Db {
                 created_at: r.get(10)?,
             })
         })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut certs = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+        for c in &mut certs {
+            c.key_pem = self.crypto.decrypt(&c.key_pem)?;
+        }
+        Ok(certs)
     }
 
     pub fn insert_ssl(&self, cert: &SslCertificate) -> DbResult<()> {
+        let enc_key = self.crypto.encrypt(&cert.key_pem)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO ssl_certificates (id, site_id, issuer, valid_from, valid_until, sans_json, is_letsencrypt, cert_pem, key_pem, chain_pem, created_at)
@@ -740,7 +781,7 @@ impl Db {
                 serde_json::to_string(&cert.sans)?,
                 if cert.is_letsencrypt { 1 } else { 0 },
                 cert.cert_pem,
-                cert.key_pem,
+                enc_key,
                 cert.chain_pem,
                 cert.created_at
             ],

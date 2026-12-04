@@ -89,6 +89,9 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
                 || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_restricted_ip(IpAddr::V4(v4));
+            }
             let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -152,7 +155,32 @@ pub fn safe_join_path(root: &Path, rel: &str) -> Result<PathBuf, ValidationError
             _ => {}
         }
     }
-    Ok(root.join(rel_path))
+    let joined = root.join(rel_path);
+    if let Ok(canon_root) = root.canonicalize() {
+        // Reject dangling or escaping symlinks on the target path or any existing ancestor
+        let mut cur = joined.as_path();
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(cur) {
+                if meta.file_type().is_symlink() {
+                    let target = cur.canonicalize().map_err(|_| ValidationError::PathTraversal)?;
+                    if !target.starts_with(&canon_root) {
+                        return Err(ValidationError::PathTraversal);
+                    }
+                } else {
+                    let canon_cur = cur.canonicalize().map_err(|_| ValidationError::PathTraversal)?;
+                    if !canon_cur.starts_with(&canon_root) {
+                        return Err(ValidationError::PathTraversal);
+                    }
+                }
+                break;
+            }
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+    }
+    Ok(joined)
 }
 
 #[cfg(test)]
@@ -181,6 +209,7 @@ mod tests {
         assert!(validate_proxy_url("http://127.0.0.1:8080").is_err());
         assert!(validate_proxy_url("http://10.0.0.5:3000").is_err());
         assert!(validate_proxy_url("http://localhost:8443").is_err());
+        assert!(validate_proxy_url("http://[::ffff:127.0.0.1]:8080").is_err());
         assert!(validate_proxy_url("file:///etc/passwd").is_err());
     }
 }

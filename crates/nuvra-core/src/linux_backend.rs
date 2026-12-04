@@ -882,12 +882,22 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(())
     }
 
+    fn escape_mysql_literal(val: &str) -> BackendResult<String> {
+        if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+            return Err(BackendError::CommandFailed(
+                "Invalid control character in database credential".into(),
+            ));
+        }
+        Ok(val.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String> {
         validate_db_name(db_name)?;
         let mut sql = format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n", db_name);
         if let (Some(u), Some(p)) = (db_user, db_pass) {
             if !u.is_empty() {
-                let escaped_p = p.replace('\'', "\\'");
+                validate_db_name(u)?;
+                let escaped_p = Self::escape_mysql_literal(p)?;
                 sql.push_str(&format!(
                     "CREATE USER IF NOT EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
                      CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
@@ -913,19 +923,23 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String> {
         validate_db_name(db_name)?;
+        validate_db_name(db_user)?;
         let privs = if read_only { "SELECT" } else { "ALL PRIVILEGES" };
-        let escaped_p = db_pass.replace('\'', "\\'");
+        let escaped_p = Self::escape_mysql_literal(db_pass)?;
         let sql = format!(
-            "CREATE USER IF NOT EXISTS '{}'@'localhost' IDENTIFIED BY '{}';\n\
-             GRANT {} ON `{}`.* TO '{}'@'localhost';\n\
+            "CREATE USER IF NOT EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
+             CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
+             GRANT {privs} ON `{db}`.* TO '{u}'@'localhost';\n\
+             GRANT {privs} ON `{db}`.* TO '{u}'@'127.0.0.1';\n\
              FLUSH PRIVILEGES;\n",
-            db_user, escaped_p, privs, db_name, db_user
+            u = db_user, p = escaped_p, privs = privs, db = db_name
         );
         Self::run_mysql_sql(&sql)?;
         Ok(format!("Granted {} to '{}' on '{}'", privs, db_user, db_name))
     }
 
     fn drop_db_user(&self, db_user: &str) -> BackendResult<String> {
+        validate_db_name(db_user)?;
         let sql = format!("DROP USER IF EXISTS '{}'@'localhost';\nDROP USER IF EXISTS '{}'@'127.0.0.1';\nFLUSH PRIVILEGES;\n", db_user, db_user);
         Self::run_mysql_sql(&sql)?;
         Ok(format!("Dropped DB user '{}'", db_user))

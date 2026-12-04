@@ -12,7 +12,7 @@ use serde_json::json;
 use sha1::Sha1;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::state::AppState;
@@ -33,8 +33,22 @@ pub fn generate_totp_secret() -> String {
     BASE32_NOPAD.encode(&buf)
 }
 
+static TOTP_LAST_STEP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
-    let secret = match BASE32_NOPAD.decode(secret_b32.trim().as_bytes()) {
+    let secret_trimmed = secret_b32.trim();
+    let secret = match BASE32_NOPAD.decode(secret_trimmed.as_bytes()) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -43,9 +57,20 @@ pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
         .unwrap_or_default()
         .as_secs();
     let step = now / 30;
+    let code_bytes = code.trim().as_bytes();
     for delta in [-1i64, 0, 1] {
         let ctr = (step as i64 + delta) as u64;
-        if compute_totp(&secret, ctr) == code.trim() {
+        let expected = compute_totp(&secret, ctr);
+        if ct_eq(expected.as_bytes(), code_bytes) {
+            let map = TOTP_LAST_STEP.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut guard) = map.lock() {
+                if let Some(&last_ctr) = guard.get(secret_trimmed) {
+                    if ctr <= last_ctr {
+                        return false;
+                    }
+                }
+                guard.insert(secret_trimmed.to_string(), ctr);
+            }
             return true;
         }
     }
@@ -238,7 +263,10 @@ pub fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub fn is_https_request(headers: &HeaderMap) -> bool {
+pub fn is_https_request(headers: &HeaderMap, peer_ip: IpAddr) -> bool {
+    if !peer_ip.is_loopback() {
+        return false;
+    }
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())

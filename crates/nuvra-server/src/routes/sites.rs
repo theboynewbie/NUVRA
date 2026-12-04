@@ -203,7 +203,13 @@ pub async fn create_site(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let ssh_pw = req.site_user_password.as_deref().unwrap_or("ChangeMe123!").to_string();
+    let ssh_pw = req
+        .site_user_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("Nvr!{}", Uuid::new_v4().simple()));
 
     if site.site_type == SiteType::WordPress {
         set_job_progress(job_id.as_deref(), 45, "Provisioning MariaDB database & user...");
@@ -391,6 +397,7 @@ pub async fn update_vhost(
     Path(id): Path<String>,
     Json(req): Json<UpdateVhostReq>,
 ) -> ApiResult<Value> {
+    crate::auth::require_admin(&auth)?;
     let mut site = load_site_checked(&state, &auth, &id)?;
     let backend = state.backend.clone();
     let domain = site.domain.clone();
@@ -431,7 +438,10 @@ pub async fn update_settings(
 ) -> ApiResult<Site> {
     let mut site = load_site_checked(&state, &auth, &id)?;
     if let Some(a) = req.aliases {
-        site.aliases = a;
+        for alias in &a {
+            validate_domain(alias.trim()).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        site.aliases = a.into_iter().map(|s| s.trim().to_string()).collect();
     }
     if req.app_port.is_some() {
         site.app_port = req.app_port;
@@ -545,13 +555,16 @@ pub async fn delete_database(
     Path((id, db_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    if let Ok(dbs) = state.db.list_site_databases(&site.id) {
-        if let Some(target) = dbs.into_iter().find(|d| d.id == db_id || d.name == db_id) {
-            let _ = state.backend.drop_db(&target.name);
-        }
-    }
-    state.db.delete_database(&db_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &db_id, &site.domain, &auth.ip);
+    let target = state
+        .db
+        .list_site_databases(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .find(|d| d.id == db_id || d.name == db_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
+    let _ = state.backend.drop_db(&target.name);
+    state.db.delete_database(&target.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &target.name, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -569,15 +582,22 @@ pub async fn add_db_user(
     Json(req): Json<AddDbUserReq>,
 ) -> ApiResult<DbUser> {
     let site = load_site_checked(&state, &auth, &id)?;
-    if let Ok(dbs) = state.db.list_site_databases(&site.id) {
-        if let Some(target) = dbs.into_iter().find(|d| d.id == db_id || d.name == db_id) {
-            let ro = req.privilege == DbPrivilege::ReadOnly;
-            let _ = state.backend.create_db_user(&target.name, &req.username, &req.password, ro);
-        }
-    }
+    validate_db_name(&req.username).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let target = state
+        .db
+        .list_site_databases(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .find(|d| d.id == db_id || d.name == db_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
+    let ro = req.privilege == DbPrivilege::ReadOnly;
+    state
+        .backend
+        .create_db_user(&target.name, &req.username, &req.password, ro)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let u = state
         .db
-        .add_db_user(&db_id, &req.username, &req.password, &req.privilege)
+        .add_db_user(&target.id, &req.username, &req.password, &req.privilege)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.create", &u.username, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(u))
@@ -586,11 +606,22 @@ pub async fn add_db_user(
 pub async fn delete_db_user(
     State(state): State<AppState>,
     auth: AuthUser,
-    Path((id, _db_id, user_id)): Path<(String, String, String)>,
+    Path((id, db_id, user_id)): Path<(String, String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.db.delete_db_user(&user_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.delete", &user_id, &format!("Site: {}", site.domain), &auth.ip);
+    let dbs = state
+        .db
+        .list_site_databases(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let target_user = dbs
+        .into_iter()
+        .filter(|d| d.id == db_id || d.name == db_id)
+        .flat_map(|d| d.users.into_iter())
+        .find(|u| u.id == user_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database user not found in this site"))?;
+    let _ = state.backend.drop_db_user(&target_user.username);
+    state.db.delete_db_user(&target_user.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.delete", &target_user.username, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -818,7 +849,13 @@ pub async fn update_site_security(
         }
     }
     site.security.ip_blocklist = req.ip_blocklist;
-    site.security.bot_blocklist = req.bot_blocklist;
+    for bot in &req.bot_blocklist {
+        let b = bot.trim();
+        if b.is_empty() || !b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("Invalid bot pattern: '{}'", bot)));
+        }
+    }
+    site.security.bot_blocklist = req.bot_blocklist.into_iter().map(|s| s.trim().to_string()).collect();
     let ssl_cert = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
     let ssl_key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
     let ssl_pair = if std::path::Path::new(&ssl_cert).exists() && std::path::Path::new(&ssl_key).exists() {
@@ -873,6 +910,15 @@ pub async fn add_ssh_key(
     Json(req): Json<AddSshKeyReq>,
 ) -> ApiResult<SshUser> {
     let site = load_site_checked(&state, &auth, &id)?;
+    let exists = state
+        .db
+        .list_ssh_users(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .any(|u| u.id == ssh_id);
+    if !exists {
+        return Err(err(StatusCode::NOT_FOUND, "SSH user not found in this site"));
+    }
     let u = state.db.add_ssh_public_key(&ssh_id, &req.public_key)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.backend.sync_ssh_keys(&site, &u.public_keys);
@@ -886,15 +932,18 @@ pub async fn delete_ssh(
     Path((id, ssh_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    if let Ok(users) = state.db.list_ssh_users(&site.id) {
-        if let Some(target) = users.into_iter().find(|u| u.id == ssh_id) {
-            if target.username != site.site_user {
-                let _ = state.backend.delete_os_user(&target.username);
-            }
-        }
+    let target = state
+        .db
+        .list_ssh_users(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .find(|u| u.id == ssh_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "SSH user not found in this site"))?;
+    if target.username != site.site_user {
+        let _ = state.backend.delete_os_user(&target.username);
     }
-    state.db.delete_ssh_user(&ssh_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.delete", &ssh_id, &site.domain, &auth.ip);
+    state.db.delete_ssh_user(&target.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssh.delete", &target.username, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -942,15 +991,18 @@ pub async fn delete_ftp(
     Path((id, ftp_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    if let Ok(users) = state.db.list_ftp_users(&site.id) {
-        if let Some(target) = users.into_iter().find(|u| u.id == ftp_id) {
-            if target.username != site.site_user {
-                let _ = state.backend.delete_os_user(&target.username);
-            }
-        }
+    let target = state
+        .db
+        .list_ftp_users(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .find(|u| u.id == ftp_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "FTP user not found in this site"))?;
+    if target.username != site.site_user {
+        let _ = state.backend.delete_os_user(&target.username);
     }
-    state.db.delete_ftp_user(&ftp_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ftp.delete", &ftp_id, &site.domain, &auth.ip);
+    state.db.delete_ftp_user(&target.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ftp.delete", &target.username, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1109,7 +1161,12 @@ pub async fn download_file(
     }
 
     let content = state.backend.read_file_bytes(&site, &rel).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let filename = rel.split('/').last().unwrap_or("download.bin").to_string();
+    let raw_name = rel.split('/').last().unwrap_or("download.bin");
+    let filename: String = raw_name
+        .chars()
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != '/')
+        .collect();
+    let filename = if filename.is_empty() { "download.bin".to_string() } else { filename };
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -1261,7 +1318,10 @@ pub async fn create_cron(
 ) -> ApiResult<CronJob> {
     let site = load_site_checked(&state, &auth, &id)?;
     validate_cron(&req.schedule).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let c = state.db.create_cron(&site.id, &req.schedule, &req.command, req.enabled.unwrap_or(true))
+    if req.command.trim().is_empty() || req.command.contains('\n') || req.command.contains('\r') || req.command.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "Cron command must be a non-empty single line"));
+    }
+    let c = state.db.create_cron(&site.id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Ok(all) = state.db.list_crons(&site.id) {
         let _ = state.backend.sync_crons(&site, &all);
@@ -1278,7 +1338,19 @@ pub async fn update_cron(
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
     validate_cron(&req.schedule).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    state.db.update_cron(&cron_id, &req.schedule, &req.command, req.enabled.unwrap_or(true))
+    if req.command.trim().is_empty() || req.command.contains('\n') || req.command.contains('\r') || req.command.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "Cron command must be a non-empty single line"));
+    }
+    let exists = state
+        .db
+        .list_crons(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .any(|c| c.id == cron_id);
+    if !exists {
+        return Err(err(StatusCode::NOT_FOUND, "Cron job not found in this site"));
+    }
+    state.db.update_cron(&cron_id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Ok(all) = state.db.list_crons(&site.id) {
         let _ = state.backend.sync_crons(&site, &all);
@@ -1293,6 +1365,15 @@ pub async fn delete_cron(
     Path((id, cron_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
+    let exists = state
+        .db
+        .list_crons(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .any(|c| c.id == cron_id);
+    if !exists {
+        return Err(err(StatusCode::NOT_FOUND, "Cron job not found in this site"));
+    }
     state.db.delete_cron(&cron_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Ok(all) = state.db.list_crons(&site.id) {
         let _ = state.backend.sync_crons(&site, &all);

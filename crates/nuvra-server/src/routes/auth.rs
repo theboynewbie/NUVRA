@@ -108,7 +108,7 @@ pub async fn initial_setup(
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::SET_COOKIE,
-        build_session_cookie(&token, is_https_request(&headers)),
+        build_session_cookie(&token, is_https_request(&headers, peer.ip())),
     );
 
     Ok((
@@ -238,7 +238,7 @@ pub async fn login(
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::SET_COOKIE,
-        build_session_cookie(&token, is_https_request(&headers)),
+        build_session_cookie(&token, is_https_request(&headers, peer.ip())),
     );
     let requires_2fa_setup = user.role == UserRole::Admin && !user.totp_enabled;
 
@@ -255,6 +255,7 @@ pub async fn login(
 
 pub async fn logout(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     auth: AuthUser,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -270,7 +271,7 @@ pub async fn logout(
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::SET_COOKIE,
-        build_clear_session_cookie(is_https_request(&headers)),
+        build_clear_session_cookie(is_https_request(&headers, peer.ip())),
     );
     Ok((resp_headers, Json(json!({ "ok": true }))))
 }

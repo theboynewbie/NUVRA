@@ -297,12 +297,12 @@ async fn main() {
 
 async fn security_headers_mw(req: Request<Body>, next: Next) -> Response<Body> {
     let path = req.uri().path().to_string();
-    let is_https = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip())
+        .unwrap_or_else(|| std::net::IpAddr::from([127, 0, 0, 1]));
+    let is_https = auth::is_https_request(req.headers(), peer_ip);
 
     let mut res = next.run(req).await;
     let headers = res.headers_mut();

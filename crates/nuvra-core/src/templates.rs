@@ -263,8 +263,71 @@ pub fn render_vhost_with_wp_multisite(
     Tera::one_off(&template_str, &ctx, false).unwrap_or_else(|_| template_str)
 }
 
+fn sanitize_fpm_settings(raw: &str) -> String {
+    const ALLOWED_KEYS: &[&str] = &[
+        "pm",
+        "pm.max_children",
+        "pm.start_servers",
+        "pm.min_spare_servers",
+        "pm.max_spare_servers",
+        "pm.max_requests",
+        "pm.process_idle_timeout",
+    ];
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if ALLOWED_KEYS.contains(&key)
+                && !val.is_empty()
+                && val.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                lines.push(format!("{} = {}", key, val));
+            }
+        }
+    }
+    if lines.is_empty() {
+        "pm = ondemand\npm.max_children = 10\npm.process_idle_timeout = 10s".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn sanitize_additional_ini(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            let allowed_prefix = key.starts_with("php_value[") || key.starts_with("php_flag[");
+            if allowed_prefix
+                && key.ends_with(']')
+                && !key.contains("open_basedir")
+                && !key.contains("disable_functions")
+                && !key.contains("auto_prepend_file")
+                && !key.contains("auto_append_file")
+                && !val.contains('\0')
+                && !val.contains('\n')
+                && !val.contains('\r')
+            {
+                lines.push(format!("{} = {}", key, val));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn render_php_fpm_pool(site_user: &str, php: &PhpSettings) -> String {
-    let mut fpm = php.fpm_settings.trim().to_string();
+    let mut fpm = sanitize_fpm_settings(&php.fpm_settings);
+    let extra = sanitize_additional_ini(&php.additional_ini);
     if fpm.contains("pm = dynamic") && !fpm.contains("pm.min_spare_servers") {
         if !fpm.contains("pm.start_servers") {
             fpm.push_str("\npm.start_servers = 2");
@@ -308,7 +371,7 @@ php_admin_value[realpath_cache_ttl] = 5
         input_v = php.max_input_vars,
         post_sz = php.post_max_size,
         up_sz = php.upload_max_filesize,
-        extra = php.additional_ini,
+        extra = extra,
     )
 }
 

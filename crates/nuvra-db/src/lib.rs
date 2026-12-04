@@ -253,7 +253,8 @@ impl Db {
         let db_srv_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM db_servers", [], |r| r.get(0))?;
         if db_srv_count == 0 {
-            let enc_pw = self.crypto.encrypt("nuvra_master_secret")?;
+            let random_master_pw = format!("Nvr!{}", Uuid::new_v4().simple());
+            let enc_pw = self.crypto.encrypt(&random_master_pw)?;
             conn.execute(
                 "INSERT INTO db_servers (id, name, engine, host, port, master_user, master_password, is_local, created_at)
                  VALUES (?1, 'Local MariaDB', 'MariaDB 11.4', '127.0.0.1', 3306, 'root', ?2, 1, ?3)",
