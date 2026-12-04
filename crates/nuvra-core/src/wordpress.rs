@@ -58,7 +58,7 @@ fn extract_tarball_to_dir(tarball: &Path, dest_dir: &Path) -> BackendResult<()> 
     Ok(())
 }
 
-fn download_tarball_to(cache_dir: &Path, cached_tarball: &Path) -> BackendResult<()> {
+fn download_tarball_to(_cache_dir: &Path, cached_tarball: &Path) -> BackendResult<()> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(60))
         .build();

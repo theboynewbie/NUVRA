@@ -67,6 +67,15 @@ impl LinuxSystemBackend {
         }
     }
 
+    fn escape_mysql_literal(val: &str) -> BackendResult<String> {
+        if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+            return Err(BackendError::CommandFailed(
+                "Invalid control character in database credential".into(),
+            ));
+        }
+        Ok(val.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+
     fn run_mysql_sql(sql: &str) -> BackendResult<String> {
         let mysql_bin = Self::resolve_trusted_bin("mysql");
         let mut child = Command::new(&mysql_bin)
@@ -880,15 +889,6 @@ impl SystemBackend for LinuxSystemBackend {
         }
         Self::chown_site(&site.site_user);
         Ok(())
-    }
-
-    fn escape_mysql_literal(val: &str) -> BackendResult<String> {
-        if val.contains('\0') || val.contains('\n') || val.contains('\r') {
-            return Err(BackendError::CommandFailed(
-                "Invalid control character in database credential".into(),
-            ));
-        }
-        Ok(val.replace('\\', "\\\\").replace('\'', "\\'"))
     }
 
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String> {
