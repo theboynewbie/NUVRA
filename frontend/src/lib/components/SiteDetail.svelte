@@ -103,6 +103,7 @@
   let fileEntries = $state<any[]>([]);
   let fileSearch = $state('');
   let selectedFilePath = $state<string | null>(null);
+  let selectedPaths = $state<string[]>([]);
   let editingFile = $state<{ path: string; content: string } | null>(null);
   let showAddMenu = $state(false);
   let showNewFileModal = $state(false);
@@ -123,12 +124,20 @@
   // Modals: Rename, Chmod, Delete
   let renameModal = $state<{ item: any; newName: string } | null>(null);
   let chmodModal = $state<{ item: any; mode: string; recursive: boolean } | null>(null);
-  let deleteModal = $state<{ item: any } | null>(null);
+  let deleteModal = $state<{ item?: any; items?: any[] } | null>(null);
 
   let filteredFileEntries = $derived(
     fileSearch.trim()
       ? fileEntries.filter((e) => e.name.toLowerCase().includes(fileSearch.trim().toLowerCase()))
       : fileEntries
+  );
+
+  let allFilteredSelected = $derived(
+    filteredFileEntries.length > 0 && filteredFileEntries.every((e) => selectedPaths.includes(e.path))
+  );
+
+  let someFilteredSelected = $derived(
+    !allFilteredSelected && filteredFileEntries.some((e) => selectedPaths.includes(e.path))
   );
 
   function formatBytes(bytes: number): string {
@@ -426,6 +435,8 @@
   async function refreshFiles() {
     const list = await fetchDirList(currentDir);
     fileEntries = list;
+    const valid = new Set(list.map((e: any) => e.path));
+    selectedPaths = selectedPaths.filter((p) => valid.has(p));
     if (currentDir !== '' && !treeDirs['']) {
       await fetchDirList('');
     }
@@ -446,6 +457,7 @@
   async function openDir(path: string) {
     currentDir = path;
     selectedFilePath = null;
+    selectedPaths = [];
     editingFile = null;
     contextMenu = null;
     if (path) {
@@ -677,20 +689,73 @@
     }
   }
 
+  function toggleSelectItem(path: string) {
+    if (selectedPaths.includes(path)) {
+      selectedPaths = selectedPaths.filter((p) => p !== path);
+    } else {
+      selectedPaths = [...selectedPaths, path];
+    }
+  }
+
+  function toggleSelectAll() {
+    const visiblePaths = filteredFileEntries.map((e) => e.path);
+    if (allFilteredSelected) {
+      const visibleSet = new Set(visiblePaths);
+      selectedPaths = selectedPaths.filter((p) => !visibleSet.has(p));
+    } else {
+      selectedPaths = Array.from(new Set([...selectedPaths, ...visiblePaths]));
+    }
+  }
+
   function openDeleteModal(item: any) {
     contextMenu = null;
     deleteModal = { item };
   }
 
+  function openBulkDeleteModal() {
+    contextMenu = null;
+    const items = fileEntries.filter((e) => selectedPaths.includes(e.path));
+    if (items.length === 0) return;
+    deleteModal = items.length === 1 ? { item: items[0] } : { items };
+  }
+
   async function confirmDelete() {
     if (!deleteModal) return;
-    const target = deleteModal.item;
+    const targets = deleteModal.items ?? (deleteModal.item ? [deleteModal.item] : []);
+    if (targets.length === 0) return;
     try {
-      await api(`/sites/${site.id}/files?path=${encodeURIComponent(target.path)}`, { method: 'DELETE' });
+      await Promise.all(
+        targets.map((target) =>
+          api(`/sites/${site.id}/files?path=${encodeURIComponent(target.path)}`, { method: 'DELETE' })
+        )
+      );
+      const deletedSet = new Set(targets.map((t) => t.path));
+      if (selectedFilePath && deletedSet.has(selectedFilePath)) selectedFilePath = null;
+      selectedPaths = selectedPaths.filter((p) => !deletedSet.has(p));
       deleteModal = null;
-      if (selectedFilePath === target.path) selectedFilePath = null;
       await refreshFiles();
-      onNotify(`Deleted "${target.name}"`);
+      onNotify(targets.length === 1 ? `Deleted "${targets[0].name}"` : `Deleted ${targets.length} items`);
+    } catch (e: any) {
+      onNotify(e.message, true);
+    }
+  }
+
+  async function compressSelected() {
+    if (selectedPaths.length === 0) return;
+    contextMenu = null;
+    const archiveName =
+      selectedPaths.length === 1
+        ? `${selectedPaths[0]}.zip`
+        : currentDir
+          ? `${currentDir}/archive-${Date.now()}.zip`
+          : `archive-${Date.now()}.zip`;
+    try {
+      await api(`/sites/${site.id}/files/compress`, {
+        method: 'POST',
+        body: JSON.stringify({ paths: selectedPaths, dest: archiveName, format: 'zip' }),
+      });
+      await refreshFiles();
+      onNotify(`Compressed ${selectedPaths.length} item(s) to ${archiveName.split('/').pop()}`);
     } catch (e: any) {
       onNotify(e.message, true);
     }
@@ -749,9 +814,13 @@
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r' && selected) {
       e.preventDefault();
       openRenameModal(selected);
-    } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected) {
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedPaths.length > 0 || selected)) {
       e.preventDefault();
-      openDeleteModal(selected);
+      if (selectedPaths.length > 0) {
+        openBulkDeleteModal();
+      } else if (selected) {
+        openDeleteModal(selected);
+      }
     }
   }
 
@@ -1424,7 +1493,34 @@
               {/if}
             </div>
 
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              {#if selectedPaths.length > 0}
+                <div class="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200">
+                  <span>{selectedPaths.length} selected</span>
+                  <button
+                    type="button"
+                    onclick={compressSelected}
+                    class="rounded-md bg-teal-700 px-2 py-0.5 font-semibold text-white hover:bg-teal-800"
+                  >
+                    Compress
+                  </button>
+                  <button
+                    type="button"
+                    onclick={openBulkDeleteModal}
+                    class="rounded-md bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-700"
+                  >
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => (selectedPaths = [])}
+                    title="Clear selection"
+                    class="px-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    ×
+                  </button>
+                </div>
+              {/if}
               {#if fileClipboard}
                 <div class="flex items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50/80 px-2.5 py-1 text-xs font-medium text-teal-800 dark:border-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
                   <span>{fileClipboard.mode === 'cut' ? 'Cut' : 'Copy'}: {fileClipboard.item.name}</span>
@@ -1470,6 +1566,17 @@
               <table class="w-full text-left text-sm">
                 <thead>
                   <tr class="border-b border-slate-200/80 bg-slate-50/50 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-900/40">
+                    <th class="w-10 px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all files"
+                        checked={allFilteredSelected}
+                        indeterminate={someFilteredSelected}
+                        disabled={filteredFileEntries.length === 0}
+                        onchange={toggleSelectAll}
+                        class="h-4 w-4 cursor-pointer rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-600 dark:bg-slate-800"
+                      />
+                    </th>
                     <th class="px-5 py-3">Name</th>
                     <th class="px-4 py-3">Owner</th>
                     <th class="px-4 py-3">Permissions</th>
@@ -1480,22 +1587,32 @@
                 <tbody>
                   {#if filteredFileEntries.length === 0}
                     <tr>
-                      <td colspan="5" class="px-5 py-16 text-center text-sm text-slate-400">
+                      <td colspan="6" class="px-5 py-16 text-center text-sm text-slate-400">
                         This folder is empty. Right-click anywhere here or use <strong>Add New</strong> to create or upload files.
                       </td>
                     </tr>
                   {/if}
                   {#each filteredFileEntries as item}
+                    {@const isChecked = selectedPaths.includes(item.path)}
                     <tr
                       onclick={() => (selectedFilePath = item.path)}
                       ondblclick={() => (item.is_dir ? openDir(item.path) : openFile(item.path))}
                       oncontextmenu={(e) => openContextMenu(e, item)}
                       class={`cursor-pointer select-none border-b border-slate-100 last:border-b-0 transition dark:border-slate-800/60 ${
-                        selectedFilePath === item.path
+                        selectedFilePath === item.path || isChecked
                           ? 'bg-teal-50/80 dark:bg-teal-950/40'
                           : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/30'
                       } ${fileClipboard?.mode === 'cut' && fileClipboard.item.path === item.path ? 'opacity-50' : ''}`}
                     >
+                      <td class="w-10 px-4 py-2.5" onclick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${item.name}`}
+                          checked={isChecked}
+                          onchange={() => toggleSelectItem(item.path)}
+                          class="h-4 w-4 cursor-pointer rounded border-slate-300 text-teal-700 focus:ring-teal-600 dark:border-slate-600 dark:bg-slate-800"
+                        />
+                      </td>
                       <td class="px-5 py-2.5 font-medium">
                         <div class="flex items-center gap-2.5">
                           {#if item.is_dir}
@@ -1742,7 +1859,11 @@
           </div>
           <div class="space-y-4 p-6">
             <p class="text-sm text-slate-700 dark:text-slate-300">
-              Are you sure you want to permanently delete <strong class="font-mono">{deleteModal.item.name}</strong>?
+              {#if deleteModal.items && deleteModal.items.length > 1}
+                Are you sure you want to permanently delete <strong>{deleteModal.items.length} selected items</strong>?
+              {:else if deleteModal.item}
+                Are you sure you want to permanently delete <strong class="font-mono">{deleteModal.item.name}</strong>?
+              {/if}
             </p>
             <div class="flex justify-end gap-2.5">
               <button type="button" onclick={() => (deleteModal = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
