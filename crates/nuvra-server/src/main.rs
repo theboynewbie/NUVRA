@@ -162,6 +162,7 @@ async fn main() {
 
     let api = Router::new()
         .route("/health", get(dashboard::health))
+        .route("/metrics", get(dashboard::prometheus_metrics))
         .route("/auth/setup-status", get(auth_routes::setup_status))
         .route("/auth/setup", post(auth_routes::initial_setup))
         .route("/auth/login", post(auth_routes::login))
@@ -218,6 +219,7 @@ async fn main() {
         .route("/admin/users", get(admin::list_users).post(admin::create_user))
         .route("/admin/users/:id", put(admin::update_user).delete(admin::delete_user))
         .route("/admin/events", get(admin::list_events))
+        .route("/admin/events/export", get(admin::export_events))
         .route("/admin/instance", get(admin::get_instance))
         .route("/admin/services/:name/restart", post(admin::restart_service))
         .route("/admin/instance/reboot", post(admin::reboot_instance))

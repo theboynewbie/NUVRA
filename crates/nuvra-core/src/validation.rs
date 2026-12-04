@@ -7,7 +7,6 @@ use thiserror::Error;
 static DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
 static USERNAME_RE: OnceLock<Regex> = OnceLock::new();
 static DB_NAME_RE: OnceLock<Regex> = OnceLock::new();
-static IP_CIDR_RE: OnceLock<Regex> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
@@ -65,8 +64,24 @@ pub fn validate_port(port: u16) -> Result<(), ValidationError> {
 }
 
 pub fn validate_ip_or_cidr(input: &str) -> Result<(), ValidationError> {
-    let re = IP_CIDR_RE.get_or_init(|| Regex::new(r"^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$").unwrap());
-    if re.is_match(input.trim()) {
+    let trimmed = input.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip = ip_part
+            .parse::<IpAddr>()
+            .map_err(|_| ValidationError::InvalidIpOrCidr(input.to_string()))?;
+        let prefix = prefix_part
+            .parse::<u8>()
+            .map_err(|_| ValidationError::InvalidIpOrCidr(input.to_string()))?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix <= max_prefix {
+            Ok(())
+        } else {
+            Err(ValidationError::InvalidIpOrCidr(input.to_string()))
+        }
+    } else if trimmed.parse::<IpAddr>().is_ok() {
         Ok(())
     } else {
         Err(ValidationError::InvalidIpOrCidr(input.to_string()))
@@ -217,5 +232,16 @@ mod tests {
         assert!(validate_proxy_url("http://localhost:8443").is_err());
         assert!(validate_proxy_url("http://[::ffff:127.0.0.1]:8080").is_err());
         assert!(validate_proxy_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_ip_or_cidr_v4_and_v6() {
+        assert!(validate_ip_or_cidr("192.168.1.1").is_ok());
+        assert!(validate_ip_or_cidr("10.0.0.0/24").is_ok());
+        assert!(validate_ip_or_cidr("2001:db8::/32").is_ok());
+        assert!(validate_ip_or_cidr("::1").is_ok());
+        assert!(validate_ip_or_cidr("999.1.1.1").is_err());
+        assert!(validate_ip_or_cidr("10.0.0.0/33").is_err());
+        assert!(validate_ip_or_cidr("2001:db8::/129").is_err());
     }
 }

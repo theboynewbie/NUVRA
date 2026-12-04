@@ -234,3 +234,78 @@ pub async fn metrics_stream(
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
+
+pub async fn prometheus_metrics(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl axum::response::IntoResponse, crate::routes::ApiError> {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string());
+
+    let mut authorized = false;
+    if let (Ok(expected), Some(ref got)) = (std::env::var("NUVRA_METRICS_TOKEN"), &bearer) {
+        if !expected.trim().is_empty() && got == expected.trim() {
+            authorized = true;
+        }
+    }
+    if !authorized {
+        let session_tok = bearer.or_else(|| crate::auth::extract_cookie_token(&headers));
+        if let Some(tok) = session_tok {
+            if let Some(u) = state.db.get_session_user(&tok).ok().flatten() {
+                if u.active && u.role == nuvra_core::models::UserRole::Admin {
+                    authorized = true;
+                }
+            }
+        }
+    }
+    if !authorized {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized metrics scrape"));
+    }
+
+    let since = Utc::now().timestamp() - 300;
+    let latest = state
+        .db
+        .get_metrics(since)
+        .ok()
+        .and_then(|mut v| v.pop());
+    let sites = state.db.list_sites().unwrap_or_default();
+    let total_sites = sites.len();
+    let enabled_sites = sites.iter().filter(|s| s.enabled).count();
+    let uptime = System::uptime();
+
+    let mut out = String::new();
+    out.push_str("# HELP nuvra_uptime_seconds Host uptime in seconds\n# TYPE nuvra_uptime_seconds gauge\n");
+    out.push_str(&format!("nuvra_uptime_seconds {}\n", uptime));
+    out.push_str("# HELP nuvra_sites_total Total managed sites\n# TYPE nuvra_sites_total gauge\n");
+    out.push_str(&format!("nuvra_sites_total {}\n", total_sites));
+    out.push_str("# HELP nuvra_sites_enabled Enabled managed sites\n# TYPE nuvra_sites_enabled gauge\n");
+    out.push_str(&format!("nuvra_sites_enabled {}\n", enabled_sites));
+
+    if let Some(m) = latest {
+        out.push_str("# HELP nuvra_cpu_usage_percent Host CPU usage percentage\n# TYPE nuvra_cpu_usage_percent gauge\n");
+        out.push_str(&format!("nuvra_cpu_usage_percent {:.2}\n", m.cpu_percent));
+        out.push_str("# HELP nuvra_ram_usage_percent Host RAM usage percentage\n# TYPE nuvra_ram_usage_percent gauge\n");
+        out.push_str(&format!("nuvra_ram_usage_percent {:.2}\n", m.ram_percent));
+        out.push_str("# HELP nuvra_ram_used_bytes Host RAM used in bytes\n# TYPE nuvra_ram_used_bytes gauge\n");
+        out.push_str(&format!("nuvra_ram_used_bytes {}\n", m.ram_used_mb * 1024 * 1024));
+        out.push_str("# HELP nuvra_ram_total_bytes Host RAM total in bytes\n# TYPE nuvra_ram_total_bytes gauge\n");
+        out.push_str(&format!("nuvra_ram_total_bytes {}\n", m.ram_total_mb * 1024 * 1024));
+        out.push_str("# HELP nuvra_disk_usage_percent Host disk usage percentage\n# TYPE nuvra_disk_usage_percent gauge\n");
+        out.push_str(&format!("nuvra_disk_usage_percent {:.2}\n", m.disk_percent));
+        out.push_str("# HELP nuvra_load_average Host load average\n# TYPE nuvra_load_average gauge\n");
+        out.push_str(&format!("nuvra_load_average{{period=\"1m\"}} {:.2}\n", m.load_1m));
+        out.push_str(&format!("nuvra_load_average{{period=\"5m\"}} {:.2}\n", m.load_5m));
+        out.push_str(&format!("nuvra_load_average{{period=\"15m\"}} {:.2}\n", m.load_15m));
+    }
+
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8".to_string(),
+        )],
+        out,
+    ))
+}

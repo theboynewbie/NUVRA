@@ -258,11 +258,13 @@ impl SystemBackend for LinuxSystemBackend {
                 if !Path::new(&versioned_bin).exists() && matches!(major, "20" | "22" | "24") {
                     let cmd = format!(
                         "arch=$(uname -m); na=linux-x64; [ \"$arch\" = aarch64 ] || [ \"$arch\" = arm64 ] && na=linux-arm64; \
-                        nt=$(curl -fsSL https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt | awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\"); \
-                        if [ -n \"$nt\" ]; then td=$(mktemp -d); curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
+                        td=$(mktemp -d); curl -fsSL -o \"$td/SHASUMS256.txt\" https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt && \
+                        nt=$(awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\" \"$td/SHASUMS256.txt\"); \
+                        if [ -n \"$nt\" ]; then curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
+                        (cd \"$td\" && grep \" $nt$\" SHASUMS256.txt | sha256sum -c - >/dev/null 2>&1) && \
                         mkdir -p /usr/local/nuvra-node/{m} && tar -xJf \"$td/$nt\" -C /usr/local/nuvra-node/{m} --strip-components=1 && \
                         ln -sf /usr/local/nuvra-node/{m}/bin/node /usr/local/bin/node-{m} && \
-                        ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; rm -rf \"$td\"; fi",
+                        ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; fi; rm -rf \"$td\"",
                         m = major
                     );
                     let _ = Command::new("bash").args(["-c", &cmd]).status();
@@ -290,14 +292,16 @@ impl SystemBackend for LinuxSystemBackend {
                 };
                 (format!("{} app.py", py_bin), String::new())
             };
+            let mem_max = std::env::var("NUVRA_APP_MEMORY_MAX").unwrap_or_else(|_| "512M".to_string());
             let unit = format!(
-                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n",
+                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\nMemoryMax={mem_max}\nCPUQuota=100%\nTasksMax=128\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths={htdocs}\n\n[Install]\nWantedBy=multi-user.target\n",
                 domain = site.domain,
                 user = site.site_user,
                 htdocs = htdocs.display(),
                 extra_path = extra_path,
                 port = port,
-                exec_cmd = exec_cmd
+                exec_cmd = exec_cmd,
+                mem_max = mem_max
             );
             let svc_name = format!("nuvra-app-{}", site.site_user);
             let _ = fs::write(format!("/etc/systemd/system/{}.service", svc_name), unit);

@@ -32,6 +32,7 @@ pub struct InitialSetupReq {
     pub last_name: String,
     pub password: String,
     pub timezone: Option<String>,
+    pub setup_token: Option<String>,
 }
 
 pub async fn initial_setup(
@@ -50,6 +51,16 @@ pub async fn initial_setup(
             StatusCode::CONFLICT,
             "Initial setup has already been completed",
         ));
+    }
+
+    if let Ok(expected_tok) = std::env::var("NUVRA_SETUP_TOKEN") {
+        let expected = expected_tok.trim();
+        if !expected.is_empty() {
+            let provided = req.setup_token.as_deref().map(str::trim).unwrap_or("");
+            if provided != expected {
+                return Err(err(StatusCode::FORBIDDEN, "Invalid or missing setup token"));
+            }
+        }
     }
 
     let username = req.username.trim();

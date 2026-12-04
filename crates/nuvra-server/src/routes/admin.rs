@@ -138,6 +138,74 @@ pub async fn list_events(State(state): State<AppState>, auth: AuthUser) -> ApiRe
     Ok(Json(events))
 }
 
+#[derive(Deserialize)]
+pub struct ExportEventsQuery {
+    pub format: Option<String>,
+    pub limit: Option<i64>,
+}
+
+fn csv_escape(val: &str) -> String {
+    let safe = if matches!(val.chars().next(), Some('=' | '+' | '-' | '@')) {
+        format!("'{}", val)
+    } else {
+        val.to_string()
+    };
+    format!("\"{}\"", safe.replace('"', "\"\""))
+}
+
+pub async fn export_events(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<ExportEventsQuery>,
+) -> Result<impl axum::response::IntoResponse, crate::routes::ApiError> {
+    require_admin(&auth)?;
+    let limit = q.limit.unwrap_or(1000).clamp(1, 10_000);
+    let events = state
+        .db
+        .list_events(limit)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let fmt = q.format.as_deref().unwrap_or("json").to_ascii_lowercase();
+    if fmt == "csv" {
+        let mut csv = String::from("id,created_at,username,action,target,ip_address,details\n");
+        for e in &events {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{}\n",
+                csv_escape(&e.id),
+                csv_escape(&e.created_at),
+                csv_escape(&e.username),
+                csv_escape(&e.action),
+                csv_escape(&e.target),
+                csv_escape(&e.ip_address),
+                csv_escape(&e.details),
+            ));
+        }
+        Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"nuvra-audit-events.csv\"".to_string(),
+                ),
+            ],
+            csv,
+        ))
+    } else {
+        let body = serde_json::to_string_pretty(&events)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"nuvra-audit-events.json\"".to_string(),
+                ),
+            ],
+            body,
+        ))
+    }
+}
+
 // --- Instance & Services ---
 pub async fn get_instance(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
     require_admin(&auth)?;
