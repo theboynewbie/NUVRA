@@ -61,6 +61,15 @@ pub trait SystemBackend: Send + Sync {
     ) -> BackendResult<(u64, String)> {
         self.run_backup(config)
     }
+    fn run_full_backup_with_progress(
+        &self,
+        config: &BackupConfig,
+        sites: &[Site],
+        db_records: &[crate::models::Database],
+        _on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<(u64, String)> {
+        self.run_full_backup(config, sites, db_records)
+    }
     fn list_backup_snapshots(
         &self,
         _config: &BackupConfig,

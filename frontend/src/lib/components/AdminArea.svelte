@@ -89,6 +89,7 @@
   let backupBusy = $state(false);
   let backupProgress = $state(0);
   let backupStatusMsg = $state('');
+  let backupError = $state('');
   let testingTarget = $state<string | null>(null);
   let loadingSnapshots = $state(false);
   let restoringName = $state<string | null>(null);
@@ -163,6 +164,15 @@
         if (backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
           refreshSnapshots();
         }
+        try {
+          const p = await api('/admin/backups/progress');
+          if (p?.running) {
+            backupBusy = true;
+            backupProgress = p.percent || 10;
+            backupStatusMsg = p.message || 'Running...';
+            startBackupProgressPoll();
+          }
+        } catch {}
       } else if (sec === 'security') {
         firewallRules = await api('/admin/firewall');
         settings = await api('/admin/settings');
@@ -381,38 +391,59 @@
     }
   }
 
-  async function runBackupNow() {
-    if (backupScopeMode === 'selected' && (!backupCfg.selected_domains || backupCfg.selected_domains.length === 0)) {
-      onNotify('Select at least 1 website to backup', true);
-      return;
-    }
-    backupBusy = true;
-    backupProgress = 10;
-    backupStatusMsg = 'Preparing full backup...';
-    const timer = setInterval(async () => {
+  let backupPollTimer: any = null;
+
+  function startBackupProgressPoll(onDone?: () => void) {
+    if (backupPollTimer) clearInterval(backupPollTimer);
+    backupPollTimer = setInterval(async () => {
       try {
         const p = await api('/admin/backups/progress');
-        if (p && typeof p.percent === 'number' && p.percent > 0) {
-          backupProgress = p.percent;
-          if (p.message) backupStatusMsg = p.message;
+        if (!p) return;
+        if (typeof p.percent === 'number') backupProgress = p.percent;
+        if (p.message) backupStatusMsg = p.message;
+        if (!p.running) {
+          clearInterval(backupPollTimer);
+          backupPollTimer = null;
+          backupBusy = false;
+          restoringName = null;
+          if (p.error) {
+            backupError = p.error;
+            onNotify(p.error, true);
+          } else {
+            backupError = '';
+            onNotify(p.message || 'Operation completed');
+          }
+          backupRuns = await api('/admin/backups/runs').catch(() => backupRuns);
+          if (backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
+            refreshSnapshots();
+          }
+          if (onDone) onDone();
         }
       } catch {}
-    }, 500);
+    }, 800);
+  }
+
+  async function runBackupNow() {
+    if (backupScopeMode === 'selected' && (!backupCfg.selected_domains || backupCfg.selected_domains.length === 0)) {
+      backupError = 'Select at least 1 website to backup';
+      onNotify(backupError, true);
+      return;
+    }
+    backupError = '';
+    backupBusy = true;
+    backupProgress = 5;
+    backupStatusMsg = 'Starting background backup...';
     try {
       await api('/admin/backups/config', {
         method: 'PUT',
         body: JSON.stringify(buildBackupPayload()),
       });
       await api('/admin/backups/run', { method: 'POST' });
-      backupProgress = 100;
-      backupStatusMsg = 'Backup completed!';
-      await loadSection('backups');
-      onNotify('Full backup completed');
+      startBackupProgressPoll();
     } catch (e: any) {
-      onNotify(e.message, true);
-    } finally {
-      clearInterval(timer);
       backupBusy = false;
+      backupError = e.message;
+      onNotify(e.message, true);
     }
   }
 
@@ -455,20 +486,12 @@
     }
     restoreModalSnap = null;
     restoringName = snap.name;
+    backupError = '';
     backupBusy = true;
     backupProgress = 15;
     backupStatusMsg = `Downloading & restoring ${snap.name}...`;
-    const timer = setInterval(async () => {
-      try {
-        const p = await api('/admin/backups/progress');
-        if (p && typeof p.percent === 'number' && p.percent > 0) {
-          backupProgress = p.percent;
-          if (p.message) backupStatusMsg = p.message;
-        }
-      } catch {}
-    }, 500);
     try {
-      const res = await api('/admin/backups/restore', {
+      await api('/admin/backups/restore', {
         method: 'POST',
         body: JSON.stringify({
           source: snap.source,
@@ -476,15 +499,12 @@
           target_domains: targetDomains && targetDomains.length > 0 ? targetDomains : null,
         }),
       });
-      backupProgress = 100;
-      backupStatusMsg = res.message || 'Restore completed!';
-      onNotify(res.message || 'Restore completed');
+      startBackupProgressPoll();
     } catch (e: any) {
-      onNotify(e.message, true);
-    } finally {
-      clearInterval(timer);
       restoringName = null;
       backupBusy = false;
+      backupError = e.message;
+      onNotify(e.message, true);
     }
   }
 
@@ -889,6 +909,12 @@
             </button>
           </div>
         </div>
+
+        {#if backupError}
+          <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300">
+            {backupError}
+          </div>
+        {/if}
 
         {#if backupBusy}
           <div class="rounded-xl border border-teal-200/80 bg-teal-50/70 p-3.5 dark:border-teal-800/60 dark:bg-teal-950/30">

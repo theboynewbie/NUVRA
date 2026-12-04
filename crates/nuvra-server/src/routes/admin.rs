@@ -160,14 +160,19 @@ pub async fn reboot_instance(State(state): State<AppState>, auth: AuthUser) -> A
 }
 
 // --- Backups (rclone FTP / SFTP / Google Drive + Restore) ---
-static BACKUP_PROGRESS: OnceLock<Mutex<(bool, u8, String)>> = OnceLock::new();
+static BACKUP_PROGRESS: OnceLock<Mutex<(bool, u8, String, Option<String>)>> = OnceLock::new();
 static GDRIVE_OAUTH_STATES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn set_backup_progress(running: bool, percent: u8, msg: &str) {
-    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new())));
+fn set_backup_progress(running: bool, percent: u8, msg: &str, error: Option<String>) {
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
     if let Ok(mut guard) = lock.lock() {
-        *guard = (running, percent, msg.to_string());
+        *guard = (running, percent, msg.to_string(), error);
     }
+}
+
+fn is_backup_running() -> bool {
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
+    lock.lock().map(|g| g.0).unwrap_or(false)
 }
 
 #[derive(Serialize)]
@@ -175,18 +180,20 @@ pub struct BackupProgressResp {
     pub running: bool,
     pub percent: u8,
     pub message: String,
+    pub error: Option<String>,
 }
 
 pub async fn get_backup_progress(_auth: AuthUser) -> Json<BackupProgressResp> {
-    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new())));
-    let (running, percent, message) = lock
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
+    let (running, percent, message, error) = lock
         .lock()
         .map(|g| g.clone())
-        .unwrap_or((false, 0, String::new()));
+        .unwrap_or((false, 0, String::new(), None));
     Json(BackupProgressResp {
         running,
         percent,
         message,
+        error,
     })
 }
 
@@ -271,18 +278,26 @@ pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, Stri
     };
 
     let started = Utc::now().to_rfc3339();
-    set_backup_progress(true, 15, &format!("Archiving {} site(s) & databases...", sites.len()));
+    set_backup_progress(
+        true,
+        10,
+        &format!("Starting backup for {} site(s)...", sites.len()),
+        None,
+    );
     let backend = state.backend.clone();
     let cfg_clone = cfg.clone();
     let res = tokio::task::spawn_blocking(move || {
-        backend.run_full_backup(&cfg_clone, &sites, &db_records)
+        let cb = |pct: u8, msg: &str| {
+            set_backup_progress(true, pct, msg, None);
+        };
+        backend.run_full_backup_with_progress(&cfg_clone, &sites, &db_records, Some(&cb))
     })
     .await
     .map_err(|e| e.to_string())?;
 
     match res {
         Ok((size_bytes, message)) => {
-            set_backup_progress(false, 100, &message);
+            set_backup_progress(false, 100, &message, None);
             let run = BackupRun {
                 id: Uuid::new_v4().to_string(),
                 provider: provider_label,
@@ -297,7 +312,7 @@ pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, Stri
         }
         Err(e) => {
             let err_msg = e.to_string();
-            set_backup_progress(false, 0, &err_msg);
+            set_backup_progress(false, 0, "Backup failed", Some(err_msg.clone()));
             let run = BackupRun {
                 id: Uuid::new_v4().to_string(),
                 provider: provider_label,
@@ -313,13 +328,42 @@ pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, Stri
     }
 }
 
-pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupRun> {
+pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
     require_admin(&auth)?;
-    let run = execute_full_backup_job(&state)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.run", &run.provider, &run.message, &auth.ip);
-    Ok(Json(run))
+    if is_backup_running() {
+        return Err(err(StatusCode::CONFLICT, "A backup or restore job is already running"));
+    }
+    set_backup_progress(true, 5, "Starting background backup...", None);
+    let bg_state = state.clone();
+    let uid = auth.user.id.clone();
+    let uname = auth.user.username.clone();
+    let uip = auth.ip.clone();
+    tokio::spawn(async move {
+        match execute_full_backup_job(&bg_state).await {
+            Ok(run) => {
+                let _ = bg_state.db.log_event(
+                    Some(&uid),
+                    &uname,
+                    "admin.backup.run",
+                    &run.provider,
+                    &run.message,
+                    &uip,
+                );
+            }
+            Err(e) => {
+                set_backup_progress(false, 0, "Backup failed", Some(e.clone()));
+                let _ = bg_state.db.log_event(
+                    Some(&uid),
+                    &uname,
+                    "admin.backup.run",
+                    "backup",
+                    &format!("Failed: {}", e),
+                    &uip,
+                );
+            }
+        }
+    });
+    Ok(Json(json!({ "started": true, "message": "Backup started in background" })))
 }
 
 pub async fn list_backup_snapshots(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<BackupSnapshotInfo>> {
@@ -372,74 +416,87 @@ pub async fn restore_backup_snapshot(
     Json(req): Json<RestoreBackupReq>,
 ) -> ApiResult<Value> {
     require_admin(&auth)?;
+    if is_backup_running() {
+        return Err(err(StatusCode::CONFLICT, "A backup or restore job is already running"));
+    }
     let cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
-    set_backup_progress(true, 20, &format!("Downloading & restoring {}...", req.snapshot_name));
+    set_backup_progress(true, 20, &format!("Downloading & restoring {}...", req.snapshot_name), None);
 
-    let backend = state.backend.clone();
+    let bg_state = state.clone();
     let source = req.source.clone();
     let snapshot_name = req.snapshot_name.clone();
     let domains_filter: Option<Vec<String>> = match req.target_domains {
         Some(list) if !list.is_empty() => Some(list),
         _ => req.target_domain.map(|d| vec![d]),
     };
-    let restored = tokio::task::spawn_blocking(move || {
-        backend.restore_backup_snapshot(&cfg, &source, &snapshot_name, domains_filter.as_deref())
-    })
-    .await
-    .map_err(|e| {
-        set_backup_progress(false, 0, &e.to_string());
-        err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?
-    .map_err(|e| {
-        set_backup_progress(false, 0, &e.to_string());
-        err(StatusCode::BAD_GATEWAY, e.to_string())
-    })?;
+    let uid = auth.user.id.clone();
+    let uname = auth.user.username.clone();
+    let uip = auth.ip.clone();
 
-    let existing_sites = state.db.list_sites().unwrap_or_default();
-    let mut restored_domains = Vec::new();
-    for entry in restored {
-        restored_domains.push(entry.site.domain.clone());
-        let already_exists = existing_sites
-            .iter()
-            .any(|s| s.domain.eq_ignore_ascii_case(&entry.site.domain));
-        if !already_exists {
-            let _ = state.db.insert_site(&entry.site);
-            if let Some(ref db_name) = entry.db_name {
-                let _ = state.db.create_database(
-                    &entry.site.id,
-                    None,
-                    db_name,
-                    "utf8mb4",
-                    entry.db_user.as_deref(),
-                    entry.db_pass.as_deref(),
+    tokio::spawn(async move {
+        let backend = bg_state.backend.clone();
+        let snap_clone = snapshot_name.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            backend.restore_backup_snapshot(&cfg, &source, &snap_clone, domains_filter.as_deref())
+        })
+        .await;
+
+        match res {
+            Ok(Ok(restored)) => {
+                let existing_sites = bg_state.db.list_sites().unwrap_or_default();
+                let mut restored_domains = Vec::new();
+                for entry in restored {
+                    restored_domains.push(entry.site.domain.clone());
+                    let already_exists = existing_sites
+                        .iter()
+                        .any(|s| s.domain.eq_ignore_ascii_case(&entry.site.domain));
+                    if !already_exists {
+                        let _ = bg_state.db.insert_site(&entry.site);
+                        if let Some(ref db_name) = entry.db_name {
+                            let _ = bg_state.db.create_database(
+                                &entry.site.id,
+                                None,
+                                db_name,
+                                "utf8mb4",
+                                entry.db_user.as_deref(),
+                                entry.db_pass.as_deref(),
+                            );
+                        }
+                        let _ = bg_state.db.create_ssh_user(
+                            &entry.site.id,
+                            &entry.site.site_user,
+                            entry.db_pass.as_deref().unwrap_or("ChangeMe123!"),
+                            &entry.site.root_dir,
+                        );
+                    }
+                }
+                let msg = format!(
+                    "Restored {} site(s) from {}",
+                    restored_domains.len(),
+                    snapshot_name
+                );
+                set_backup_progress(false, 100, &msg, None);
+                let _ = bg_state.db.log_event(
+                    Some(&uid),
+                    &uname,
+                    "admin.backup.restore",
+                    &snapshot_name,
+                    &msg,
+                    &uip,
                 );
             }
-            let _ = state.db.create_ssh_user(
-                &entry.site.id,
-                &entry.site.site_user,
-                entry.db_pass.as_deref().unwrap_or("ChangeMe123!"),
-                &entry.site.root_dir,
-            );
+            Ok(Err(e)) => {
+                set_backup_progress(false, 0, "Restore failed", Some(e.to_string()));
+            }
+            Err(e) => {
+                set_backup_progress(false, 0, "Restore failed", Some(e.to_string()));
+            }
         }
-    }
+    });
 
-    let msg = format!(
-        "Restored {} site(s) from {}",
-        restored_domains.len(),
-        req.snapshot_name
-    );
-    set_backup_progress(false, 100, &msg);
-    let _ = state.db.log_event(
-        Some(&auth.user.id),
-        &auth.user.username,
-        "admin.backup.restore",
-        &req.snapshot_name,
-        &msg,
-        &auth.ip,
-    );
     Ok(Json(json!({
-        "message": msg,
-        "restored_sites": restored_domains
+        "started": true,
+        "message": format!("Restore from {} started in background", req.snapshot_name)
     })))
 }
 

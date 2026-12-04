@@ -236,12 +236,27 @@ pub fn run_full_backup(
     sites: &[Site],
     db_records: &[Database],
 ) -> BackendResult<(u64, String)> {
+    run_full_backup_with_progress(config, sites, db_records, None)
+}
+
+pub fn run_full_backup_with_progress(
+    config: &BackupConfig,
+    sites: &[Site],
+    db_records: &[Database],
+    on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+) -> BackendResult<(u64, String)> {
+    let report = |pct: u8, msg: &str| {
+        if let Some(cb) = on_progress {
+            cb(pct, msg);
+        }
+    };
     if !config.ftp_enabled && !config.gdrive_enabled {
         return Err(BackendError::CommandFailed(
             "Enable at least one destination (FTP/SFTP or Google Drive) before running backup".into(),
         ));
     }
 
+    report(10, "Preparing rclone & staging...");
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
 
@@ -310,6 +325,7 @@ pub fn run_full_backup(
     )?;
 
     // Pack manifest & SQL dumps first, then append each site's webroot directly (avoids 2x staging copies on disk)
+    report(30, &format!("Archiving {} website(s)...", manifest_sites.len()));
     let init_tar = Command::new("tar")
         .args([
             "-cf",
@@ -352,6 +368,7 @@ pub fn run_full_backup(
     }
 
     let comp_bin = resolve_parallel_gzip();
+    report(60, &format!("Compressing archive ({})...", comp_bin));
     let gzip_status = Command::new(comp_bin)
         .args(["-f", &raw_tar_path.to_string_lossy()])
         .status()?;
@@ -367,6 +384,7 @@ pub fn run_full_backup(
     let age_filter = format!("{}d", config.retention_days.max(1));
 
     if config.ftp_enabled {
+        report(78, "Uploading archive to FTP/SFTP...");
         let dir_spec = remote_spec("ftp_remote", &config.ftp_path, None);
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec("ftp_remote", &config.ftp_path, Some(&archive_name));
@@ -382,6 +400,7 @@ pub fn run_full_backup(
     }
 
     if config.gdrive_enabled {
+        report(85, "Uploading archive to Google Drive...");
         let dir_spec = remote_spec("gdrive_remote", &config.gdrive_path, None);
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec("gdrive_remote", &config.gdrive_path, Some(&archive_name));

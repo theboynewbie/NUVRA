@@ -540,6 +540,16 @@ impl SystemBackend for LinuxSystemBackend {
         crate::backup::run_full_backup(config, sites, db_records)
     }
 
+    fn run_full_backup_with_progress(
+        &self,
+        config: &BackupConfig,
+        sites: &[Site],
+        db_records: &[crate::models::Database],
+        on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<(u64, String)> {
+        crate::backup::run_full_backup_with_progress(config, sites, db_records, on_progress)
+    }
+
     fn list_backup_snapshots(
         &self,
         config: &BackupConfig,
