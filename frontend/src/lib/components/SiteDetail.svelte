@@ -1,5 +1,5 @@
 ﻿<script lang="ts">
-  import { api, getToken } from '../api';
+  import { api, apiUpload, getToken } from '../api';
   import PasswordInput from './PasswordInput.svelte';
 
   interface Props {
@@ -109,6 +109,8 @@
   let showNewFileModal = $state(false);
   let showNewFolderModal = $state(false);
   let uploadingFiles = $state(false);
+  let uploadProgress = $state<number | null>(null);
+  let uploadLabel = $state('');
   let fileUploadInput = $state<HTMLInputElement | null>(null);
   let newFolderName = $state('');
   let newFileName = $state('');
@@ -534,17 +536,24 @@
     const form = new FormData();
     for (const f of input.files) form.append('file', f);
     uploadingFiles = true;
+    uploadProgress = 0;
+    uploadLabel = input.files.length === 1 ? input.files[0].name : `${input.files.length} files`;
     try {
-      await api(`/sites/${site.id}/files/upload?path=${encodeURIComponent(currentDir)}`, {
-        method: 'POST',
-        body: form,
-      });
+      await apiUpload(
+        `/sites/${site.id}/files/upload?path=${encodeURIComponent(currentDir)}`,
+        form,
+        (pct) => {
+          uploadProgress = pct;
+        }
+      );
       await refreshFiles();
       onNotify('File uploaded');
     } catch (err: any) {
       onNotify(err.message, true);
     } finally {
       uploadingFiles = false;
+      uploadProgress = null;
+      uploadLabel = '';
       input.value = '';
     }
   }
@@ -1410,7 +1419,7 @@
               <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14" />
               </svg>
-              <span>{uploadingFiles ? 'Uploading...' : 'Add New'}</span>
+              <span>{uploadingFiles ? `Uploading ${uploadProgress ?? 0}%` : 'Add New'}</span>
             </button>
 
             {#if showAddMenu}
@@ -1590,6 +1599,21 @@
               />
             </div>
           </div>
+
+          {#if uploadingFiles}
+            <div class="border-b border-slate-200/80 bg-teal-50/60 px-5 py-3 dark:border-slate-800 dark:bg-teal-950/30">
+              <div class="mb-1.5 flex items-center justify-between text-xs font-medium text-teal-800 dark:text-teal-300">
+                <span class="truncate">Uploading {uploadLabel}...</span>
+                <span class="font-mono font-semibold tabular-nums">{uploadProgress ?? 0}%</span>
+              </div>
+              <div class="h-2 w-full overflow-hidden rounded-full bg-teal-100 dark:bg-slate-800">
+                <div
+                  class="h-full rounded-full bg-teal-600 transition-all duration-150"
+                  style={`width: ${uploadProgress ?? 0}%`}
+                ></div>
+              </div>
+            </div>
+          {/if}
 
           {#if editingFile}
             <div class="space-y-3 p-5">
