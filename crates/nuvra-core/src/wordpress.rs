@@ -4,12 +4,12 @@ use rand::Rng;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tar::Archive;
 
 const WP_TARBALL_URL: &str = "https://wordpress.org/latest.tar.gz";
-static WP_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static WP_CACHE_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
 
 fn extract_tarball_to_dir(tarball: &Path, dest_dir: &Path) -> BackendResult<()> {
     fs::create_dir_all(dest_dir)?;
@@ -67,7 +67,7 @@ fn download_tarball_to(cache_dir: &Path, cached_tarball: &Path) -> BackendResult
         .call()
         .map_err(|e| BackendError::CommandFailed(format!("Failed to download WordPress: {}", e)))?;
 
-    let tmp_tarball = cache_dir.join("wordpress-latest.tar.gz.tmp");
+    let tmp_tarball = PathBuf::from(format!("{}.tmp", cached_tarball.display()));
     let mut reader = resp.into_reader();
     let mut out = File::create(&tmp_tarball)?;
     let mut buf = [0u8; 64 * 1024];
@@ -98,9 +98,16 @@ fn unpack_to_cache_dir(cache_dir: &Path, cached_tarball: &Path, unpacked_dir: &P
 
 /// Ensures `cache_dir/wordpress-unpacked` exists and is ready for instant cloning.
 pub fn ensure_wordpress_cache(cache_dir: &Path) -> BackendResult<PathBuf> {
-    let lock = WP_CACHE_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
+    let lock = WP_CACHE_LOCK.get_or_init(|| RwLock::new(()));
+    {
+        let _read = lock.read().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
+        let unpacked_dir = cache_dir.join("wordpress-unpacked");
+        if unpacked_dir.join("wp-settings.php").exists() {
+            return Ok(unpacked_dir);
+        }
+    }
 
+    let _write = lock.write().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
     fs::create_dir_all(cache_dir)?;
     let unpacked_dir = cache_dir.join("wordpress-unpacked");
     if unpacked_dir.join("wp-settings.php").exists() {
@@ -117,11 +124,9 @@ pub fn ensure_wordpress_cache(cache_dir: &Path) -> BackendResult<PathBuf> {
 }
 
 /// Refreshes the cached WordPress tarball & unpacked directory if missing or older than `max_age_days`.
+/// Network download and unpacking happen outside the cache lock so concurrent site deployments are never blocked.
 /// Returns `Ok(true)` if refreshed, `Ok(false)` if still fresh.
 pub fn refresh_wordpress_cache_if_stale(cache_dir: &Path, max_age_days: u64) -> BackendResult<bool> {
-    let lock = WP_CACHE_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
-
     fs::create_dir_all(cache_dir)?;
     let unpacked_dir = cache_dir.join("wordpress-unpacked");
     let marker = unpacked_dir.join("wp-settings.php");
@@ -141,9 +146,34 @@ pub fn refresh_wordpress_cache_if_stale(cache_dir: &Path, max_age_days: u64) -> 
         return Ok(false);
     }
 
+    // Download & unpack into staging paths without holding the cache lock
+    let staging_tarball = cache_dir.join("wordpress-latest.refresh.tar.gz");
+    let staging_unpacked = cache_dir.join("wordpress-unpacked.refresh");
+    if staging_unpacked.exists() {
+        let _ = fs::remove_dir_all(&staging_unpacked);
+    }
+    download_tarball_to(cache_dir, &staging_tarball)?;
+    extract_tarball_to_dir(&staging_tarball, &staging_unpacked)?;
+
     let cached_tarball = cache_dir.join("wordpress-latest.tar.gz");
-    download_tarball_to(cache_dir, &cached_tarball)?;
-    unpack_to_cache_dir(cache_dir, &cached_tarball, &unpacked_dir)?;
+    let old_unpacked = cache_dir.join("wordpress-unpacked.old");
+
+    let lock = WP_CACHE_LOCK.get_or_init(|| RwLock::new(()));
+    {
+        let _write = lock.write().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
+        let _ = fs::rename(&staging_tarball, &cached_tarball);
+        if old_unpacked.exists() {
+            let _ = fs::remove_dir_all(&old_unpacked);
+        }
+        if unpacked_dir.exists() {
+            let _ = fs::rename(&unpacked_dir, &old_unpacked);
+        }
+        fs::rename(&staging_unpacked, &unpacked_dir)?;
+    }
+
+    if old_unpacked.exists() {
+        let _ = fs::remove_dir_all(&old_unpacked);
+    }
     Ok(true)
 }
 
@@ -166,6 +196,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> BackendResult<()> {
 pub fn download_and_extract_wordpress(target_dir: &Path, cache_dir: &Path) -> BackendResult<()> {
     fs::create_dir_all(target_dir)?;
     let unpacked_dir = ensure_wordpress_cache(cache_dir)?;
+
+    let lock = WP_CACHE_LOCK.get_or_init(|| RwLock::new(()));
+    let _read = lock.read().map_err(|_| BackendError::CommandFailed("Cache lock poisoned".into()))?;
 
     #[cfg(unix)]
     {
