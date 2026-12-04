@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -16,6 +17,8 @@ pub enum ValidationError {
     InvalidIpOrCidr(String),
     #[error("Invalid cron expression: {0}")]
     InvalidCron(String),
+    #[error("Invalid or restricted proxy URL: {0}")]
+    InvalidProxyUrl(String),
     #[error("Path traversal detected or invalid path")]
     PathTraversal,
 }
@@ -73,6 +76,71 @@ pub fn validate_cron(expr: &str) -> Result<(), ValidationError> {
     }
 }
 
+fn is_restricted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+pub fn validate_proxy_url(raw: &str) -> Result<(), ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';')
+    {
+        return Err(ValidationError::InvalidProxyUrl(raw.to_string()));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| ValidationError::InvalidProxyUrl(raw.to_string()))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ValidationError::InvalidProxyUrl(raw.to_string()));
+    }
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".local")
+        || host_lower == "metadata.google.internal"
+    {
+        return Err(ValidationError::InvalidProxyUrl(raw.to_string()));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_restricted_ip(ip) {
+            return Err(ValidationError::InvalidProxyUrl(raw.to_string()));
+        }
+    }
+    Ok(())
+}
+
 pub fn safe_join_path(root: &Path, rel: &str) -> Result<PathBuf, ValidationError> {
     let cleaned = rel.trim_start_matches(['/', '\\']);
     let rel_path = Path::new(cleaned);
@@ -104,5 +172,15 @@ mod tests {
         assert!(safe_join_path(root, "public/index.php").is_ok());
         assert!(safe_join_path(root, "../../etc/passwd").is_err());
         assert!(safe_join_path(root, "../secret").is_err());
+    }
+
+    #[test]
+    fn test_proxy_url_ssrf_blocked() {
+        assert!(validate_proxy_url("https://api.example.com/v1").is_ok());
+        assert!(validate_proxy_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:8080").is_err());
+        assert!(validate_proxy_url("http://10.0.0.5:3000").is_err());
+        assert!(validate_proxy_url("http://localhost:8443").is_err());
+        assert!(validate_proxy_url("file:///etc/passwd").is_err());
     }
 }

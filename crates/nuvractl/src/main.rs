@@ -206,12 +206,20 @@ fn create_site_cli(
     site_type: SiteType,
     vhost_template: VhostTemplate,
     site_user: String,
+    site_user_password: String,
     php_settings: Option<PhpSettings>,
     runtime_version: Option<String>,
     app_port: Option<u16>,
     proxy_url: Option<String>,
     wp_title: Option<String>,
 ) -> Result<(), String> {
+    nuvra_core::validation::validate_domain(&domain).map_err(|e| e.to_string())?;
+    nuvra_core::validation::validate_username(&site_user).map_err(|e| e.to_string())?;
+    if let Some(ref p_url) = proxy_url {
+        if !p_url.trim().is_empty() {
+            nuvra_core::validation::validate_proxy_url(p_url).map_err(|e| e.to_string())?;
+        }
+    }
     let root_dir = backend.site_root(&site_user, &domain).to_string_lossy().to_string();
     let now = Utc::now().to_rfc3339();
     let mut site = Site {
@@ -242,7 +250,15 @@ fn create_site_cli(
     };
     site.vhost_content = render_vhost(&site, None);
     backend.init_site_filesystem(&site).map_err(|e| e.to_string())?;
+    if !site_user_password.trim().is_empty() {
+        backend
+            .create_os_ssh_user(&site.site_user, &site.site_user, &site_user_password, &site.root_dir)
+            .map_err(|e| e.to_string())?;
+    }
     db.insert_site(&site).map_err(|e| e.to_string())?;
+    if !site_user_password.trim().is_empty() {
+        let _ = db.create_ssh_user(&site.id, &site.site_user, &site_user_password, &site.root_dir);
+    }
     println!("Site '{}' created successfully (ID: {})", domain, site.id);
     Ok(())
 }
@@ -287,26 +303,26 @@ fn main() {
                 Err(e) => Err(e.to_string()),
             }
         }
-        Commands::SiteAddWordpress { domain, title, site_user, site_user_password: _ } => {
-            create_site_cli(&db, &backend, domain, SiteType::WordPress, VhostTemplate::WordPress, site_user, Some(PhpSettings::default()), None, None, None, Some(title))
+        Commands::SiteAddWordpress { domain, title, site_user, site_user_password } => {
+            create_site_cli(&db, &backend, domain, SiteType::WordPress, VhostTemplate::WordPress, site_user, site_user_password, Some(PhpSettings::default()), None, None, None, Some(title))
         }
-        Commands::SiteAddPhp { domain, php_version, vhost_template, site_user, site_user_password: _ } => {
+        Commands::SiteAddPhp { domain, php_version, vhost_template, site_user, site_user_password } => {
             let mut php = PhpSettings::default();
             php.version = php_version;
             let tpl = VhostTemplate::from_str(&vhost_template).unwrap_or(VhostTemplate::GenericPhp);
-            create_site_cli(&db, &backend, domain, SiteType::Php, tpl, site_user, Some(php), None, None, None, None)
+            create_site_cli(&db, &backend, domain, SiteType::Php, tpl, site_user, site_user_password, Some(php), None, None, None, None)
         }
-        Commands::SiteAddNodejs { domain, nodejs_version, app_port, site_user, site_user_password: _ } => {
-            create_site_cli(&db, &backend, domain, SiteType::NodeJs, VhostTemplate::NodeJs, site_user, None, Some(nodejs_version), Some(app_port), None, None)
+        Commands::SiteAddNodejs { domain, nodejs_version, app_port, site_user, site_user_password } => {
+            create_site_cli(&db, &backend, domain, SiteType::NodeJs, VhostTemplate::NodeJs, site_user, site_user_password, None, Some(nodejs_version), Some(app_port), None, None)
         }
-        Commands::SiteAddPython { domain, python_version, app_port, site_user, site_user_password: _ } => {
-            create_site_cli(&db, &backend, domain, SiteType::Python, VhostTemplate::Python, site_user, None, Some(python_version), Some(app_port), None, None)
+        Commands::SiteAddPython { domain, python_version, app_port, site_user, site_user_password } => {
+            create_site_cli(&db, &backend, domain, SiteType::Python, VhostTemplate::Python, site_user, site_user_password, None, Some(python_version), Some(app_port), None, None)
         }
-        Commands::SiteAddStatic { domain, site_user, site_user_password: _ } => {
-            create_site_cli(&db, &backend, domain, SiteType::StaticHtml, VhostTemplate::StaticHtml, site_user, None, None, None, None, None)
+        Commands::SiteAddStatic { domain, site_user, site_user_password } => {
+            create_site_cli(&db, &backend, domain, SiteType::StaticHtml, VhostTemplate::StaticHtml, site_user, site_user_password, None, None, None, None, None)
         }
-        Commands::SiteAddReverseProxy { domain, reverse_proxy_url, site_user, site_user_password: _ } => {
-            create_site_cli(&db, &backend, domain, SiteType::ReverseProxy, VhostTemplate::ReverseProxy, site_user, None, None, None, Some(reverse_proxy_url), None)
+        Commands::SiteAddReverseProxy { domain, reverse_proxy_url, site_user, site_user_password } => {
+            create_site_cli(&db, &backend, domain, SiteType::ReverseProxy, VhostTemplate::ReverseProxy, site_user, site_user_password, None, None, None, Some(reverse_proxy_url), None)
         }
         Commands::SiteDelete { domain } => {
             match db.get_site(&domain) {

@@ -230,6 +230,11 @@ impl Db {
                 load_5m REAL NOT NULL,
                 load_15m REAL NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at);
+            CREATE INDEX IF NOT EXISTS idx_sites_site_user ON sites(site_user);
             "#,
         )?;
         Ok(())

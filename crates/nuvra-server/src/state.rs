@@ -1,8 +1,9 @@
+use crate::auth::LoginRateLimiter;
+use nuvra_core::models::{MetricPoint, ServerSettings};
 use nuvra_core::SystemBackend;
 use nuvra_db::Db;
 use std::sync::Arc;
-use tokio::sync::broadcast;
-use nuvra_core::models::MetricPoint;
+use tokio::sync::{broadcast, RwLock};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -10,4 +11,6 @@ pub struct AppState {
     pub backend: Arc<dyn SystemBackend>,
     pub metrics_tx: broadcast::Sender<MetricPoint>,
     pub data_dir: std::path::PathBuf,
+    pub server_settings: Arc<RwLock<ServerSettings>>,
+    pub login_limiter: Arc<LoginRateLimiter>,
 }

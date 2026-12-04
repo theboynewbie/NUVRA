@@ -1,6 +1,6 @@
 use axum::{
-    extract::FromRequestParts,
-    http::{header, request::Parts, StatusCode},
+    extract::{ConnectInfo, FromRequestParts},
+    http::{header, request::Parts, HeaderMap, StatusCode},
     Json,
 };
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
@@ -10,7 +10,10 @@ use nuvra_core::models::{PanelUser, UserRole};
 use rand::RngCore;
 use serde_json::json;
 use sha1::Sha1;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::state::AppState;
 
@@ -60,6 +63,120 @@ fn compute_totp(secret: &[u8], counter: u64) -> String {
         | ((u32::from(result[offset + 2]) & 0xff) << 8)
         | (u32::from(result[offset + 3]) & 0xff);
     format!("{:06}", code % 1_000_000)
+}
+
+pub fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> String {
+    if peer_ip.is_loopback() {
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .or_else(|| headers.get("x-real-ip"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                if let Ok(ip) = first.trim().parse::<IpAddr>() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    peer_ip.to_string()
+}
+
+struct AttemptState {
+    failures: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+}
+
+pub struct LoginRateLimiter {
+    entries: Mutex<HashMap<String, AttemptState>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn prune_if_large(map: &mut HashMap<String, AttemptState>, now: Instant) {
+        if map.len() > 2000 {
+            let cutoff = Duration::from_secs(900);
+            map.retain(|_, v| {
+                v.locked_until.map(|l| l > now).unwrap_or(false)
+                    || now.duration_since(v.window_start) < cutoff
+            });
+        }
+    }
+
+    pub fn check(&self, ip: &str, username: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap();
+        Self::prune_if_large(&mut map, now);
+        for key in [
+            format!("user:{}:{}", ip, username.trim().to_lowercase()),
+            format!("ip:{}", ip),
+        ] {
+            if let Some(st) = map.get(&key) {
+                if let Some(until) = st.locked_until {
+                    if until > now {
+                        return Err(until.duration_since(now).as_secs().max(1));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&self, ip: &str, username: &str) {
+        let now = Instant::now();
+        let window = Duration::from_secs(300);
+        let mut map = self.entries.lock().unwrap();
+        Self::prune_if_large(&mut map, now);
+
+        let user_key = format!("user:{}:{}", ip, username.trim().to_lowercase());
+        let u_entry = map.entry(user_key).or_insert(AttemptState {
+            failures: 0,
+            window_start: now,
+            locked_until: None,
+        });
+        if now.duration_since(u_entry.window_start) > window {
+            u_entry.failures = 0;
+            u_entry.window_start = now;
+            u_entry.locked_until = None;
+        }
+        u_entry.failures += 1;
+        if u_entry.failures >= 5 {
+            let exp = (u_entry.failures - 5).min(4);
+            let lock_secs = 60u64 * (1u64 << exp); // 60s, 120s, 240s, 480s, 960s
+            u_entry.locked_until = Some(now + Duration::from_secs(lock_secs));
+        }
+
+        let ip_key = format!("ip:{}", ip);
+        let ip_entry = map.entry(ip_key).or_insert(AttemptState {
+            failures: 0,
+            window_start: now,
+            locked_until: None,
+        });
+        if now.duration_since(ip_entry.window_start) > window {
+            ip_entry.failures = 0;
+            ip_entry.window_start = now;
+            ip_entry.locked_until = None;
+        }
+        ip_entry.failures += 1;
+        if ip_entry.failures >= 20 {
+            ip_entry.locked_until = Some(now + Duration::from_secs(300));
+        }
+    }
+
+    pub fn record_success(&self, ip: &str, username: &str) {
+        let mut map = self.entries.lock().unwrap();
+        map.remove(&format!("user:{}:{}", ip, username.trim().to_lowercase()));
+    }
 }
 
 pub struct AuthUser {
@@ -119,12 +236,12 @@ impl FromRequestParts<AppState> for AuthUser {
             ));
         }
 
-        let ip = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("127.0.0.1")
-            .to_string();
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+            .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+        let ip = extract_client_ip(&parts.headers, peer_ip);
 
         Ok(AuthUser { user, token, ip })
     }

@@ -321,6 +321,32 @@ impl Db {
         Ok(())
     }
 
+    pub fn delete_user_sessions(&self, user_id: &str) -> DbResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE user_id=?1", [user_id])?;
+        Ok(())
+    }
+
+    pub fn delete_other_user_sessions(&self, user_id: &str, keep_token: &str) -> DbResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id=?1 AND token != ?2",
+            params![user_id, keep_token],
+        )?;
+        Ok(())
+    }
+
+    pub fn cleanup_old_data(&self, metrics_days: i64, audit_days: i64) -> DbResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now_rfc = Utc::now().to_rfc3339();
+        let metrics_cutoff = Utc::now().timestamp() - (metrics_days * 86_400);
+        let audit_cutoff = (Utc::now() - chrono::Duration::days(audit_days)).to_rfc3339();
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [&now_rfc])?;
+        conn.execute("DELETE FROM metrics_history WHERE timestamp < ?1", [metrics_cutoff])?;
+        conn.execute("DELETE FROM audit_events WHERE created_at < ?1", [&audit_cutoff])?;
+        Ok(())
+    }
+
     // --- Sites ---
     fn map_site(r: &Row<'_>) -> rusqlite::Result<Site> {
         let aliases: Vec<String> =

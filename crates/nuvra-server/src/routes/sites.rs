@@ -113,6 +113,12 @@ pub async fn create_site(
     set_job_progress(job_id.as_deref(), 5, "Validating domain & user configuration...");
     validate_domain(&req.domain).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     validate_username(&req.site_user).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(ref p_url) = req.proxy_url {
+        if !p_url.trim().is_empty() {
+            nuvra_core::validation::validate_proxy_url(p_url)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+    }
     if state
         .db
         .list_sites()
@@ -341,11 +347,18 @@ pub async fn toggle_site_status(
     };
     site.vhost_content = render_vhost(&site, ssl_ref);
     site.updated_at = Utc::now().to_rfc3339();
-    state
-        .backend
-        .write_vhost_and_reload(&site.domain, &site.vhost_content)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = state.backend.set_site_app_running(&site, site.enabled);
+    let backend = state.backend.clone();
+    let site_for_bg = site.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        backend
+            .write_vhost_and_reload(&site_for_bg.domain, &site_for_bg.vhost_content)
+            .map_err(|e| e.to_string())?;
+        let _ = backend.set_site_app_running(&site_for_bg, site_for_bg.enabled);
+        Ok(())
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     state
         .db
         .update_site(&site)
@@ -379,9 +392,12 @@ pub async fn update_vhost(
     Json(req): Json<UpdateVhostReq>,
 ) -> ApiResult<Value> {
     let mut site = load_site_checked(&state, &auth, &id)?;
-    let msg = state
-        .backend
-        .write_vhost_and_reload(&site.domain, &req.vhost_content)
+    let backend = state.backend.clone();
+    let domain = site.domain.clone();
+    let vhost_content = req.vhost_content.clone();
+    let msg = tokio::task::spawn_blocking(move || backend.write_vhost_and_reload(&domain, &vhost_content))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     site.vhost_content = req.vhost_content;
     if let Some(h3) = req.http3_enabled {
@@ -420,7 +436,11 @@ pub async fn update_settings(
     if req.app_port.is_some() {
         site.app_port = req.app_port;
     }
-    if req.proxy_url.is_some() {
+    if let Some(ref p_url) = req.proxy_url {
+        if !p_url.trim().is_empty() {
+            nuvra_core::validation::validate_proxy_url(p_url)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
         site.proxy_url = req.proxy_url;
     }
     if req.runtime_version.is_some() {
@@ -432,13 +452,21 @@ pub async fn update_settings(
     if let Some(h3) = req.http3_enabled {
         site.http3_enabled = h3;
     }
-    if let Some(mut php) = req.php_settings {
-        php.version = state.backend.resolve_php_version(&php.version);
-        site.php_settings = Some(php);
-        let _ = state.backend.write_php_pool(&site);
-    }
-    site.vhost_content = render_vhost(&site, None);
-    let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    let req_php = req.php_settings;
+    let backend = state.backend.clone();
+    let mut site_bg = site.clone();
+    site = tokio::task::spawn_blocking(move || {
+        if let Some(mut php) = req_php {
+            php.version = backend.resolve_php_version(&php.version);
+            site_bg.php_settings = Some(php);
+            let _ = backend.write_php_pool(&site_bg);
+        }
+        site_bg.vhost_content = render_vhost(&site_bg, None);
+        let _ = backend.write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content);
+        site_bg
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state
         .db
         .update_site(&site)

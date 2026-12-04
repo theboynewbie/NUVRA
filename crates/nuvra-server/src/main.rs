@@ -85,12 +85,31 @@ async fn main() {
         }
     });
 
+    let cached_settings = db
+        .get_kv::<nuvra_core::models::ServerSettings>("server_settings")
+        .unwrap_or_default();
+
     let app_state = AppState {
-        db,
+        db: db.clone(),
         backend,
         metrics_tx,
         data_dir,
+        server_settings: Arc::new(tokio::sync::RwLock::new(cached_settings)),
+        login_limiter: Arc::new(auth::LoginRateLimiter::new()),
     };
+
+    // Periodic data retention cleanup (expired sessions, metrics > 30d, audit events > 180d)
+    let retention_db = db;
+    tokio::spawn(async move {
+        loop {
+            let db_clone = retention_db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db_clone.cleanup_old_data(30, 180);
+            })
+            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(21_600)).await;
+        }
+    });
 
     // Background scheduled backup runner (checks every 60s)
     let sched_state = app_state.clone();
@@ -227,6 +246,7 @@ async fn main() {
         .route("/phpmyadmin/*path", any(phpmyadmin::proxy_phpmyadmin))
         .fallback(embed::static_handler)
         .layer(middleware::from_fn_with_state(app_state.clone(), panel_basic_auth_mw))
+        .layer(middleware::from_fn(security_headers_mw))
         .layer(CorsLayer::permissive())
         .with_state(app_state);
 
@@ -234,7 +254,57 @@ async fn main() {
     let addr = format!("0.0.0.0:{}", port);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind server");
     info!("NUVRA Control Panel running at http://localhost:{}", port);
-    axum::serve(listener, app).await.expect("serve");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("serve");
+}
+
+async fn security_headers_mw(req: Request<Body>, next: Next) -> Response<Body> {
+    let path = req.uri().path().to_string();
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    if path.starts_with("/phpmyadmin") {
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            header::HeaderValue::from_static("SAMEORIGIN"),
+        );
+    } else {
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            header::HeaderValue::from_static("DENY"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            ),
+        );
+    }
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    res
 }
 
 async fn panel_basic_auth_mw(
@@ -246,10 +316,7 @@ async fn panel_basic_auth_mw(
         return next.run(req).await;
     }
 
-    let settings = state
-        .db
-        .get_kv::<nuvra_core::models::ServerSettings>("server_settings")
-        .unwrap_or_default();
+    let settings = state.server_settings.read().await.clone();
     if !settings.panel_basic_auth_enabled {
         return next.run(req).await;
     }

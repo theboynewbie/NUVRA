@@ -102,6 +102,10 @@ pub async fn update_user(
             req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         )
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pw_changed = req.password.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some();
+    if pw_changed || req.active == Some(false) {
+        let _ = state.db.delete_user_sessions(&id);
+    }
     let _ = state.db.log_event(
         Some(&auth.user.id),
         &auth.user.username,
@@ -197,9 +201,37 @@ pub async fn get_backup_progress(_auth: AuthUser) -> Json<BackupProgressResp> {
     })
 }
 
+const REDACTED_SECRET: &str = "********";
+
+fn redact_backup_config(mut cfg: BackupConfig) -> BackupConfig {
+    if !cfg.ftp_password.is_empty() {
+        cfg.ftp_password = REDACTED_SECRET.to_string();
+    }
+    if !cfg.gdrive_client_secret.is_empty() {
+        cfg.gdrive_client_secret = REDACTED_SECRET.to_string();
+    }
+    if !cfg.gdrive_token_json.is_empty() {
+        cfg.gdrive_token_json = REDACTED_SECRET.to_string();
+    }
+    cfg
+}
+
+fn merge_redacted_backup_secrets(incoming: &mut BackupConfig, existing: &BackupConfig) {
+    if incoming.ftp_password == REDACTED_SECRET {
+        incoming.ftp_password = existing.ftp_password.clone();
+    }
+    if incoming.gdrive_client_secret == REDACTED_SECRET {
+        incoming.gdrive_client_secret = existing.gdrive_client_secret.clone();
+    }
+    if incoming.gdrive_token_json == REDACTED_SECRET {
+        incoming.gdrive_token_json = existing.gdrive_token_json.clone();
+    }
+}
+
 pub async fn get_backup_config(State(state): State<AppState>, auth: AuthUser) -> ApiResult<BackupConfig> {
     require_admin(&auth)?;
-    Ok(Json(state.db.get_kv::<BackupConfig>("backup_config").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+    let cfg = state.db.get_kv::<BackupConfig>("backup_config").map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(redact_backup_config(cfg)))
 }
 
 pub async fn update_backup_config(
@@ -208,10 +240,12 @@ pub async fn update_backup_config(
     Json(mut cfg): Json<BackupConfig>,
 ) -> ApiResult<BackupConfig> {
     require_admin(&auth)?;
+    let existing = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
+    merge_redacted_backup_secrets(&mut cfg, &existing);
     cfg.updated_at = Utc::now().to_rfc3339();
     state.db.set_kv("backup_config", &cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.config", "backup_config", "Updated backup configuration", &auth.ip);
-    Ok(Json(cfg))
+    Ok(Json(redact_backup_config(cfg)))
 }
 
 #[derive(Deserialize)]
@@ -226,9 +260,13 @@ pub async fn test_backup_destination(
     Json(req): Json<TestBackupReq>,
 ) -> ApiResult<Value> {
     require_admin(&auth)?;
+    let existing = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
     let cfg = match req.config {
-        Some(c) => c,
-        None => state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default(),
+        Some(mut c) => {
+            merge_redacted_backup_secrets(&mut c, &existing);
+            c
+        }
+        None => existing,
     };
     let backend = state.backend.clone();
     let target = req.target.clone();
@@ -519,7 +557,13 @@ pub async fn gdrive_oauth_start(
     let mut cfg = state.db.get_kv::<BackupConfig>("backup_config").unwrap_or_default();
     cfg.gdrive_auth_mode = "oauth".to_string();
     cfg.gdrive_client_id = req.client_id.trim().to_string();
-    cfg.gdrive_client_secret = req.client_secret.trim().to_string();
+    let incoming_secret = req.client_secret.trim();
+    if incoming_secret != REDACTED_SECRET {
+        cfg.gdrive_client_secret = incoming_secret.to_string();
+    }
+    if cfg.gdrive_client_secret.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client Secret is required"));
+    }
     cfg.updated_at = Utc::now().to_rfc3339();
     state
         .db
@@ -730,7 +774,13 @@ pub async fn update_settings(
         panel_basic_auth_password_hash: new_pw_hash,
     };
     state.db.set_kv("server_settings", &settings).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    state.backend.apply_panel_settings(&settings).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    *state.server_settings.write().await = settings.clone();
+    let backend = state.backend.clone();
+    let settings_clone = settings.clone();
+    tokio::task::spawn_blocking(move || backend.apply_panel_settings(&settings_clone))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.settings.update", "server_settings", &format!("Updated settings (domain={:?}, tz={}, panel_basic_auth={})", settings.custom_domain, settings.timezone, settings.panel_basic_auth_enabled), &auth.ip);
     Ok(Json(settings))
 }

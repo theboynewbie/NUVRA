@@ -1,8 +1,13 @@
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 
-use crate::auth::{generate_totp_secret, verify_password, verify_totp, AuthUser};
+use crate::auth::{extract_client_ip, generate_totp_secret, verify_password, verify_totp, AuthUser};
 use crate::routes::{err, ApiResult};
 use crate::state::AppState;
 
@@ -26,8 +31,11 @@ pub struct InitialSetupReq {
 
 pub async fn initial_setup(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<InitialSetupReq>,
 ) -> ApiResult<Value> {
+    let client_ip = extract_client_ip(&headers, peer.ip());
     let count = state
         .db
         .count_users()
@@ -89,7 +97,7 @@ pub async fn initial_setup(
         "auth.setup",
         "panel",
         "Initial administrator account created",
-        "127.0.0.1",
+        &client_ip,
     );
 
     Ok(Json(json!({
@@ -107,43 +115,64 @@ pub struct LoginRequest {
 
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Value> {
+    let client_ip = extract_client_ip(&headers, peer.ip());
+    if let Err(retry_secs) = state.login_limiter.check(&client_ip, &req.username) {
+        let _ = state.db.log_event(
+            None,
+            &req.username,
+            "auth.login.locked",
+            "panel",
+            &format!("Login rate-limited ({}s remaining)", retry_secs),
+            &client_ip,
+        );
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many failed login attempts. Try again in {} seconds.", retry_secs),
+        ));
+    }
+
     let (user, hash, totp_secret) = match state.db.get_user_auth(&req.username) {
         Ok(res) => res,
         Err(_) => {
+            state.login_limiter.record_failure(&client_ip, &req.username);
             let _ = state.db.log_event(
                 None,
                 &req.username,
                 "auth.login.failed",
                 "panel",
                 "Failed login: unknown username",
-                "127.0.0.1",
+                &client_ip,
             );
             return Err(err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
         }
     };
 
     if !user.active {
+        state.login_limiter.record_failure(&client_ip, &req.username);
         let _ = state.db.log_event(
             Some(&user.id),
             &user.username,
             "auth.login.failed",
             "panel",
             "Failed login: account disabled",
-            "127.0.0.1",
+            &client_ip,
         );
         return Err(err(StatusCode::FORBIDDEN, "Account is disabled"));
     }
 
     if !verify_password(&req.password, &hash) {
+        state.login_limiter.record_failure(&client_ip, &req.username);
         let _ = state.db.log_event(
             Some(&user.id),
             &user.username,
             "auth.login.failed",
             "panel",
             "Failed login: invalid password",
-            "127.0.0.1",
+            &client_ip,
         );
         return Err(err(StatusCode::UNAUTHORIZED, "Invalid username or password"));
     }
@@ -160,10 +189,20 @@ pub async fn login(
         };
         let secret = totp_secret.unwrap_or_default();
         if !verify_totp(&secret, code) {
+            state.login_limiter.record_failure(&client_ip, &req.username);
+            let _ = state.db.log_event(
+                Some(&user.id),
+                &user.username,
+                "auth.login.failed",
+                "panel",
+                "Failed login: invalid 2FA code",
+                &client_ip,
+            );
             return Err(err(StatusCode::UNAUTHORIZED, "Invalid 2FA code"));
         }
     }
 
+    state.login_limiter.record_success(&client_ip, &req.username);
     let token = state
         .db
         .create_session(&user.id)
@@ -175,7 +214,7 @@ pub async fn login(
         "auth.login",
         "panel",
         "User logged in",
-        "127.0.0.1",
+        &client_ip,
     );
 
     Ok(Json(json!({
@@ -296,10 +335,10 @@ pub async fn update_profile(
         .filter(|s| !s.is_empty());
 
     if let Some(pw) = new_pw {
-        if pw.len() < 6 {
+        if pw.len() < 8 {
             return Err(err(
                 StatusCode::BAD_REQUEST,
-                "New password must be at least 6 characters",
+                "New password must be at least 8 characters",
             ));
         }
         let cur = req
@@ -331,6 +370,10 @@ pub async fn update_profile(
             new_pw,
         )
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    if new_pw.is_some() {
+        let _ = state.db.delete_other_user_sessions(&auth.user.id, &auth.token);
+    }
 
     let _ = state.db.log_event(
         Some(&auth.user.id),
