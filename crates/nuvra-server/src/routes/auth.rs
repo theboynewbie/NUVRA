@@ -1,14 +1,19 @@
 use axum::{
     extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
     Json,
 };
+use nuvra_core::models::UserRole;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 
-use crate::auth::{extract_client_ip, generate_totp_secret, verify_password, verify_totp, AuthUser};
-use crate::routes::{err, ApiResult};
+use crate::auth::{
+    build_clear_session_cookie, build_session_cookie, extract_client_ip, generate_totp_secret,
+    is_https_request, verify_password, verify_totp, AuthUser,
+};
+use crate::routes::{err, ApiError, ApiResult};
 use crate::state::AppState;
 
 pub async fn setup_status(State(state): State<AppState>) -> ApiResult<Value> {
@@ -34,7 +39,7 @@ pub async fn initial_setup(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<InitialSetupReq>,
-) -> ApiResult<Value> {
+) -> Result<impl IntoResponse, ApiError> {
     let client_ip = extract_client_ip(&headers, peer.ip());
     let count = state
         .db
@@ -100,10 +105,20 @@ pub async fn initial_setup(
         &client_ip,
     );
 
-    Ok(Json(json!({
-        "token": token,
-        "user": user
-    })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::SET_COOKIE,
+        build_session_cookie(&token, is_https_request(&headers)),
+    );
+
+    Ok((
+        resp_headers,
+        Json(json!({
+            "token": token,
+            "user": user,
+            "requires_2fa_setup": true
+        })),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -118,7 +133,7 @@ pub async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
-) -> ApiResult<Value> {
+) -> Result<impl IntoResponse, ApiError> {
     let client_ip = extract_client_ip(&headers, peer.ip());
     if let Err(retry_secs) = state.login_limiter.check(&client_ip, &req.username) {
         let _ = state.db.log_event(
@@ -181,10 +196,13 @@ pub async fn login(
         let code = match &req.totp_code {
             Some(c) if !c.trim().is_empty() => c,
             _ => {
-                return Ok(Json(json!({
-                    "requires_2fa": true,
-                    "message": "2FA code required"
-                })));
+                return Ok((
+                    HeaderMap::new(),
+                    Json(json!({
+                        "requires_2fa": true,
+                        "message": "2FA code required"
+                    })),
+                ));
             }
         };
         let secret = totp_secret.unwrap_or_default();
@@ -217,14 +235,29 @@ pub async fn login(
         &client_ip,
     );
 
-    Ok(Json(json!({
-        "token": token,
-        "user": user,
-        "requires_2fa": false
-    })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::SET_COOKIE,
+        build_session_cookie(&token, is_https_request(&headers)),
+    );
+    let requires_2fa_setup = user.role == UserRole::Admin && !user.totp_enabled;
+
+    Ok((
+        resp_headers,
+        Json(json!({
+            "token": token,
+            "user": user,
+            "requires_2fa": false,
+            "requires_2fa_setup": requires_2fa_setup
+        })),
+    ))
 }
 
-pub async fn logout(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+pub async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
     let _ = state.db.delete_session(&auth.token);
     let _ = state.db.log_event(
         Some(&auth.user.id),
@@ -234,11 +267,20 @@ pub async fn logout(State(state): State<AppState>, auth: AuthUser) -> ApiResult<
         "User logged out",
         &auth.ip,
     );
-    Ok(Json(json!({ "ok": true })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::SET_COOKIE,
+        build_clear_session_cookie(is_https_request(&headers)),
+    );
+    Ok((resp_headers, Json(json!({ "ok": true }))))
 }
 
 pub async fn me(auth: AuthUser) -> ApiResult<Value> {
-    Ok(Json(json!({ "user": auth.user })))
+    let requires_2fa_setup = auth.user.role == UserRole::Admin && !auth.user.totp_enabled;
+    Ok(Json(json!({
+        "user": auth.user,
+        "requires_2fa_setup": requires_2fa_setup
+    })))
 }
 
 pub async fn setup_2fa(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
@@ -288,6 +330,12 @@ pub async fn enable_2fa(
 }
 
 pub async fn disable_2fa(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+    if auth.user.role == UserRole::Admin {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Two-Factor Authentication is mandatory and cannot be disabled for Admin accounts",
+        ));
+    }
     state
         .db
         .set_user_totp(&auth.user.id, false, None)

@@ -131,20 +131,38 @@ async fn main() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let sock_path = std::env::var("NUVRA_AGENT_SOCK")
             .unwrap_or_else(|_| "/run/nuvra/agent.sock".to_string());
         if let Some(parent) = std::path::Path::new(&sock_path).parent() {
             let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
         let _ = std::fs::remove_file(&sock_path);
         match tokio::net::UnixListener::bind(&sock_path) {
             Ok(listener) => {
-                info!("nuvra-agent listening on Unix socket {}", sock_path);
+                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+                let allowed_uid: u32 = std::env::var("NUVRA_AGENT_ALLOWED_UID")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                info!("nuvra-agent listening on Unix socket {} (mode 0600, allowed_uid={})", sock_path, allowed_uid);
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
-                            let b = backend.clone();
-                            tokio::spawn(serve_stream(stream, b));
+                            match stream.peer_cred() {
+                                Ok(cred) if cred.uid() == 0 || cred.uid() == allowed_uid => {
+                                    let b = backend.clone();
+                                    tokio::spawn(serve_stream(stream, b));
+                                }
+                                Ok(cred) => {
+                                    error!("Rejected unauthorized Unix socket peer uid={}", cred.uid());
+                                }
+                                Err(e) => {
+                                    error!("Failed to read SO_PEERCRED: {}", e);
+                                }
+                            }
                         }
                         Err(e) => error!("Accept error: {}", e),
                     }

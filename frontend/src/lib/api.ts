@@ -1,22 +1,19 @@
 export function getToken(): string | null {
-  return localStorage.getItem('nuvra_token');
+  return null;
 }
 
-export function setToken(token: string | null) {
-  if (token) localStorage.setItem('nuvra_token', token);
-  else localStorage.removeItem('nuvra_token');
+export function setToken(_token: string | null) {
+  try {
+    localStorage.removeItem('nuvra_token');
+  } catch {}
 }
 
 export async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getToken();
   const headers = new Headers(init.headers || {});
   if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
-  const res = await fetch(`/api${path}`, { ...init, headers });
+  const res = await fetch(`/api${path}`, { ...init, credentials: 'same-origin', headers });
   const text = await res.text();
   let data: any = {};
   try {
@@ -38,10 +35,7 @@ export function apiUpload<T = any>(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api${path}`);
-    const token = getToken();
-    if (token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    }
+    xhr.withCredentials = true;
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) {
         onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));

@@ -1083,11 +1083,14 @@ pub async fn download_file(
         .get_site(&id)
         .map_err(|_| err(StatusCode::NOT_FOUND, "Site not found"))?;
 
-    let authorized = if let Some(token) = headers
+    let bearer_or_cookie = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-    {
+        .map(|s| s.to_string())
+        .or_else(|| crate::auth::extract_cookie_token(&headers));
+
+    let authorized = if let Some(ref token) = bearer_or_cookie {
         match state.db.get_session_user(token).ok().flatten() {
             Some(u) if u.active => match u.role {
                 UserRole::Admin | UserRole::SiteManager => true,

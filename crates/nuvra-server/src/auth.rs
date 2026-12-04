@@ -1,6 +1,6 @@
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::{header, request::Parts, HeaderMap, StatusCode},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
     Json,
 };
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
@@ -224,6 +224,46 @@ impl DownloadTicketStore {
     }
 }
 
+pub fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+    let cookie_hdr = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("nuvra_session=") {
+            let v = val.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+pub fn build_session_cookie(token: &str, secure: bool) -> HeaderValue {
+    let sec = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "nuvra_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{}",
+        token, sec
+    );
+    HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static("nuvra_session="))
+}
+
+pub fn build_clear_session_cookie(secure: bool) -> HeaderValue {
+    let sec = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "nuvra_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        sec
+    );
+    HeaderValue::from_str(&val).unwrap_or_else(|_| HeaderValue::from_static("nuvra_session=; Max-Age=0"))
+}
+
 pub struct AuthUser {
     pub user: PanelUser,
     pub token: String,
@@ -243,7 +283,8 @@ impl FromRequestParts<AppState> for AuthUser {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
-            .map(|s| s.to_string());
+            .map(|s| s.to_string())
+            .or_else(|| extract_cookie_token(&parts.headers));
 
         let token = token.ok_or_else(|| {
             (
@@ -283,14 +324,22 @@ impl FromRequestParts<AppState> for AuthUser {
 }
 
 pub fn require_admin(auth: &AuthUser) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if auth.user.role == UserRole::Admin {
-        Ok(())
-    } else {
-        Err((
+    if auth.user.role != UserRole::Admin {
+        return Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Admin privileges required" })),
-        ))
+        ));
     }
+    if !auth.user.totp_enabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Two-Factor Authentication (2FA) is mandatory for Admin accounts. Please complete 2FA setup.",
+                "requires_2fa_setup": true
+            })),
+        ));
+    }
+    Ok(())
 }
 
 pub fn can_access_site(auth: &AuthUser, site_id: &str) -> bool {
@@ -317,7 +366,7 @@ mod tests {
                 assigned_sites: assigned_sites.into_iter().map(String::from).collect(),
                 timezone: "UTC".into(),
                 active: true,
-                totp_enabled: false,
+                totp_enabled: true,
                 created_at: String::new(),
             },
             token: "tok".into(),

@@ -119,21 +119,19 @@
   }
 
   async function bootstrap() {
-    const token = getToken();
-    if (!token) {
-      await checkSetupStatus();
-      authChecking = false;
-      return;
-    }
+    setToken(null);
     try {
       const res = await api('/auth/me');
       user = res.user;
       needsSetup = false;
-      await loadDashboard();
-      await loadSites();
-      connectSse();
+      if (res.requires_2fa_setup || (user?.role === 'admin' && !user?.totp_enabled)) {
+        await open2faSetup();
+      } else {
+        await loadDashboard();
+        await loadSites();
+        connectSse();
+      }
     } catch {
-      setToken(null);
       user = null;
       await checkSetupStatus();
     } finally {
@@ -160,7 +158,7 @@
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
         }),
       });
-      setToken(res.token);
+      setToken(null);
       user = res.user;
       needsSetup = false;
       setupUsername = '';
@@ -169,10 +167,15 @@
       setupLast = '';
       setupPassword = '';
       setupConfirmPassword = '';
-      await loadDashboard();
-      await loadSites();
-      connectSse();
-      notify('Administrator account created');
+      if (res.requires_2fa_setup || (user?.role === 'admin' && !user?.totp_enabled)) {
+        await open2faSetup();
+        notify('Administrator account created. Please enable 2FA to continue.');
+      } else {
+        await loadDashboard();
+        await loadSites();
+        connectSse();
+        notify('Administrator account created');
+      }
     } catch (err: any) {
       notify(err.message, true);
     } finally {
@@ -197,14 +200,19 @@
         notify('Enter your 6-digit 2FA authenticator code');
         return;
       }
-      setToken(res.token);
+      setToken(null);
       user = res.user;
       requires2fa = false;
       loginPass = '';
       loginTotp = '';
-      await loadDashboard();
-      await loadSites();
-      connectSse();
+      if (res.requires_2fa_setup || (user?.role === 'admin' && !user?.totp_enabled)) {
+        await open2faSetup();
+        notify('2FA is mandatory for Admin accounts. Please complete setup.', true);
+      } else {
+        await loadDashboard();
+        await loadSites();
+        connectSse();
+      }
     } catch (err: any) {
       notify(err.message, true);
     } finally {
@@ -237,9 +245,8 @@
 
   function connectSse() {
     sseSource?.close();
-    const token = getToken();
-    if (!token) return;
-    sseSource = new EventSource(`/api/dashboard/stream?token=${encodeURIComponent(token)}`);
+    if (!user) return;
+    sseSource = new EventSource('/api/dashboard/stream');
     sseSource.addEventListener('metric', (ev: MessageEvent) => {
       try {
         const pt = JSON.parse(ev.data);
@@ -385,6 +392,9 @@
       show2faModal = false;
       totpVerifyCode = '';
       notify('2FA enabled');
+      await loadDashboard();
+      await loadSites();
+      connectSse();
     } catch (e: any) {
       notify(e.message, true);
     }
@@ -1684,14 +1694,23 @@
             <p class="mt-2 text-sm text-slate-500">2FA is currently active on your account.</p>
             <div class="mt-4 flex justify-end gap-2">
               <button type="button" onclick={() => (show2faModal = false)} class="rounded-lg border border-[#E2E8E9] px-3 py-1.5 text-sm dark:border-slate-700">Close</button>
-              <button type="button" onclick={disable2fa} class="rounded-lg bg-rose-600 px-3 py-1.5 text-sm text-white">Disable 2FA</button>
+              {#if user.role !== 'admin'}
+                <button type="button" onclick={disable2fa} class="rounded-lg bg-rose-600 px-3 py-1.5 text-sm text-white">Disable 2FA</button>
+              {/if}
             </div>
           {:else if totpSetup}
+            {#if user.role === 'admin'}
+              <p class="mt-1.5 text-xs font-medium text-amber-600 dark:text-amber-400">Two-Factor Authentication is mandatory for Administrator accounts.</p>
+            {/if}
             <p class="mt-2 text-xs text-slate-500">Add this Base32 secret to Google Authenticator / 1Password:</p>
             <code class="mt-2 block break-all rounded-lg bg-[#F5F7F7] p-2.5 font-mono text-xs dark:bg-slate-800">{totpSetup.secret}</code>
             <input type="text" placeholder="Enter 6-digit code" bind:value={totpVerifyCode} class="mt-3 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
             <div class="mt-4 flex justify-end gap-2">
-              <button type="button" onclick={() => (show2faModal = false)} class="rounded-lg border border-[#E2E8E9] px-3 py-1.5 text-sm dark:border-slate-700">Cancel</button>
+              {#if user.role === 'admin'}
+                <button type="button" onclick={handleLogout} class="rounded-lg border border-[#E2E8E9] px-3 py-1.5 text-sm dark:border-slate-700">Logout</button>
+              {:else}
+                <button type="button" onclick={() => (show2faModal = false)} class="rounded-lg border border-[#E2E8E9] px-3 py-1.5 text-sm dark:border-slate-700">Cancel</button>
+              {/if}
               <button type="button" onclick={confirmEnable2fa} class="rounded-lg bg-teal-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-teal-800">Verify & Enable</button>
             </div>
           {/if}
