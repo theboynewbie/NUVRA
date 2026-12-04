@@ -320,6 +320,7 @@ if [[ -f "${PMA_DIR}/index.php" ]]; then
 \$cfg['Servers'][\$i]['compress'] = false;
 \$cfg['Servers'][\$i]['AllowNoPassword'] = false;
 \$cfg['PmaAbsoluteUri'] = '/phpmyadmin/';
+\$cfg['AllowUserDropDatabase'] = true;
 \$cfg['TempDir'] = '${PMA_DIR}/tmp';
 EOF
 
