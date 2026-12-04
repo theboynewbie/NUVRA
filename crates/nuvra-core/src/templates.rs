@@ -180,6 +180,7 @@ pub fn render_vhost_with_wp_multisite(
   ssl_protocols TLSv1.2 TLSv1.3;
 {% endif %}
   server_name {{ server_names }};
+  client_max_body_size 128M;
 
   location / {
     proxy_pass http://127.0.0.1:6081;
@@ -219,6 +220,7 @@ pub fn render_vhost_with_wp_multisite(
   listen [::]:{listen_port};
 {backend_ssl_block}  server_name {{{{ server_names }}}};
   root {{{{ effective_root }}}};
+  client_max_body_size 128M;
 
   access_log /home/{{{{ site_user }}}}/logs/nginx/access.log;
   error_log /home/{{{{ site_user }}}}/logs/nginx/error.log;

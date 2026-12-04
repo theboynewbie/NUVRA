@@ -262,6 +262,9 @@ if ! install_from_release; then
 fi
 
 # Enable core LEMP + FTP services
+if [[ ! -f /etc/nginx/conf.d/nuvra-limits.conf ]]; then
+  echo "client_max_body_size 128M;" > /etc/nginx/conf.d/nuvra-limits.conf
+fi
 if [[ -f /etc/vsftpd.conf ]]; then
   sed -i 's/^#\?local_enable=.*/local_enable=YES/' /etc/vsftpd.conf
   sed -i 's/^#\?write_enable=.*/write_enable=YES/' /etc/vsftpd.conf
