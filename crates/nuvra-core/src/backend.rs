@@ -179,6 +179,9 @@ pub trait SystemBackend: Send + Sync {
     fn chmod_path(&self, site: &Site, rel: &str, mode: u32, recursive: bool) -> BackendResult<()>;
     fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()>;
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()>;
+    fn fix_file_ownership(&self, _site: &Site, _rel: &str) -> BackendResult<()> {
+        Ok(())
+    }
 }
 
 // --- Shared Real Filesystem Helpers ---

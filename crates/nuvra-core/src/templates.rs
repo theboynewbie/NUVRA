@@ -103,6 +103,9 @@ pub fn render_vhost_with_wp_multisite(
     fastcgi_intercept_errors on;
     fastcgi_index index.php;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 300;
     fastcgi_pass {{ php_socket }};
   }"#
         }
@@ -114,6 +117,9 @@ pub fn render_vhost_with_wp_multisite(
   location ~ \.php$ {
     include fastcgi_params;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 300;
     fastcgi_pass {{ php_socket }};
   }"#
         }
@@ -139,6 +145,9 @@ pub fn render_vhost_with_wp_multisite(
     fastcgi_intercept_errors on;
     fastcgi_index index.php;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 300;
     fastcgi_pass {{ php_socket }};
   }"#
             } else {
@@ -157,6 +166,9 @@ pub fn render_vhost_with_wp_multisite(
     fastcgi_intercept_errors on;
     fastcgi_index index.php;
     fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 300;
     fastcgi_pass {{ php_socket }};
   }"#
             }
@@ -214,6 +226,52 @@ pub fn render_vhost_with_wp_multisite(
 "#
     };
 
+    let mut security_locations = String::from(
+        r#"  location ~ /\.(?!well-known) {
+    deny all;
+    access_log off;
+    log_not_found off;
+  }"#,
+    );
+    if !matches!(
+        site.site_type,
+        SiteType::NodeJs | SiteType::Python | SiteType::ReverseProxy
+    ) {
+        security_locations.push_str(
+            r#"
+  location ~* \.(?:sql|bak|old|orig|swp)$ {
+    deny all;
+    access_log off;
+    log_not_found off;
+  }"#,
+        );
+    }
+    let is_wordpress = site.site_type == SiteType::WordPress
+        || matches!(
+            site.vhost_template,
+            VhostTemplate::WordPress | VhostTemplate::WooCommerce
+        );
+    if is_wordpress {
+        security_locations.push_str(
+            r#"
+  location = /xmlrpc.php {
+    deny all;
+    access_log off;
+    log_not_found off;
+  }
+  location = /wp-config.php {
+    deny all;
+    access_log off;
+    log_not_found off;
+  }
+  location ~* /(?:uploads|files)/.*\.php$ {
+    deny all;
+    access_log off;
+    log_not_found off;
+  }"#,
+        );
+    }
+
     let template_str = format!(
         r#"{varnish_frontend}server {{
   listen {listen_port};
@@ -247,16 +305,15 @@ pub fn render_vhost_with_wp_multisite(
   pagespeed on;
 {{% endif %}}
 
-{location_block}
+{security_locations}
 
-  location ~* /\.(?!well-known/) {{
-    deny all;
-  }}
+{location_block}
 }}
 "#,
         varnish_frontend = varnish_frontend,
         listen_port = listen_port,
         backend_ssl_block = backend_ssl_block,
+        security_locations = security_locations,
         location_block = location_block
     );
 
@@ -437,5 +494,31 @@ mod tests {
         let magento = render_vhost(&sample_site(SiteType::Php, VhostTemplate::Magento), None);
         assert_eq!(magento.matches("\n  root ").count(), 1);
         assert!(magento.contains("root /home/exuser/htdocs/pub;"));
+    }
+
+    #[test]
+    fn test_vhost_security_and_fastcgi_hardening() {
+        let wp = render_vhost(&sample_site(SiteType::WordPress, VhostTemplate::WordPress), None);
+        assert!(wp.contains("fastcgi_buffers 16 16k;"));
+        assert!(wp.contains("fastcgi_buffer_size 32k;"));
+        assert!(wp.contains("fastcgi_read_timeout 300;"));
+        assert!(wp.contains("location ~ /\\.(?!well-known)"));
+        assert!(wp.contains("location ~* \\.(?:sql|bak|old|orig|swp)$"));
+        assert!(wp.contains("location = /xmlrpc.php"));
+        assert!(wp.contains("location = /wp-config.php"));
+        assert!(wp.contains("location ~* /(?:uploads|files)/.*\\.php$"));
+        // Security regex rules must appear BEFORE `location ~ \.php$` so NGINX evaluates them first
+        let uploads_deny_idx = wp.find("location ~* /(?:uploads|files)/.*\\.php$").unwrap();
+        let php_idx = wp.find("location ~ \\.php$").unwrap();
+        assert!(uploads_deny_idx < php_idx);
+
+        let laravel = render_vhost(&sample_site(SiteType::Php, VhostTemplate::Laravel), None);
+        assert!(laravel.contains("fastcgi_buffers 16 16k;"));
+        assert!(laravel.contains("location ~* \\.(?:sql|bak|old|orig|swp)$"));
+        assert!(!laravel.contains("xmlrpc.php"));
+
+        let node = render_vhost(&sample_site(SiteType::NodeJs, VhostTemplate::NodeJs), None);
+        assert!(!node.contains("xmlrpc.php"));
+        assert!(!node.contains("fastcgi_buffers"));
     }
 }

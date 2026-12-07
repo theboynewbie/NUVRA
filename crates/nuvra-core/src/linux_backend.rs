@@ -13,7 +13,7 @@ use crate::models::{
 #[cfg(unix)]
 use crate::templates::{render_php_fpm_pool, render_varnish_vcl};
 #[cfg(unix)]
-use crate::validation::{validate_db_name, validate_domain, validate_username};
+use crate::validation::{safe_join_path, validate_db_name, validate_domain, validate_username};
 #[cfg(unix)]
 use crate::wordpress;
 #[cfg(unix)]
@@ -21,7 +21,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -173,6 +173,39 @@ impl LinuxSystemBackend {
         let owner = format!("{}:{}", site_user, site_user);
         let home = format!("/home/{}", site_user);
         let _ = Self::run_cmd("chown", &["-R", &owner, &home]);
+    }
+
+    fn chown_rel_path(site: &Site, rel: &str) {
+        let owner = format!("{}:{}", site.site_user, site.site_user);
+        let htdocs = Self::site_htdocs(site);
+        let target = if rel.trim().is_empty() {
+            htdocs.clone()
+        } else {
+            match safe_join_path(&htdocs, rel) {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+        if let Some(p) = target.to_str() {
+            let _ = Self::run_cmd("chown", &["-Rh", &owner, "--", p]);
+        }
+        // Also fix any newly created intermediate directories between target and htdocs owned by root
+        let mut cur = target.parent();
+        while let Some(dir) = cur {
+            if dir == htdocs.as_path() || !dir.starts_with(&htdocs) {
+                break;
+            }
+            let owned_by_root = fs::symlink_metadata(dir)
+                .map(|m| m.uid() == 0)
+                .unwrap_or(false);
+            if !owned_by_root {
+                break;
+            }
+            if let Some(d) = dir.to_str() {
+                let _ = Self::run_cmd("chown", &["-h", &owner, "--", d]);
+            }
+            cur = dir.parent();
+        }
     }
 
     fn site_htdocs(site: &Site) -> PathBuf {
@@ -1171,10 +1204,14 @@ impl SystemBackend for LinuxSystemBackend {
         fs_read_file_bytes(&Self::site_htdocs(site), rel)
     }
     fn write_file(&self, site: &Site, rel: &str, content: &[u8]) -> BackendResult<()> {
-        fs_write_file(&Self::site_htdocs(site), rel, content)
+        fs_write_file(&Self::site_htdocs(site), rel, content)?;
+        Self::chown_rel_path(site, rel);
+        Ok(())
     }
     fn mkdir(&self, site: &Site, rel: &str) -> BackendResult<()> {
-        fs_mkdir(&Self::site_htdocs(site), rel)
+        fs_mkdir(&Self::site_htdocs(site), rel)?;
+        Self::chown_rel_path(site, rel);
+        Ok(())
     }
     fn delete_path(&self, site: &Site, rel: &str) -> BackendResult<()> {
         fs_delete_path(&Self::site_htdocs(site), rel)
@@ -1183,15 +1220,25 @@ impl SystemBackend for LinuxSystemBackend {
         fs_rename_path(&Self::site_htdocs(site), from_rel, to_rel)
     }
     fn copy_path(&self, site: &Site, from_rel: &str, to_rel: &str) -> BackendResult<()> {
-        fs_copy_path(&Self::site_htdocs(site), from_rel, to_rel)
+        fs_copy_path(&Self::site_htdocs(site), from_rel, to_rel)?;
+        Self::chown_rel_path(site, to_rel);
+        Ok(())
     }
     fn chmod_path(&self, site: &Site, rel: &str, mode: u32, recursive: bool) -> BackendResult<()> {
         fs_chmod_path(&Self::site_htdocs(site), rel, mode, recursive)
     }
     fn compress_paths(&self, site: &Site, rel_paths: &[String], dest_rel: &str, format: &str) -> BackendResult<()> {
-        fs_compress_paths(&Self::site_htdocs(site), rel_paths, dest_rel, format)
+        fs_compress_paths(&Self::site_htdocs(site), rel_paths, dest_rel, format)?;
+        Self::chown_rel_path(site, dest_rel);
+        Ok(())
     }
     fn extract_archive(&self, site: &Site, archive_rel: &str, dest_rel: &str) -> BackendResult<()> {
-        fs_extract_archive(&Self::site_htdocs(site), archive_rel, dest_rel)
+        fs_extract_archive(&Self::site_htdocs(site), archive_rel, dest_rel)?;
+        Self::chown_rel_path(site, dest_rel);
+        Ok(())
+    }
+    fn fix_file_ownership(&self, site: &Site, rel: &str) -> BackendResult<()> {
+        Self::chown_rel_path(site, rel);
+        Ok(())
     }
 }

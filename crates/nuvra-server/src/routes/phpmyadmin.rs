@@ -1,6 +1,7 @@
+use crate::state::AppState;
 use axum::{
     body::Body,
-    extract::OriginalUri,
+    extract::{OriginalUri, State},
     http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode},
     response::IntoResponse,
 };
@@ -69,10 +70,35 @@ fn extract_query_param(query: &str, key: &str) -> Option<String> {
 }
 
 pub async fn proxy_phpmyadmin(
+    State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
     method: Method,
     req: Request<Body>,
 ) -> Response<Body> {
+    let session_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.to_string())
+        .or_else(|| crate::auth::extract_cookie_token(req.headers()));
+
+    let authenticated = session_token
+        .as_deref()
+        .and_then(|tok| state.db.get_session_user(tok).ok().flatten())
+        .map(|u| u.active)
+        .unwrap_or(false);
+
+    if !authenticated {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::response::Html(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Authentication Required</title></head><body style=\"font-family:system-ui,sans-serif;padding:2rem\"><h2>NUVRA Authentication Required</h2><p>Please <a href=\"/\">sign in to NUVRA Control Panel</a> first before accessing phpMyAdmin.</p></body></html>",
+            ),
+        )
+            .into_response();
+    }
+
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
@@ -126,8 +152,24 @@ pub async fn proxy_phpmyadmin(
         let lname = name.as_str().to_ascii_lowercase();
         if name == header::HOST
             || name == header::CONTENT_LENGTH
+            || name == header::AUTHORIZATION
             || lname.starts_with("x-nuvra-sso-")
         {
+            continue;
+        }
+        if name == header::COOKIE {
+            if let Ok(raw_cookie) = value.to_str() {
+                let filtered: Vec<&str> = raw_cookie
+                    .split(';')
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty() && !p.starts_with("nuvra_session="))
+                    .collect();
+                if !filtered.is_empty() {
+                    if let Ok(rval) = reqwest::header::HeaderValue::from_str(&filtered.join("; ")) {
+                        builder = builder.header(reqwest::header::COOKIE, rval);
+                    }
+                }
+            }
             continue;
         }
         if let (Ok(rname), Ok(rval)) = (

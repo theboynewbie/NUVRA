@@ -831,9 +831,25 @@
   <!-- Events -->
   {:else if active === 'events'}
     <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-      <div class="flex items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="text-base font-semibold">Audit Events</h2>
-        <input type="text" placeholder="Filter by action, user, target..." bind:value={eventFilter} class="rounded-xl border border-slate-200 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+        <div class="flex flex-wrap items-center gap-2">
+          <input type="text" placeholder="Filter by action, user, target..." bind:value={eventFilter} class="rounded-xl border border-slate-200 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800" />
+          <a
+            href="/api/admin/events/export?format=csv"
+            download="nuvra-audit-events.csv"
+            class="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Export CSV
+          </a>
+          <a
+            href="/api/admin/events/export?format=json"
+            download="nuvra-audit-events.json"
+            class="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Export JSON
+          </a>
+        </div>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">

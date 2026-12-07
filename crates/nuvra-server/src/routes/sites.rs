@@ -307,12 +307,16 @@ pub async fn delete_site(
         return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
     }
     let site = load_site_checked(&state, &auth, &id)?;
-    if let Ok(dbs) = state.db.list_site_databases(&site.id) {
+    let dbs = state.db.list_site_databases(&site.id).unwrap_or_default();
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let _ = tokio::task::spawn_blocking(move || {
         for db in dbs {
-            let _ = state.backend.drop_db(&db.name);
+            let _ = backend.drop_db(&db.name);
         }
-    }
-    let _ = state.backend.delete_site_filesystem(&site);
+        let _ = backend.delete_site_filesystem(&site_bg);
+    })
+    .await;
     state
         .db
         .delete_site(&site.id)
@@ -517,10 +521,16 @@ pub async fn create_database(
     let site = load_site_checked(&state, &auth, &id)?;
     validate_db_name(&req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let was_empty = state.db.list_site_databases(&site.id).map(|d| d.is_empty()).unwrap_or(false);
-    state
-        .backend
-        .create_db_and_user(&req.name, req.username.as_deref(), req.password.as_deref())
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let backend = state.backend.clone();
+    let db_name_bg = req.name.clone();
+    let db_user_bg = req.username.clone();
+    let db_pass_bg = req.password.clone();
+    tokio::task::spawn_blocking(move || {
+        backend.create_db_and_user(&db_name_bg, db_user_bg.as_deref(), db_pass_bg.as_deref())
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let db = state
         .db
         .create_database(
@@ -562,7 +572,9 @@ pub async fn delete_database(
         .into_iter()
         .find(|d| d.id == db_id || d.name == db_id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
-    let _ = state.backend.drop_db(&target.name);
+    let backend = state.backend.clone();
+    let target_name = target.name.clone();
+    let _ = tokio::task::spawn_blocking(move || backend.drop_db(&target_name)).await;
     state.db.delete_database(&target.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &target.name, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -591,10 +603,16 @@ pub async fn add_db_user(
         .find(|d| d.id == db_id || d.name == db_id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
     let ro = req.privilege == DbPrivilege::ReadOnly;
-    state
-        .backend
-        .create_db_user(&target.name, &req.username, &req.password, ro)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let backend = state.backend.clone();
+    let target_name = target.name.clone();
+    let req_user = req.username.clone();
+    let req_pass = req.password.clone();
+    tokio::task::spawn_blocking(move || {
+        backend.create_db_user(&target_name, &req_user, &req_pass, ro)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let u = state
         .db
         .add_db_user(&target.id, &req.username, &req.password, &req.privilege)
@@ -619,7 +637,9 @@ pub async fn delete_db_user(
         .flat_map(|d| d.users.into_iter())
         .find(|u| u.id == user_id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database user not found in this site"))?;
-    let _ = state.backend.drop_db_user(&target_user.username);
+    let backend = state.backend.clone();
+    let target_uname = target_user.username.clone();
+    let _ = tokio::task::spawn_blocking(move || backend.drop_db_user(&target_uname)).await;
     state.db.delete_db_user(&target_user.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.delete", &target_user.username, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -642,10 +662,16 @@ pub async fn export_database(
     let dest = std::path::PathBuf::from(&site.root_dir).join(&filename);
     let backend = state.backend.clone();
     let db_name_bg = db_name.clone();
-    let sql_dump = tokio::task::spawn_blocking(move || backend.export_db(&db_name_bg, &dest))
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let site_bg = site.clone();
+    let filename_bg = filename.clone();
+    let sql_dump = tokio::task::spawn_blocking(move || {
+        let dump = backend.export_db(&db_name_bg, &dest)?;
+        let _ = backend.fix_file_ownership(&site_bg, &filename_bg);
+        Ok::<String, nuvra_core::backend::BackendError>(dump)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.export", &db_name, &format!("Exported {} on {}", filename, site.domain), &auth.ip);
     Ok(Json(json!({ "file": filename, "sql": sql_dump })))
 }
@@ -677,9 +703,11 @@ pub async fn import_database(
                     &rel,
                 )
                 .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-                let msg = state
-                    .backend
-                    .import_db(&db_name, &src)
+                let backend = state.backend.clone();
+                let db_name_bg = db_name.clone();
+                let msg = tokio::task::spawn_blocking(move || backend.import_db(&db_name_bg, &src))
+                    .await
+                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
                     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.import", &db_name, &format!("Imported {} on {}", rel, site.domain), &auth.ip);
                 return Ok(Json(json!({ "message": msg })));
@@ -704,13 +732,18 @@ pub async fn open_phpmyadmin(
     let site = load_site_checked(&state, &auth, &id)?;
     let db_name = state
         .db
-        .list_site_databases(&id)
+        .list_site_databases(&site.id)
         .ok()
         .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id).map(|d| d.name))
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
 
     let read_only = body.map(|b| b.read_only).unwrap_or(false);
-    let url = match state.backend.create_pma_sso_session(&db_name, read_only) {
+    let backend = state.backend.clone();
+    let db_name_bg = db_name.clone();
+    let sso_res = tokio::task::spawn_blocking(move || backend.create_pma_sso_session(&db_name_bg, read_only))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let url = match sso_res {
         Ok(Some((sso_user, sso_pass))) => {
             let token = crate::routes::phpmyadmin::store_sso_token(
                 db_name.clone(),
@@ -744,18 +777,31 @@ pub async fn issue_letsencrypt(
     Path(id): Path<String>,
 ) -> ApiResult<SslCertificate> {
     let mut site = load_site_checked(&state, &auth, &id)?;
-    let cert = state
-        .backend
-        .issue_letsencrypt_ssl(&site)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Ok((cert_path, key_path)) = state.backend.write_ssl_files(
-        &site.domain,
-        &cert.cert_pem,
-        &cert.key_pem,
-        cert.chain_pem.as_deref(),
-    ) {
-        site.vhost_content = render_vhost(&site, Some((&cert_path, &key_path)));
-        let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let (cert, updated_vhost) = tokio::task::spawn_blocking(move || -> Result<(SslCertificate, Option<String>), String> {
+        let cert = backend
+            .issue_letsencrypt_ssl(&site_bg)
+            .map_err(|e| e.to_string())?;
+        let updated_vhost = if let Ok((cert_path, key_path)) = backend.write_ssl_files(
+            &site_bg.domain,
+            &cert.cert_pem,
+            &cert.key_pem,
+            cert.chain_pem.as_deref(),
+        ) {
+            let vhost = render_vhost(&site_bg, Some((&cert_path, &key_path)));
+            let _ = backend.write_vhost_and_reload(&site_bg.domain, &vhost);
+            Some(vhost)
+        } else {
+            None
+        };
+        Ok((cert, updated_vhost))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Some(vhost) = updated_vhost {
+        site.vhost_content = vhost;
         let _ = state.db.update_site(&site);
     }
     state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -791,14 +837,29 @@ pub async fn import_ssl(
         chain_pem: req.chain_pem,
         created_at: now.to_rfc3339(),
     };
-    if let Ok((cert_path, key_path)) = state.backend.write_ssl_files(
-        &site.domain,
-        &cert.cert_pem,
-        &cert.key_pem,
-        cert.chain_pem.as_deref(),
-    ) {
-        site.vhost_content = render_vhost(&site, Some((&cert_path, &key_path)));
-        let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let cert_pem = cert.cert_pem.clone();
+    let key_pem = cert.key_pem.clone();
+    let chain_pem = cert.chain_pem.clone();
+    let updated_vhost = tokio::task::spawn_blocking(move || {
+        if let Ok((cert_path, key_path)) = backend.write_ssl_files(
+            &site_bg.domain,
+            &cert_pem,
+            &key_pem,
+            chain_pem.as_deref(),
+        ) {
+            let vhost = render_vhost(&site_bg, Some((&cert_path, &key_path)));
+            let _ = backend.write_vhost_and_reload(&site_bg.domain, &vhost);
+            Some(vhost)
+        } else {
+            None
+        }
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(vhost) = updated_vhost {
+        site.vhost_content = vhost;
         let _ = state.db.update_site(&site);
     }
     state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1021,7 +1082,11 @@ pub async fn list_files(
     Query(q): Query<FilePathQuery>,
 ) -> ApiResult<Vec<FileEntry>> {
     let site = load_site_checked(&state, &auth, &id)?;
-    let entries = state.backend.list_files(&site, q.path.as_deref().unwrap_or(""))
+    let rel = q.path.unwrap_or_default();
+    let backend = state.backend.clone();
+    let entries = tokio::task::spawn_blocking(move || backend.list_files(&site, &rel))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(entries))
 }
@@ -1034,7 +1099,11 @@ pub async fn read_file_content(
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
     let rel = q.path.unwrap_or_default();
-    let content = state.backend.read_file(&site, &rel)
+    let rel_bg = rel.clone();
+    let backend = state.backend.clone();
+    let content = tokio::task::spawn_blocking(move || backend.read_file(&site, &rel_bg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "path": rel, "content": content })))
 }
@@ -1052,7 +1121,13 @@ pub async fn write_file_content(
     Json(req): Json<WriteFileReq>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.write_file(&site, &req.path, req.content.as_bytes())
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let path_bg = req.path.clone();
+    let content_bg = req.content;
+    tokio::task::spawn_blocking(move || backend.write_file(&site_bg, &path_bg, content_bg.as_bytes()))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.write", &req.path, &site.domain, &auth.ip);
     Ok(Json(json!({ "saved": true })))
@@ -1070,7 +1145,13 @@ pub async fn mkdir_file(
     Json(req): Json<MkdirReq>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.mkdir(&site, &req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let path_bg = req.path.clone();
+    tokio::task::spawn_blocking(move || backend.mkdir(&site_bg, &path_bg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.mkdir", &req.path, &site.domain, &auth.ip);
     Ok(Json(json!({ "created": true })))
 }
@@ -1132,6 +1213,11 @@ pub async fn upload_file(
                 .flush()
                 .await
                 .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            drop(out_file);
+            let backend = state.backend.clone();
+            let site_bg = site.clone();
+            let rel_bg = rel.clone();
+            let _ = tokio::task::spawn_blocking(move || backend.fix_file_ownership(&site_bg, &rel_bg)).await;
             uploaded.push(rel);
         }
     }
@@ -1246,7 +1332,14 @@ pub async fn rename_file(
     Json(req): Json<TransferFileReq>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.rename_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let from_bg = req.from.clone();
+    let to_bg = req.to.clone();
+    tokio::task::spawn_blocking(move || backend.rename_path(&site_bg, &from_bg, &to_bg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.rename", &format!("{} -> {}", req.from, req.to), &site.domain, &auth.ip);
     Ok(Json(json!({ "renamed": true })))
 }
@@ -1258,7 +1351,14 @@ pub async fn copy_file(
     Json(req): Json<TransferFileReq>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    state.backend.copy_path(&site, &req.from, &req.to).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let from_bg = req.from.clone();
+    let to_bg = req.to.clone();
+    tokio::task::spawn_blocking(move || backend.copy_path(&site_bg, &from_bg, &to_bg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.copy", &format!("{} -> {}", req.from, req.to), &site.domain, &auth.ip);
     Ok(Json(json!({ "copied": true })))
 }
@@ -1287,9 +1387,13 @@ pub async fn chmod_file(
     if parsed > 0o7777 {
         return Err(err(StatusCode::BAD_REQUEST, "Permission mode out of range (0000 - 7777)"));
     }
-    state
-        .backend
-        .chmod_path(&site, &req.path, parsed, req.recursive)
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let path_bg = req.path.clone();
+    let recursive = req.recursive;
+    tokio::task::spawn_blocking(move || backend.chmod_path(&site_bg, &path_bg, parsed, recursive))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(
         Some(&auth.user.id),
@@ -1310,7 +1414,13 @@ pub async fn delete_file(
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
     let target = q.path.unwrap_or_default();
-    state.backend.delete_path(&site, &target).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let target_bg = target.clone();
+    tokio::task::spawn_blocking(move || backend.delete_path(&site_bg, &target_bg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.delete", &target, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
