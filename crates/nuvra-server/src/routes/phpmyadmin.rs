@@ -25,6 +25,7 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(600))
             .build()
             .expect("reqwest client")
     })
@@ -135,10 +136,16 @@ pub async fn proxy_phpmyadmin(
     };
 
     let (parts, body) = req.into_parts();
-    let body_bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+    let body_bytes = match axum::body::to_bytes(body, 128 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => {
-            return (StatusCode::BAD_REQUEST, "Request body too large").into_response();
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::response::Html(
+                    "<h3>Upload too large for phpMyAdmin (max 128 MB)</h3><p>For large SQL files, please use NUVRA's built-in <strong>Import SQL</strong> button in the <strong>Databases</strong> tab (supports multi-GB streaming import).</p>",
+                ),
+            )
+                .into_response();
         }
     };
 
@@ -230,7 +237,19 @@ pub async fn proxy_phpmyadmin(
         }
     }
 
-    let resp_bytes = upstream.bytes().await.unwrap_or_default();
+    let resp_bytes = match upstream.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                axum::response::Html(format!(
+                    "<h3>phpMyAdmin upstream error</h3><p>{}</p><p>For large SQL imports, please use NUVRA's <strong>Import SQL</strong> button in the <strong>Databases</strong> tab.</p>",
+                    e
+                )),
+            )
+                .into_response();
+        }
+    };
     resp_builder
         .body(Body::from(resp_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

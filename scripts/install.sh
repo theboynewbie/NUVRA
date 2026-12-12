@@ -398,6 +398,10 @@ server {
   location ~ \.php\$ {
     include fastcgi_params;
     fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+    fastcgi_param PHP_VALUE "upload_max_filesize=128M \n post_max_size=128M \n memory_limit=512M \n max_execution_time=600 \n max_input_time=600";
+    fastcgi_buffers 16 16k;
+    fastcgi_buffer_size 32k;
+    fastcgi_read_timeout 600;
     fastcgi_pass unix:${pma_sock};
   }
 }
