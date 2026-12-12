@@ -150,6 +150,14 @@ pub trait SystemBackend: Send + Sync {
     fn create_pma_sso_session(&self, db_name: &str, read_only: bool) -> BackendResult<Option<(String, String)>>;
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String>;
     fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String>;
+    fn import_db_with_progress(
+        &self,
+        db_name: &str,
+        src_path: &Path,
+        _on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<String> {
+        self.import_db(db_name, src_path)
+    }
 
     // Site Security, SSH keys, Crons, SSL files
     fn write_ssl_files(

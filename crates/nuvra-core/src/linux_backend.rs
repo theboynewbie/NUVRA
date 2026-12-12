@@ -19,7 +19,7 @@ use crate::wordpress;
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
@@ -1059,18 +1059,165 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String> {
+        self.import_db_with_progress(db_name, src_path, None)
+    }
+
+    fn import_db_with_progress(
+        &self,
+        db_name: &str,
+        src_path: &Path,
+        on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<String> {
         validate_db_name(db_name)?;
-        let in_file = fs::File::open(src_path)?;
+        let meta = fs::metadata(src_path)?;
+        let file_size = meta.len().max(1);
+        let name_lower = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if let Some(cb) = on_progress {
+            cb(1, "Preparing MariaDB session for large import...");
+        }
+        // Best-effort raise server max_allowed_packet to >= 256MB for large WordPress serialized rows
+        let _ = Self::run_mysql_sql("SET GLOBAL max_allowed_packet = GREATEST(@@GLOBAL.max_allowed_packet, 268435456);");
+
         let mysql_bin = Self::resolve_trusted_bin("mysql");
-        let out = Command::new(&mysql_bin)
-            .args(["-u", "root", db_name])
-            .stdin(Stdio::from(in_file))
+        let mut child = Command::new(&mysql_bin)
+            .args([
+                "-u",
+                "root",
+                "--max_allowed_packet=512M",
+                "--default-character-set=utf8mb4",
+                "--init-command=SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO'; SET SESSION foreign_key_checks=0; SET SESSION unique_checks=0;",
+                db_name,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()?;
-        if !out.status.success() {
-            return Err(BackendError::CommandFailed(
-                String::from_utf8_lossy(&out.stderr).to_string(),
-            ));
+            .spawn()?;
+
+        let stderr_pipe = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let write_result: BackendResult<()> = (|| {
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| BackendError::CommandFailed("Failed to open mysql stdin".into()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, stdin);
+            writer.write_all(
+                b"SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO';\nSET SESSION foreign_key_checks=0;\nSET SESSION unique_checks=0;\n",
+            )?;
+
+            fn stream_sql_lines<R: Read>(
+                reader: R,
+                writer: &mut BufWriter<std::process::ChildStdin>,
+                total_hint: u64,
+                on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+            ) -> BackendResult<()> {
+                let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
+                let mut line = Vec::with_capacity(8192);
+                let mut processed: u64 = 0;
+                let mut last_pct: u8 = 1;
+                loop {
+                    line.clear();
+                    let n = buf_reader.read_until(b'\n', &mut line)?;
+                    if n == 0 {
+                        break;
+                    }
+                    processed = processed.saturating_add(n as u64);
+
+                    let needs_norm = line.windows(5).any(|w| w == b"0900_")
+                        || line.windows(11).any(|w| w == b"GTID_PURGED")
+                        || line.windows(6).any(|w| w == b"999999");
+
+                    if needs_norm {
+                        let s = String::from_utf8_lossy(&line);
+                        let trimmed = s.trim_start();
+                        if trimmed.starts_with("SET @@GLOBAL.GTID_PURGED")
+                            || trimmed.starts_with("SET @@SESSION.SQL_LOG_BIN")
+                        {
+                            continue;
+                        }
+                        let normalized = s
+                            .replace("utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci")
+                            .replace("utf8mb4_0900_as_ci", "utf8mb4_unicode_ci")
+                            .replace("utf8mb4_0900_as_cs", "utf8mb4_bin")
+                            .replace("utf8mb3_0900_ai_ci", "utf8_unicode_ci")
+                            .replace("/*M!999999\\- enable the sandbox mode */", "");
+                        writer.write_all(normalized.as_bytes())?;
+                    } else {
+                        writer.write_all(&line)?;
+                    }
+
+                    if let Some(cb) = on_progress {
+                        let pct = ((processed.saturating_mul(95)) / total_hint.max(1)).clamp(2, 97) as u8;
+                        if pct > last_pct {
+                            last_pct = pct;
+                            cb(pct, &format!("Importing SQL... ({:.1} MB processed)", processed as f64 / (1024.0 * 1024.0)));
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            if name_lower.ends_with(".zip") {
+                let f = fs::File::open(src_path)?;
+                let mut archive = zip::ZipArchive::new(f)
+                    .map_err(|e| BackendError::Archive(format!("Invalid zip archive: {}", e)))?;
+                let mut sql_idx: Option<(usize, u64)> = None;
+                for i in 0..archive.len() {
+                    let entry = archive
+                        .by_index(i)
+                        .map_err(|e| BackendError::Archive(e.to_string()))?;
+                    if !entry.is_dir() && entry.name().to_ascii_lowercase().ends_with(".sql") {
+                        sql_idx = Some((i, entry.size().max(1)));
+                        break;
+                    }
+                }
+                let (idx, uncomp_size) = sql_idx.ok_or_else(|| {
+                    BackendError::Archive("No .sql file found inside the zip archive".into())
+                })?;
+                let entry = archive
+                    .by_index(idx)
+                    .map_err(|e| BackendError::Archive(e.to_string()))?;
+                stream_sql_lines(entry, &mut writer, uncomp_size, on_progress)?;
+            } else if name_lower.ends_with(".gz") {
+                let f = fs::File::open(src_path)?;
+                let dec = flate2::read::GzDecoder::new(f);
+                // Compressed gzip is typically ~4-6x smaller than raw SQL
+                stream_sql_lines(dec, &mut writer, file_size.saturating_mul(5), on_progress)?;
+            } else {
+                let f = fs::File::open(src_path)?;
+                stream_sql_lines(f, &mut writer, file_size, on_progress)?;
+            }
+
+            writer.flush()?;
+            Ok(())
+        })();
+
+        let status = child.wait()?;
+        let stderr_msg = stderr_thread.join().unwrap_or_default();
+
+        write_result?;
+        if !status.success() {
+            let msg = if stderr_msg.trim().is_empty() {
+                format!("mysql exited with status {}", status)
+            } else {
+                stderr_msg.trim().to_string()
+            };
+            return Err(BackendError::CommandFailed(msg));
+        }
+        if let Some(cb) = on_progress {
+            cb(100, &format!("Imported into '{}'", db_name));
         }
         Ok(format!("Imported {} into {}", src_path.display(), db_name))
     }

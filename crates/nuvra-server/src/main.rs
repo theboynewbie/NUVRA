@@ -189,6 +189,7 @@ async fn main() {
         .route("/sites/:id/databases/:db_id/users/:user_id", delete(sites::delete_db_user))
         .route("/sites/:id/databases/:db_id/export", post(sites::export_database))
         .route("/sites/:id/databases/:db_id/import", post(sites::import_database))
+        .route("/sites/:id/databases/import-progress/:job_id", get(sites::get_db_import_progress))
         .route("/sites/:id/databases/:db_id/phpmyadmin", post(sites::open_phpmyadmin))
         .route("/sites/:id/ssl", get(sites::list_ssl))
         .route("/sites/:id/ssl/letsencrypt", post(sites::issue_letsencrypt))

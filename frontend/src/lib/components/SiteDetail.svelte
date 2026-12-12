@@ -64,6 +64,15 @@
   let extraDbUsername = $state('');
   let extraDbPassword = $state('');
   let extraDbPriv = $state<'read_write' | 'read_only'>('read_write');
+  let importDbModal = $state<{ id: string; name: string } | null>(null);
+  let importDbMode = $state<'upload' | 'existing'>('upload');
+  let importDbFile = $state<File | null>(null);
+  let importDbExistingPath = $state('');
+  let importDbFilesList = $state<any[]>([]);
+  let importingDb = $state(false);
+  let importDbPhase = $state('');
+  let importDbProgress = $state(0);
+  let importDbAbortCtrl = $state<AbortController | null>(null);
   const dbUserRows = $derived(
     databases.flatMap((db) =>
       (db.users || []).map((u: any) => ({
@@ -313,6 +322,126 @@
       onNotify('Database user deleted');
     } catch (e: any) {
       onNotify(e.message, true);
+    }
+  }
+
+  async function openImportDbModal(db: { id: string; name: string }) {
+    importDbModal = db;
+    importDbMode = 'upload';
+    importDbFile = null;
+    importDbExistingPath = '';
+    importDbPhase = '';
+    importDbProgress = 0;
+    try {
+      const entries = await api<any[]>(`/sites/${site.id}/files?path=`);
+      importDbFilesList = (entries || []).filter(
+        (f) => !f.is_dir && /\.(sql|sql\.gz|gz|zip)$/i.test(f.name)
+      );
+    } catch {
+      importDbFilesList = [];
+    }
+  }
+
+  function cancelImportDb() {
+    importDbAbortCtrl?.abort();
+  }
+
+  async function runImportDb(e: Event) {
+    e.preventDefault();
+    if (!importDbModal || importingDb) return;
+    const targetDb = importDbModal;
+    importingDb = true;
+    importDbProgress = 0;
+    let uploadedTempRel = '';
+    try {
+      let relPath = importDbExistingPath.trim();
+      let deleteAfter = false;
+
+      if (importDbMode === 'upload') {
+        if (!importDbFile) {
+          onNotify('Please select a .sql, .sql.gz, or .zip file', true);
+          importingDb = false;
+          return;
+        }
+        const f = importDbFile;
+        const extMatch = f.name.toLowerCase().match(/\.(sql\.gz|sql|gz|zip)$/);
+        const ext = extMatch ? extMatch[1] : 'sql';
+        const tempName = `.nuvra-import-${Date.now()}.${ext}`;
+        const renamedFile = new File([f], tempName, { type: f.type });
+        const ctrl = new AbortController();
+        importDbAbortCtrl = ctrl;
+        importDbPhase = `Uploading ${f.name}...`;
+        await apiUploadChunked(
+          site.id,
+          '',
+          renamedFile,
+          (p) => {
+            importDbProgress = Math.round(p.percent * 0.5);
+            importDbPhase = p.retrying
+              ? `Uploading ${f.name} (${formatBytes(p.loadedBytes)} / ${formatBytes(p.totalBytes)}) — retry ${p.retrying}/5...`
+              : `Uploading ${f.name} (${formatBytes(p.loadedBytes)} / ${formatBytes(p.totalBytes)})`;
+          },
+          ctrl.signal
+        );
+        importDbAbortCtrl = null;
+        uploadedTempRel = tempName;
+        relPath = tempName;
+        deleteAfter = true;
+      } else if (!relPath) {
+        onNotify('Please enter or select a SQL file path in site root', true);
+        importingDb = false;
+        return;
+      }
+
+      importDbPhase = `Starting import into ${targetDb.name}...`;
+      importDbProgress = importDbMode === 'upload' ? 50 : 5;
+      const startRes = await api<{ job_id?: string; message?: string }>(
+        `/sites/${site.id}/databases/${targetDb.id}/import`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ file: relPath, delete_after: deleteAfter, async_job: true }),
+        }
+      );
+
+      if (startRes.job_id) {
+        const jobId = startRes.job_id;
+        while (true) {
+          await new Promise((r) => setTimeout(r, 900));
+          const st = await api<{ status: string; percent: number; message: string }>(
+            `/sites/${site.id}/databases/import-progress/${encodeURIComponent(jobId)}`
+          );
+          if (importDbMode === 'upload') {
+            importDbProgress = 50 + Math.round((st.percent || 0) * 0.5);
+          } else {
+            importDbProgress = st.percent || 0;
+          }
+          importDbPhase = st.message || 'Importing SQL...';
+          if (st.status === 'done') {
+            break;
+          }
+          if (st.status === 'error') {
+            throw new Error(st.message || 'Database import failed');
+          }
+        }
+      }
+
+      importDbProgress = 100;
+      onNotify(`Imported SQL into ${targetDb.name}`);
+      importDbModal = null;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        onNotify('Database import upload cancelled', true);
+      } else {
+        onNotify(err?.message || 'Database import failed', true);
+      }
+      if (uploadedTempRel) {
+        api(`/sites/${site.id}/files?path=${encodeURIComponent(uploadedTempRel)}`, {
+          method: 'DELETE',
+        }).catch(() => {});
+      }
+    } finally {
+      importingDb = false;
+      importDbAbortCtrl = null;
     }
   }
 
@@ -1171,6 +1300,7 @@
                     <td class="px-6 py-4 font-semibold text-slate-900 dark:text-white">{db.name}</td>
                     <td class="px-6 py-4 font-mono text-xs text-slate-500 dark:text-slate-400">{db.charset}</td>
                     <td class="px-6 py-4 text-right space-x-4">
+                      <button type="button" onclick={() => openImportDbModal({ id: db.id, name: db.name })} class="text-sm font-medium text-emerald-700 hover:underline dark:text-emerald-400">Import SQL</button>
                       <button type="button" onclick={() => exportDb(db.id)} class="text-sm font-medium text-teal-700 hover:underline dark:text-teal-400">Export SQL</button>
                       <button type="button" onclick={() => removeDb(db.id)} class="text-sm font-medium text-rose-600 hover:underline">Delete</button>
                     </td>
@@ -1305,6 +1435,122 @@
             <div class="flex justify-end gap-2.5 pt-2">
               <button type="button" onclick={() => (showAddDbUserModal = false)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium dark:border-slate-700">Cancel</button>
               <button type="submit" class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Add Database User</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Import SQL Modal -->
+    {#if importDbModal}
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
+        <div class="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+          <div class="flex items-center justify-between bg-gradient-to-r from-[#0B1F24] via-[#0F2D33] to-[#114247] px-6 py-4 text-white">
+            <h3 class="text-lg font-bold">Import SQL into <span class="font-mono text-teal-300">{importDbModal.name}</span></h3>
+            <button
+              type="button"
+              disabled={importingDb}
+              onclick={() => (importDbModal = null)}
+              class="rounded-lg bg-white/10 px-3 py-1 text-sm text-teal-100 hover:bg-white/20 disabled:opacity-40"
+            >
+              Close
+            </button>
+          </div>
+          <form onsubmit={runImportDb} class="space-y-4 p-6">
+            <div class="flex gap-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+              <button
+                type="button"
+                disabled={importingDb}
+                onclick={() => (importDbMode = 'upload')}
+                class="flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition {importDbMode === 'upload' ? 'bg-white text-teal-800 shadow-xs dark:bg-slate-900 dark:text-teal-300' : 'text-slate-600 dark:text-slate-300'}"
+              >
+                Upload from Computer
+              </button>
+              <button
+                type="button"
+                disabled={importingDb}
+                onclick={() => (importDbMode = 'existing')}
+                class="flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition {importDbMode === 'existing' ? 'bg-white text-teal-800 shadow-xs dark:bg-slate-900 dark:text-teal-300' : 'text-slate-600 dark:text-slate-300'}"
+              >
+                Select File in Site Root
+              </button>
+            </div>
+
+            {#if importDbMode === 'upload'}
+              <div>
+                <label for="sqluploadfile" class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                  SQL / Gzip / Zip File (.sql, .sql.gz, .zip)
+                </label>
+                <input
+                  id="sqluploadfile"
+                  type="file"
+                  accept=".sql,.gz,.zip"
+                  disabled={importingDb}
+                  onchange={(ev) => {
+                    const inp = ev.target as HTMLInputElement;
+                    importDbFile = inp.files?.[0] || null;
+                  }}
+                  class="mt-1.5 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm file:mr-3 file:rounded-lg file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white dark:border-slate-700 dark:bg-slate-900"
+                />
+                <p class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  Supports large WordPress dumps (GB-scale, MySQL 8 collations auto-normalized for MariaDB) via chunked streaming.
+                </p>
+              </div>
+            {:else}
+              <div>
+                <label for="sqlexistingpath" class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                  Relative Path in <span class="font-mono text-xs">/htdocs</span>
+                </label>
+                <input
+                  id="sqlexistingpath"
+                  type="text"
+                  disabled={importingDb}
+                  bind:value={importDbExistingPath}
+                  placeholder="import_lppm.sql"
+                  class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900"
+                />
+                {#if importDbFilesList.length > 0}
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    {#each importDbFilesList as f}
+                      <button
+                        type="button"
+                        disabled={importingDb}
+                        onclick={() => (importDbExistingPath = f.path)}
+                        class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-700 hover:border-teal-500 hover:text-teal-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        {f.name} ({formatBytes(f.size)})
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            {#if importingDb}
+              <div class="rounded-xl border border-teal-200/80 bg-teal-50/70 p-3.5 dark:border-teal-800/60 dark:bg-teal-950/30">
+                <div class="mb-1.5 flex items-center justify-between gap-2 text-xs font-medium text-teal-800 dark:text-teal-300">
+                  <span class="truncate">{importDbPhase || 'Importing...'}</span>
+                  <span class="shrink-0 font-mono font-semibold tabular-nums">{importDbProgress}%</span>
+                </div>
+                <div class="h-2 w-full overflow-hidden rounded-full bg-teal-100 dark:bg-slate-800">
+                  <div class="h-full rounded-full bg-teal-600 transition-all duration-200" style={`width: ${importDbProgress}%`}></div>
+                </div>
+              </div>
+            {/if}
+
+            <div class="flex justify-end gap-2.5 pt-2">
+              {#if importingDb && importDbAbortCtrl}
+                <button type="button" onclick={cancelImportDb} class="rounded-xl border border-rose-300 px-4 py-2 text-sm font-semibold text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-400">
+                  Cancel Upload
+                </button>
+              {:else}
+                <button type="button" disabled={importingDb} onclick={() => (importDbModal = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium disabled:opacity-40 dark:border-slate-700">
+                  Cancel
+                </button>
+              {/if}
+              <button type="submit" disabled={importingDb} class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                {importingDb ? 'Importing...' : 'Start Import'}
+              </button>
             </div>
           </form>
         </div>

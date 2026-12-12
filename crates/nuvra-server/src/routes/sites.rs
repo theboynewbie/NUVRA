@@ -687,6 +687,64 @@ pub async fn export_database(
 #[derive(Deserialize, Default)]
 pub struct ImportDbReq {
     pub file: Option<String>,
+    #[serde(default)]
+    pub delete_after: bool,
+    #[serde(default)]
+    pub async_job: bool,
+}
+
+#[derive(Clone)]
+struct DbImportJobState {
+    site_id: String,
+    status: String,
+    percent: u8,
+    message: String,
+}
+
+static DB_IMPORT_PROGRESS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, DbImportJobState>>> =
+    std::sync::OnceLock::new();
+
+fn set_db_import_progress(job_id: &str, site_id: &str, status: &str, percent: u8, message: &str) {
+    let map = DB_IMPORT_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() > 200 {
+            guard.clear();
+        }
+        guard.insert(
+            job_id.to_string(),
+            DbImportJobState {
+                site_id: site_id.to_string(),
+                status: status.to_string(),
+                percent,
+                message: message.to_string(),
+            },
+        );
+    }
+}
+
+pub async fn get_db_import_progress(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, job_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    let map = DB_IMPORT_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let entry = map
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&job_id).cloned())
+        .filter(|e| e.site_id == site.id)
+        .unwrap_or(DbImportJobState {
+            site_id: site.id,
+            status: "running".to_string(),
+            percent: 0,
+            message: "Starting import...".to_string(),
+        });
+    Ok(Json(json!({
+        "status": entry.status,
+        "percent": entry.percent,
+        "message": entry.message,
+    })))
 }
 
 pub async fn import_database(
@@ -699,10 +757,12 @@ pub async fn import_database(
     let db_name = state
         .db
         .list_site_databases(&site.id)
-        .ok()
-        .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id || d.name == db_id))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .find(|d| d.id == db_id || d.name == db_id)
         .map(|d| d.name)
-        .unwrap_or(db_id);
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
+
     if let Some(Json(req)) = body {
         if let Some(rel) = req.file {
             if !rel.trim().is_empty() {
@@ -711,12 +771,78 @@ pub async fn import_database(
                     &rel,
                 )
                 .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+                if req.async_job {
+                    let job_id = Uuid::new_v4().to_string();
+                    set_db_import_progress(&job_id, &site.id, "running", 1, "Starting SQL import...");
+                    let state_bg = state.clone();
+                    let site_id_bg = site.id.clone();
+                    let site_domain_bg = site.domain.clone();
+                    let db_name_bg = db_name.clone();
+                    let rel_bg = rel.clone();
+                    let job_id_bg = job_id.clone();
+                    let delete_after = req.delete_after;
+                    let user_id_bg = auth.user.id.clone();
+                    let username_bg = auth.user.username.clone();
+                    let ip_bg = auth.ip.clone();
+
+                    tokio::spawn(async move {
+                        let backend = state_bg.backend.clone();
+                        let db_name_inner = db_name_bg.clone();
+                        let site_id_inner = site_id_bg.clone();
+                        let job_id_inner = job_id_bg.clone();
+                        let src_inner = src.clone();
+
+                        let res = tokio::task::spawn_blocking(move || {
+                            let cb = |pct: u8, msg: &str| {
+                                set_db_import_progress(&job_id_inner, &site_id_inner, "running", pct, msg);
+                            };
+                            backend.import_db_with_progress(&db_name_inner, &src_inner, Some(&cb))
+                        })
+                        .await;
+
+                        if delete_after {
+                            let _ = tokio::fs::remove_file(&src).await;
+                        }
+
+                        match res {
+                            Ok(Ok(msg)) => {
+                                set_db_import_progress(&job_id_bg, &site_id_bg, "done", 100, &msg);
+                                let _ = state_bg.db.log_event(
+                                    Some(&user_id_bg),
+                                    &username_bg,
+                                    "db.import",
+                                    &db_name_bg,
+                                    &format!("Imported {} on {}", rel_bg, site_domain_bg),
+                                    &ip_bg,
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                set_db_import_progress(&job_id_bg, &site_id_bg, "error", 0, &e.to_string());
+                            }
+                            Err(e) => {
+                                set_db_import_progress(&job_id_bg, &site_id_bg, "error", 0, &e.to_string());
+                            }
+                        }
+                    });
+
+                    return Ok(Json(json!({
+                        "job_id": job_id,
+                        "status": "running",
+                        "message": "Import started"
+                    })));
+                }
+
                 let backend = state.backend.clone();
                 let db_name_bg = db_name.clone();
-                let msg = tokio::task::spawn_blocking(move || backend.import_db(&db_name_bg, &src))
+                let src_bg = src.clone();
+                let res = tokio::task::spawn_blocking(move || backend.import_db(&db_name_bg, &src_bg))
                     .await
-                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
                     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                if req.delete_after {
+                    let _ = tokio::fs::remove_file(&src).await;
+                }
+                let msg = res.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.import", &db_name, &format!("Imported {} on {}", rel, site.domain), &auth.ip);
                 return Ok(Json(json!({ "message": msg })));
             }
