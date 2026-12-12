@@ -1,5 +1,5 @@
 ﻿<script lang="ts">
-  import { api, apiUpload, getToken } from '../api';
+  import { api, apiUploadChunked, getToken } from '../api';
   import PasswordInput from './PasswordInput.svelte';
 
   interface Props {
@@ -111,6 +111,8 @@
   let uploadingFiles = $state(false);
   let uploadProgress = $state<number | null>(null);
   let uploadLabel = $state('');
+  let uploadDetail = $state('');
+  let uploadAbortCtrl = $state<AbortController | null>(null);
   let fileUploadInput = $state<HTMLInputElement | null>(null);
   let newFolderName = $state('');
   let newFileName = $state('');
@@ -548,30 +550,61 @@
     }
   }
 
+  function cancelUpload() {
+    uploadAbortCtrl?.abort();
+  }
+
   async function uploadFiles(e: Event) {
     const input = e.target as HTMLInputElement;
     if (!input.files?.length) return;
-    const form = new FormData();
-    for (const f of input.files) form.append('file', f);
+    const files = Array.from(input.files);
+    const totalAllBytes = files.reduce((acc, f) => acc + f.size, 0);
+    const ctrl = new AbortController();
+    uploadAbortCtrl = ctrl;
     uploadingFiles = true;
     uploadProgress = 0;
-    uploadLabel = input.files.length === 1 ? input.files[0].name : `${input.files.length} files`;
+    uploadLabel = files.length === 1 ? files[0].name : `${files.length} files`;
+    uploadDetail = `0 B / ${formatBytes(totalAllBytes)}`;
+    let uploadedSoFar = 0;
     try {
-      await apiUpload(
-        `/sites/${site.id}/files/upload?path=${encodeURIComponent(currentDir)}`,
-        form,
-        (pct) => {
-          uploadProgress = pct;
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        if (files.length > 1) {
+          uploadLabel = `${f.name} (${i + 1}/${files.length})`;
         }
-      );
+        await apiUploadChunked(
+          site.id,
+          currentDir,
+          f,
+          (p) => {
+            const combinedLoaded = Math.min(totalAllBytes, uploadedSoFar + p.loadedBytes);
+            uploadProgress =
+              totalAllBytes > 0
+                ? Math.min(100, Math.round((combinedLoaded / totalAllBytes) * 100))
+                : p.percent;
+            uploadDetail = p.retrying
+              ? `${formatBytes(combinedLoaded)} / ${formatBytes(totalAllBytes)} — reconnecting (retry ${p.retrying}/5)...`
+              : `${formatBytes(combinedLoaded)} / ${formatBytes(totalAllBytes)}`;
+          },
+          ctrl.signal
+        );
+        uploadedSoFar += f.size;
+      }
+      uploadProgress = 100;
       await refreshFiles();
-      onNotify('File uploaded');
+      onNotify(files.length === 1 ? `Uploaded ${files[0].name}` : `${files.length} files uploaded`);
     } catch (err: any) {
-      onNotify(err.message, true);
+      if (err?.name === 'AbortError') {
+        onNotify('Upload cancelled', true);
+      } else {
+        onNotify(err?.message || 'Upload failed', true);
+      }
     } finally {
       uploadingFiles = false;
       uploadProgress = null;
       uploadLabel = '';
+      uploadDetail = '';
+      uploadAbortCtrl = null;
       input.value = '';
     }
   }
@@ -1620,9 +1653,18 @@
 
           {#if uploadingFiles}
             <div class="border-b border-slate-200/80 bg-teal-50/60 px-5 py-3 dark:border-slate-800 dark:bg-teal-950/30">
-              <div class="mb-1.5 flex items-center justify-between text-xs font-medium text-teal-800 dark:text-teal-300">
-                <span class="truncate">Uploading {uploadLabel}...</span>
-                <span class="font-mono font-semibold tabular-nums">{uploadProgress ?? 0}%</span>
+              <div class="mb-1.5 flex items-center justify-between gap-3 text-xs font-medium text-teal-800 dark:text-teal-300">
+                <span class="truncate">Uploading {uploadLabel}... {#if uploadDetail}<span class="font-normal text-teal-700/80 dark:text-teal-300/80">({uploadDetail})</span>{/if}</span>
+                <div class="flex shrink-0 items-center gap-2">
+                  <span class="font-mono font-semibold tabular-nums">{uploadProgress ?? 0}%</span>
+                  <button
+                    type="button"
+                    onclick={cancelUpload}
+                    class="rounded-md border border-rose-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-600 transition hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
               <div class="h-2 w-full overflow-hidden rounded-full bg-teal-100 dark:bg-slate-800">
                 <div

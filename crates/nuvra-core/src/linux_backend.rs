@@ -696,6 +696,10 @@ impl SystemBackend for LinuxSystemBackend {
                  \t\tproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
                  \t\tproxy_set_header X-Forwarded-Proto $scheme;\n\
                  \t\tproxy_buffering off;\n\
+                 \t\tproxy_request_buffering off;\n\
+                 \t\tproxy_connect_timeout 60s;\n\
+                 \t\tproxy_send_timeout 3600s;\n\
+                 \t\tproxy_read_timeout 3600s;\n\
                  \t}}\n\
                  }}\n",
                 domain = domain,

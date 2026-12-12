@@ -467,15 +467,23 @@ pub async fn update_settings(
         site.http3_enabled = h3;
     }
     let req_php = req.php_settings;
+    let site_bg_clone = site.clone();
     let backend = state.backend.clone();
-    let mut site_bg = site.clone();
+    let mut site_bg = site_bg_clone;
     site = tokio::task::spawn_blocking(move || {
         if let Some(mut php) = req_php {
             php.version = backend.resolve_php_version(&php.version);
             site_bg.php_settings = Some(php);
             let _ = backend.write_php_pool(&site_bg);
         }
-        site_bg.vhost_content = render_vhost(&site_bg, None);
+        let cert_p = format!("/etc/nginx/ssl/{}/fullchain.pem", site_bg.domain);
+        let key_p = format!("/etc/nginx/ssl/{}/privkey.pem", site_bg.domain);
+        let ssl_ref = if std::path::Path::new(&cert_p).exists() && std::path::Path::new(&key_p).exists() {
+            Some((cert_p.as_str(), key_p.as_str()))
+        } else {
+            None
+        };
+        site_bg.vhost_content = render_vhost(&site_bg, ssl_ref);
         let _ = backend.write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content);
         site_bg
     })
@@ -1156,6 +1164,44 @@ pub async fn mkdir_file(
     Ok(Json(json!({ "created": true })))
 }
 
+fn max_upload_bytes() -> Option<u64> {
+    let mb = std::env::var("NUVRA_MAX_UPLOAD_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(16384);
+    if mb == 0 {
+        None
+    } else {
+        Some(mb.saturating_mul(1024 * 1024))
+    }
+}
+
+fn validate_upload_id(upload_id: &str) -> Result<(), ApiError> {
+    if upload_id.len() < 8
+        || upload_id.len() > 64
+        || !upload_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid upload_id"));
+    }
+    Ok(())
+}
+
+fn validate_single_filename(filename: &str) -> Result<(), ApiError> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "Invalid filename"));
+    }
+    Ok(())
+}
+
 pub async fn upload_file(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1167,12 +1213,7 @@ pub async fn upload_file(
 
     let site = load_site_checked(&state, &auth, &id)?;
     let dir = q.path.unwrap_or_default();
-    let max_bytes: u64 = std::env::var("NUVRA_MAX_UPLOAD_MB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(512)
-        * 1024
-        * 1024;
+    let max_bytes = max_upload_bytes();
 
     let root = std::path::PathBuf::from(&site.root_dir);
     let mut uploaded = Vec::new();
@@ -1196,18 +1237,23 @@ pub async fn upload_file(
             let mut written: u64 = 0;
             while let Some(chunk) = field.chunk().await.map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))? {
                 written += chunk.len() as u64;
-                if written > max_bytes {
-                    drop(out_file);
-                    let _ = tokio::fs::remove_file(&dest).await;
-                    return Err(err(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        format!("Upload exceeds maximum allowed size ({} MB)", max_bytes / (1024 * 1024)),
-                    ));
+                if let Some(limit) = max_bytes {
+                    if written > limit {
+                        drop(out_file);
+                        let _ = tokio::fs::remove_file(&dest).await;
+                        return Err(err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "Upload exceeds maximum allowed size ({} MB). Set NUVRA_MAX_UPLOAD_MB=0 for unlimited.",
+                                limit / (1024 * 1024)
+                            ),
+                        ));
+                    }
                 }
                 out_file
                     .write_all(&chunk)
                     .await
-                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Disk write failed: {}", e)))?;
             }
             out_file
                 .flush()
@@ -1225,6 +1271,214 @@ pub async fn upload_file(
         let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "file.upload", &uploaded.join(", "), &site.domain, &auth.ip);
     }
     Ok(Json(json!({ "uploaded": uploaded })))
+}
+
+#[derive(Deserialize)]
+pub struct UploadChunkQuery {
+    pub path: Option<String>,
+    pub filename: String,
+    pub upload_id: String,
+    pub offset: u64,
+    pub total_size: u64,
+    #[serde(default)]
+    pub is_last: bool,
+}
+
+#[derive(Deserialize)]
+pub struct AbortChunkQuery {
+    pub path: Option<String>,
+    pub upload_id: String,
+}
+
+pub async fn upload_file_chunk(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<UploadChunkQuery>,
+    body: axum::body::Body,
+) -> ApiResult<Value> {
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    const MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+
+    let site = load_site_checked(&state, &auth, &id)?;
+    validate_upload_id(&q.upload_id)?;
+    validate_single_filename(&q.filename)?;
+
+    let max_bytes = max_upload_bytes();
+    if let Some(limit) = max_bytes {
+        if q.total_size > limit || q.offset > limit {
+            return Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Upload exceeds maximum allowed size ({} MB). Set NUVRA_MAX_UPLOAD_MB=0 for unlimited.",
+                    limit / (1024 * 1024)
+                ),
+            ));
+        }
+    }
+
+    let root = std::path::PathBuf::from(&site.root_dir);
+    let clean_dir = q.path.as_deref().unwrap_or("").trim_matches('/');
+    let rel = if clean_dir.is_empty() {
+        q.filename.clone()
+    } else {
+        format!("{}/{}", clean_dir, q.filename)
+    };
+    let dest = nuvra_core::validation::safe_join_path(&root, &rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let part_name = format!(".nuvra-upload-{}.part", q.upload_id);
+    let part_rel = if clean_dir.is_empty() {
+        part_name
+    } else {
+        format!("{}/{}", clean_dir, part_name)
+    };
+    let part_path = nuvra_core::validation::safe_join_path(&root, &part_rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    if let Some(parent) = part_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    let mut out_file = if q.offset == 0 {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part_path)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot create temp file: {}", e)))?
+    } else {
+        let meta = tokio::fs::metadata(&part_path).await.map_err(|_| {
+            err(
+                StatusCode::CONFLICT,
+                "Upload session expired or missing; please retry upload",
+            )
+        })?;
+        if meta.len() < q.offset {
+            return Err(err(
+                StatusCode::CONFLICT,
+                format!(
+                    "Upload offset mismatch (server has {} bytes, expected >= {})",
+                    meta.len(),
+                    q.offset
+                ),
+            ));
+        }
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot open temp file: {}", e)))?;
+        f.seek(std::io::SeekFrom::Start(q.offset))
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Seek failed: {}", e)))?;
+        f
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut chunk_written: u64 = 0;
+    while let Some(next) = stream.next().await {
+        let bytes = next.map_err(|e| err(StatusCode::BAD_REQUEST, format!("Chunk stream error: {}", e)))?;
+        chunk_written = chunk_written.saturating_add(bytes.len() as u64);
+        if chunk_written > MAX_CHUNK_BYTES {
+            return Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Single upload chunk exceeds 64 MB limit",
+            ));
+        }
+        let end_pos = q.offset.saturating_add(chunk_written);
+        if let Some(limit) = max_bytes {
+            if end_pos > limit {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Upload exceeds maximum allowed size ({} MB). Set NUVRA_MAX_UPLOAD_MB=0 for unlimited.",
+                        limit / (1024 * 1024)
+                    ),
+                ));
+            }
+        }
+        out_file
+            .write_all(&bytes)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Disk write failed: {}", e)))?;
+    }
+
+    let end_pos = q.offset.saturating_add(chunk_written);
+    if q.is_last {
+        if end_pos != q.total_size {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Incomplete final chunk (received {} bytes, expected {} bytes)",
+                    end_pos, q.total_size
+                ),
+            ));
+        }
+        out_file
+            .set_len(end_pos)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Finalize truncate failed: {}", e)))?;
+        out_file
+            .flush()
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Flush failed: {}", e)))?;
+        drop(out_file);
+
+        tokio::fs::rename(&part_path, &dest)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to finalize upload: {}", e)))?;
+
+        let backend = state.backend.clone();
+        let site_bg = site.clone();
+        let rel_bg = rel.clone();
+        let _ = tokio::task::spawn_blocking(move || backend.fix_file_ownership(&site_bg, &rel_bg)).await;
+
+        let _ = state.db.log_event(
+            Some(&auth.user.id),
+            &auth.user.username,
+            "file.upload",
+            &rel,
+            &site.domain,
+            &auth.ip,
+        );
+        Ok(Json(json!({ "completed": true, "path": rel, "received": end_pos })))
+    } else {
+        out_file
+            .flush()
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Flush failed: {}", e)))?;
+        Ok(Json(json!({ "completed": false, "received": end_pos })))
+    }
+}
+
+pub async fn abort_upload_chunk(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<AbortChunkQuery>,
+) -> ApiResult<Value> {
+    let site = load_site_checked(&state, &auth, &id)?;
+    validate_upload_id(&q.upload_id)?;
+    let root = std::path::PathBuf::from(&site.root_dir);
+    let clean_dir = q.path.as_deref().unwrap_or("").trim_matches('/');
+    let part_name = format!(".nuvra-upload-{}.part", q.upload_id);
+    let part_rel = if clean_dir.is_empty() {
+        part_name
+    } else {
+        format!("{}/{}", clean_dir, part_name)
+    };
+    let part_path = nuvra_core::validation::safe_join_path(&root, &part_rel)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = tokio::fs::remove_file(&part_path).await;
+    Ok(Json(json!({ "aborted": true })))
 }
 
 #[derive(Deserialize)]

@@ -203,6 +203,12 @@ async fn main() {
         .route("/sites/:id/files/content", get(sites::read_file_content).put(sites::write_file_content))
         .route("/sites/:id/files/mkdir", post(sites::mkdir_file))
         .route("/sites/:id/files/upload", post(sites::upload_file).layer(DefaultBodyLimit::disable()))
+        .route(
+            "/sites/:id/files/upload/chunk",
+            post(sites::upload_file_chunk)
+                .delete(sites::abort_upload_chunk)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route("/sites/:id/files/download", get(sites::download_file))
         .route("/sites/:id/files/download-ticket", post(sites::create_download_ticket))
         .route("/sites/:id/files/rename", post(sites::rename_file))
