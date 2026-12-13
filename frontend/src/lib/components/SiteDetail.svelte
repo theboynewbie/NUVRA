@@ -4,12 +4,14 @@
 
   interface Props {
     site: any;
+    tab?: string;
+    onTabChange?: (tab: string) => void;
     onBack: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
     onSiteUpdated: (site: any) => void;
   }
 
-  let { site, onBack, onNotify, onSiteUpdated }: Props = $props();
+  let { site, tab = 'vhost', onTabChange, onBack, onNotify, onSiteUpdated }: Props = $props();
 
   const tabs = [
     { id: 'vhost', label: 'Vhost' },
@@ -24,7 +26,13 @@
     { id: 'logs', label: 'Logs' },
   ] as const;
 
-  let activeTab = $state<string>('vhost');
+  let internalActiveTab = $state<string>('vhost');
+  const activeTab = $derived(onTabChange ? (tab || 'vhost') : internalActiveTab);
+
+  function selectTab(id: string) {
+    internalActiveTab = id;
+    onTabChange?.(id);
+  }
   let busy = $state(false);
 
   // 1. Vhost
@@ -1127,7 +1135,7 @@
         type="button"
         role="tab"
         aria-selected={activeTab === t.id}
-        onclick={() => (activeTab = t.id)}
+        onclick={() => selectTab(t.id)}
         class="rounded-xl px-3.5 py-2 text-sm font-semibold transition {activeTab === t.id
           ? 'bg-teal-700 text-white shadow-xs'
           : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"

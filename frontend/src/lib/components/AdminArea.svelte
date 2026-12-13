@@ -4,10 +4,12 @@
 
   interface Props {
     serverInfo: any;
+    section?: string;
+    onSectionChange?: (section: string) => void;
     onNotify: (msg: string, isError?: boolean) => void;
   }
 
-  let { serverInfo, onNotify }: Props = $props();
+  let { serverInfo, section = 'users', onSectionChange, onNotify }: Props = $props();
 
   const sections = [
     { id: 'users', label: 'Users (RBAC)' },
@@ -19,7 +21,13 @@
     { id: 'cloud', label: 'Cloud & Cloudflare' },
   ] as const;
 
-  let active = $state<string>('users');
+  let internalActive = $state<string>('users');
+  const active = $derived(onSectionChange ? (section || 'users') : internalActive);
+
+  function selectSection(id: string) {
+    internalActive = id;
+    onSectionChange?.(id);
+  }
 
   // Users
   let users = $state<any[]>([]);
@@ -946,7 +954,7 @@
         type="button"
         role="tab"
         aria-selected={active === s.id}
-        onclick={() => (active = s.id)}
+        onclick={() => selectSection(s.id)}
         class="rounded-xl px-4 py-2 text-sm font-semibold transition {active === s.id
           ? 'bg-teal-700 text-white shadow-xs'
           : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"

@@ -14,6 +14,80 @@
   let mobileMenuOpen = $state(false);
   let view = $state<'dashboard' | 'sites' | 'admin'>('dashboard');
   let selectedSite = $state<any>(null);
+  let adminSection = $state<string>('users');
+  let siteTab = $state<string>('vhost');
+  let routeReady = $state(false);
+
+  const ADMIN_SECTIONS = ['users', 'events', 'instance', 'backups', 'security', 'settings', 'cloud'] as const;
+  const SITE_TABS = ['vhost', 'settings', 'databases', 'ssl', 'security', 'ssh', 'files', 'crons', 'varnish', 'logs'] as const;
+
+  function buildRouteHash(): string {
+    if (view === 'admin' && user?.role === 'admin') {
+      const sec = ADMIN_SECTIONS.includes(adminSection as any) ? adminSection : 'users';
+      return `#/admin/${sec}`;
+    }
+    if (view === 'sites') {
+      if (selectedSite?.id) {
+        const tab = SITE_TABS.includes(siteTab as any) ? siteTab : 'vhost';
+        return `#/sites/${encodeURIComponent(selectedSite.id)}/${tab}`;
+      }
+      return '#/sites';
+    }
+    return '#/dashboard';
+  }
+
+  function applyHashRoute() {
+    if (!user) return;
+    const raw = (window.location.hash || '').replace(/^#\/?/, '').trim();
+    if (!raw || raw === 'dashboard') {
+      view = 'dashboard';
+      selectedSite = null;
+      return;
+    }
+    const parts = raw.split('/').filter(Boolean).map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    });
+    const head = parts[0];
+    if (head === 'admin') {
+      if (user.role === 'admin') {
+        const sec = parts[1] && ADMIN_SECTIONS.includes(parts[1] as any) ? parts[1] : 'users';
+        view = 'admin';
+        selectedSite = null;
+        adminSection = sec;
+      } else {
+        view = 'dashboard';
+        selectedSite = null;
+      }
+      return;
+    }
+    if (head === 'sites') {
+      view = 'sites';
+      if (parts[1]) {
+        const matched = sites.find((s) => s.id === parts[1] || s.domain === parts[1]) || null;
+        if (matched) {
+          selectedSite = matched;
+          siteTab = parts[2] && SITE_TABS.includes(parts[2] as any) ? parts[2] : 'vhost';
+        } else {
+          selectedSite = null;
+        }
+      } else {
+        selectedSite = null;
+      }
+      return;
+    }
+    view = 'dashboard';
+    selectedSite = null;
+  }
+
+  function openSite(s: any, tab = 'vhost') {
+    selectedSite = s;
+    siteTab = SITE_TABS.includes(tab as any) ? tab : 'vhost';
+    view = 'sites';
+  }
 
   // Toast
   let toast = $state<{ msg: string; isError: boolean } | null>(null);
@@ -95,16 +169,31 @@
   });
 
   $effect(() => {
+    if (!routeReady || !user) return;
+    const targetHash = buildRouteHash();
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  });
+
+  $effect(() => {
     bootstrap();
+    const onHashChange = () => {
+      if (routeReady && user) {
+        applyHashRoute();
+      }
+    };
     const onKeyDown = (ev: KeyboardEvent) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
         ev.preventDefault();
         quickSearchInput?.focus();
       }
     };
+    window.addEventListener('hashchange', onHashChange);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       sseSource?.close();
+      window.removeEventListener('hashchange', onHashChange);
       window.removeEventListener('keydown', onKeyDown);
     };
   });
@@ -129,6 +218,8 @@
       } else {
         await loadDashboard();
         await loadSites();
+        applyHashRoute();
+        routeReady = true;
         connectSse();
       }
     } catch {
@@ -173,6 +264,8 @@
       } else {
         await loadDashboard();
         await loadSites();
+        applyHashRoute();
+        routeReady = true;
         connectSse();
         notify('Administrator account created');
       }
@@ -211,6 +304,8 @@
       } else {
         await loadDashboard();
         await loadSites();
+        applyHashRoute();
+        routeReady = true;
         connectSse();
       }
     } catch (err: any) {
@@ -226,8 +321,13 @@
     } catch {}
     sseSource?.close();
     setToken(null);
+    routeReady = false;
     user = null;
     selectedSite = null;
+    view = 'dashboard';
+    if (window.location.hash) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
   }
 
   async function loadDashboard() {
@@ -329,8 +429,7 @@
         newWpMultisite = 'single';
         await loadSites();
         await loadDashboard();
-        selectedSite = created;
-        view = 'sites';
+        openSite(created);
         notify(
           created.site_type === 'wordpress'
             ? `WordPress installed for ${created.domain} (DB: wp_${created.site_user.replace(/-/g, '_')})`
@@ -394,6 +493,8 @@
       notify('2FA enabled');
       await loadDashboard();
       await loadSites();
+      applyHashRoute();
+      routeReady = true;
       connectSse();
     } catch (e: any) {
       notify(e.message, true);
@@ -1261,10 +1362,7 @@
                             <td class="px-6 py-4 font-semibold">
                               <button
                                 type="button"
-                                onclick={() => {
-                                  selectedSite = s;
-                                  view = 'sites';
-                                }}
+                                onclick={() => openSite(s)}
                                 class="text-teal-700 hover:underline dark:text-teal-400"
                               >
                                 {s.domain}
@@ -1279,10 +1377,7 @@
                             <td class="px-6 py-4 text-right">
                               <button
                                 type="button"
-                                onclick={() => {
-                                  selectedSite = s;
-                                  view = 'sites';
-                                }}
+                                onclick={() => openSite(s)}
                                 class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400"
                               >
                                 Manage →
@@ -1299,15 +1394,19 @@
 
           {:else if view === 'sites'}
             {#if selectedSite}
-              <SiteDetail
-                site={selectedSite}
-                onBack={() => {
-                  selectedSite = null;
-                  loadSites();
-                }}
-                onNotify={notify}
-                onSiteUpdated={(u) => (selectedSite = u)}
-              />
+              {#key selectedSite.id}
+                <SiteDetail
+                  site={selectedSite}
+                  tab={siteTab}
+                  onTabChange={(t) => (siteTab = t)}
+                  onBack={() => {
+                    selectedSite = null;
+                    loadSites();
+                  }}
+                  onNotify={notify}
+                  onSiteUpdated={(u) => (selectedSite = u)}
+                />
+              {/key}
             {:else}
               <div class="space-y-6">
                 <!-- Sites Hero Header -->
@@ -1435,7 +1534,7 @@
                         {#each sites as s}
                           <tr class={`border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30 ${s.enabled === false ? 'opacity-70' : ''}`}>
                             <td class="px-6 py-4 font-semibold">
-                              <button type="button" onclick={() => (selectedSite = s)} class="text-teal-700 hover:underline dark:text-teal-400">
+                              <button type="button" onclick={() => openSite(s)} class="text-teal-700 hover:underline dark:text-teal-400">
                                 {s.domain}
                               </button>
                             </td>
@@ -1458,7 +1557,7 @@
                             <td class="px-6 py-4 text-sm text-slate-500 dark:text-slate-400">{s.vhost_template}</td>
                             <td class="px-6 py-4 font-mono text-sm text-slate-600 dark:text-slate-300">{s.site_user}</td>
                             <td class="px-6 py-4 text-right space-x-4">
-                              <button type="button" onclick={() => (selectedSite = s)} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage →</button>
+                              <button type="button" onclick={() => openSite(s)} class="text-sm font-semibold text-teal-700 hover:underline dark:text-teal-400">Manage →</button>
                               {#if user.role !== 'user'}
                                 <button
                                   type="button"
@@ -1480,7 +1579,12 @@
             {/if}
 
           {:else if view === 'admin'}
-            <AdminArea {serverInfo} onNotify={notify} />
+            <AdminArea
+              {serverInfo}
+              section={adminSection}
+              onSectionChange={(sec) => (adminSection = sec)}
+              onNotify={notify}
+            />
           {/if}
         </main>
       </div>
