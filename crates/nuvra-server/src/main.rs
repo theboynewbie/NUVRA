@@ -164,7 +164,7 @@ async fn main() {
                             &sched.site_id,
                             Some(sched.remote_ids.clone()),
                             sched.include_databases,
-                            sched.retention_days,
+                            sched.retention_count,
                             folder,
                             "scheduled",
                         )

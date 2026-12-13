@@ -511,13 +511,67 @@ pub fn probe_backup_remotes(config: &BackupConfig) -> BackendResult<Vec<BackupRe
     Ok(statuses)
 }
 
+/// Keep only the latest `keep_count` backup archives for `domain` in `full_dir` (FIFO rolling retention).
+/// Deletes the oldest archives one by one when the count exceeds `keep_count`.
+fn prune_old_site_backups(
+    rclone_bin: &str,
+    conf_path: &Path,
+    sec: &str,
+    full_dir: &str,
+    domain: &str,
+    keep_count: usize,
+) -> usize {
+    if keep_count == 0 {
+        return 0;
+    }
+    let dir_spec = remote_spec(sec, full_dir, None);
+    let include_pattern = format!("{}-*.tar.gz", domain);
+    let Ok(json_out) = run_rclone(
+        rclone_bin,
+        conf_path,
+        &["lsjson", &dir_spec, "--files-only", "--include", &include_pattern],
+    ) else {
+        return 0;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&json_out) else {
+        return 0;
+    };
+    let prefix = format!("{}-", domain);
+    let mut files: Vec<(String, String)> = items
+        .into_iter()
+        .filter_map(|v| {
+            let name = v["Name"].as_str()?.to_string();
+            if !name.starts_with(&prefix) || !name.ends_with(".tar.gz") {
+                return None;
+            }
+            let mod_time = v["ModTime"].as_str().unwrap_or("").to_string();
+            Some((mod_time, name))
+        })
+        .collect();
+
+    if files.len() <= keep_count {
+        return 0;
+    }
+    // Sort descending (newest first) by ModTime then Name (YYYY-MM-DD_HHMMSS)
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut deleted = 0usize;
+    for (_, old_name) in files.into_iter().skip(keep_count) {
+        let target_spec = remote_spec(sec, full_dir, Some(&old_name));
+        if run_rclone(rclone_bin, conf_path, &["deletefile", &target_spec]).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
 pub fn run_site_backup_with_progress(
     config: &BackupConfig,
     site: &Site,
     db_records: &[Database],
     remote_ids: &[String],
     include_databases: bool,
-    retention_days: u32,
+    retention_count: u32,
     custom_folder: Option<&str>,
     on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
 ) -> BackendResult<(u64, String, String)> {
@@ -655,8 +709,7 @@ pub fn run_site_backup_with_progress(
     let archive_str = archive_path.to_string_lossy().to_string();
 
     let subfolder = site_backup_subfolder(&site.domain, custom_folder);
-    let age_filter = format!("{}d", retention_days.max(1));
-    let include_pattern = format!("{}-*.tar.gz", site.domain);
+    let keep_count = retention_count as usize;
 
     let mut uploaded_labels = Vec::new();
     let total_remotes = target_remotes.len();
@@ -674,14 +727,22 @@ pub fn run_site_backup_with_progress(
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec(&sec, &full_dir, Some(&archive_name));
         run_rclone(&rclone_bin, &conf.0, &["copyto", &archive_str, &dst])?;
-        if retention_days > 0 {
-            let _ = run_rclone(
-                &rclone_bin,
-                &conf.0,
-                &["delete", &dir_spec, "--min-age", &age_filter, "--include", &include_pattern],
-            );
+        let pruned = prune_old_site_backups(
+            &rclone_bin,
+            &conf.0,
+            &sec,
+            &full_dir,
+            &site.domain,
+            keep_count,
+        );
+        if pruned > 0 {
+            uploaded_labels.push(format!(
+                "{}: {}/{} (pruned {} oldest)",
+                remote.name, full_dir, archive_name, pruned
+            ));
+        } else {
+            uploaded_labels.push(format!("{}: {}/{}", remote.name, full_dir, archive_name));
         }
-        uploaded_labels.push(format!("{}: {}/{}", remote.name, full_dir, archive_name));
     }
 
     report(100, &format!("[{}] Backup completed ({})", site.domain, archive_name));

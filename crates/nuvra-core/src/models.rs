@@ -465,6 +465,9 @@ fn default_sched_dom() -> u8 {
 fn default_retention() -> u32 {
     7
 }
+fn default_retention_count() -> u32 {
+    4
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRemote {
@@ -520,6 +523,9 @@ pub struct SiteBackupSchedule {
     pub day_of_month: u8,
     #[serde(default = "default_retention")]
     pub retention_days: u32,
+    /// Number of latest backup archives to keep per site (FIFO: oldest deleted automatically). Default: 4.
+    #[serde(default = "default_retention_count")]
+    pub retention_count: u32,
     #[serde(default = "default_true")]
     pub include_databases: bool,
     /// Optional custom subfolder name; empty -> "BACKUP WEB (<domain>)"

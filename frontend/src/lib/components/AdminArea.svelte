@@ -358,7 +358,7 @@
   let bulkDom = $state(1);
   let bulkHour = $state('02');
   let bulkMin = $state('00');
-  let bulkRetention = $state(7);
+  let bulkRetention = $state(4);
   let bulkIncludeDb = $state(true);
   let bulkRemoteIds = $state<string[]>([]);
 
@@ -368,6 +368,17 @@
     if (s.frequency === 'monthly') return `Bulanan Tgl ${s.day_of_month || 1} · ${time}`;
     const d = DAYS_ID.find((x) => x.val === Number(s.day_of_week))?.full || 'Senin';
     return `Mingguan · ${d} · ${time}`;
+  }
+
+  function retentionUnit(freq: string): string {
+    if (freq === 'daily') return 'hari';
+    if (freq === 'monthly') return 'bulan';
+    return 'minggu';
+  }
+
+  function formatRetentionBadge(s: any): string {
+    const n = Number(s.retention_count) || 4;
+    return `Simpan ${n} ${retentionUnit(s.frequency)}`;
   }
 
   function toggleBulkRemote(remoteId: string) {
@@ -386,7 +397,7 @@
       day_of_week: bulkDow,
       day_of_month: Number(bulkDom) || 1,
       time,
-      retention_days: Number(bulkRetention) || 7,
+      retention_count: Number(bulkRetention) || 4,
       include_databases: bulkIncludeDb,
       remote_ids: bulkRemoteIds.length > 0 ? [...bulkRemoteIds] : s.remote_ids,
     }));
@@ -428,7 +439,7 @@
           time: found.time || '02:00',
           day_of_week: typeof found.day_of_week === 'number' ? found.day_of_week : 1,
           day_of_month: Number(found.day_of_month) || 1,
-          retention_days: Number(found.retention_days) || 7,
+          retention_count: Number(found.retention_count) || 4,
           include_databases: found.include_databases !== false,
           remote_ids: Array.isArray(found.remote_ids) ? found.remote_ids : [],
           folder_name: found.folder_name || '',
@@ -443,7 +454,7 @@
         time: '02:00',
         day_of_week: 1,
         day_of_month: 1,
-        retention_days: 7,
+        retention_count: 4,
         include_databases: true,
         folder_name: '',
       };
@@ -1446,8 +1457,8 @@
                 </div>
               </div>
               <div class="lg:col-span-1">
-                <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Hari</span>
-                <input type="number" min="1" bind:value={bulkRetention} title="Simpan berapa hari" class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900" />
+                <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Simpan</span>
+                <input type="number" min="1" bind:value={bulkRetention} title={`Simpan berapa ${retentionUnit(bulkFreq)} terakhir (yang paling lawas otomatis terhapus)`} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900" />
               </div>
               <div class="lg:col-span-3">
                 <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Tujuan Remote</span>
@@ -1533,7 +1544,7 @@
                           <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">+ DB</span>
                         {/if}
                         <span class="rounded-md bg-slate-100/90 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          {formatScheduleSummary(sched)} · {sched.retention_days}h
+                          {formatScheduleSummary(sched)} · {formatRetentionBadge(sched)}
                         </span>
                       </div>
                       <div class="mt-1 flex flex-wrap items-center gap-1.5">
@@ -1666,9 +1677,9 @@
                           <span>Sertakan MariaDB SQL Dump</span>
                         </label>
                         <label class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                          <span>Simpan selama</span>
-                          <input type="number" min="1" bind:value={sched.retention_days} class="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center font-mono text-xs dark:border-slate-700 dark:bg-slate-800" />
-                          <span>hari</span>
+                          <span>Simpan</span>
+                          <input type="number" min="1" bind:value={sched.retention_count} class="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center font-mono text-xs dark:border-slate-700 dark:bg-slate-800" />
+                          <span>{retentionUnit(sched.frequency)} terakhir <span class="text-slate-400">(yang terlawas otomatis terhapus)</span></span>
                         </label>
                       </div>
                       <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400">

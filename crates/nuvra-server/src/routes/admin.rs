@@ -605,7 +605,7 @@ pub async fn run_backup_now(
         if let Some(site_id) = req.site_id {
             let sched = cfg.site_schedules.iter().find(|s| s.site_id == site_id);
             let inc_db = sched.map(|s| s.include_databases).unwrap_or(cfg.include_databases);
-            let ret = sched.map(|s| s.retention_days).unwrap_or(cfg.retention_days);
+            let ret = sched.map(|s| s.retention_count).unwrap_or(4);
             let folder = sched.map(|s| s.folder_name.clone()).filter(|s| !s.trim().is_empty());
             match execute_site_backup_job(&bg_state, &site_id, req.remote_ids, inc_db, ret, folder, "manual").await {
                 Ok(run) => {
@@ -629,7 +629,7 @@ pub async fn run_backup_now(
                         s.site_id.clone(),
                         s.remote_ids.clone(),
                         s.include_databases,
-                        s.retention_days,
+                        s.retention_count,
                         if s.folder_name.trim().is_empty() { None } else { Some(s.folder_name.clone()) },
                     )
                 })
@@ -637,7 +637,7 @@ pub async fn run_backup_now(
         } else {
             all_sites
                 .iter()
-                .map(|s| (s.id.clone(), Vec::new(), cfg.include_databases, cfg.retention_days, None))
+                .map(|s| (s.id.clone(), Vec::new(), cfg.include_databases, 4, None))
                 .collect()
         };
 
