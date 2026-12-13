@@ -465,9 +465,6 @@ fn default_sched_dom() -> u8 {
 fn default_retention() -> u32 {
     7
 }
-fn default_true() -> bool {
-    true
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRemote {
