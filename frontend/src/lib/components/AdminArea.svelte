@@ -331,6 +331,80 @@
 
   const HOURS_24 = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'));
   const MINUTES_60 = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, '0'));
+  const DAYS_ID = [
+    { val: 1, short: 'Sen', full: 'Senin' },
+    { val: 2, short: 'Sel', full: 'Selasa' },
+    { val: 3, short: 'Rab', full: 'Rabu' },
+    { val: 4, short: 'Kam', full: 'Kamis' },
+    { val: 5, short: 'Jum', full: 'Jumat' },
+    { val: 6, short: 'Sab', full: 'Sabtu' },
+    { val: 0, short: 'Min', full: 'Minggu' },
+  ];
+
+  let schedSearch = $state('');
+  let schedStatusFilter = $state<'all' | 'active' | 'inactive'>('all');
+  let expandedSchedId = $state<string | null>(null);
+  let showBulkPanel = $state(false);
+  let bulkFreq = $state<'daily' | 'weekly' | 'monthly'>('weekly');
+  let bulkDow = $state(1);
+  let bulkDom = $state(1);
+  let bulkHour = $state('02');
+  let bulkMin = $state('00');
+  let bulkRetention = $state(7);
+  let bulkIncludeDb = $state(true);
+  let bulkRemoteIds = $state<string[]>([]);
+
+  function formatScheduleSummary(s: any): string {
+    const time = s.time || '02:00';
+    if (s.frequency === 'daily') return `Setiap Hari · ${time}`;
+    if (s.frequency === 'monthly') return `Bulanan Tgl ${s.day_of_month || 1} · ${time}`;
+    const d = DAYS_ID.find((x) => x.val === Number(s.day_of_week))?.full || 'Senin';
+    return `Mingguan · ${d} · ${time}`;
+  }
+
+  function toggleBulkRemote(remoteId: string) {
+    if (bulkRemoteIds.includes(remoteId)) {
+      bulkRemoteIds = bulkRemoteIds.filter((id) => id !== remoteId);
+    } else {
+      bulkRemoteIds = [...bulkRemoteIds, remoteId];
+    }
+  }
+
+  function applyBulkSchedule() {
+    const time = `${bulkHour}:${bulkMin}`;
+    backupCfg.site_schedules = (backupCfg.site_schedules || []).map((s: any) => ({
+      ...s,
+      frequency: bulkFreq,
+      day_of_week: bulkDow,
+      day_of_month: Number(bulkDom) || 1,
+      time,
+      retention_days: Number(bulkRetention) || 7,
+      include_databases: bulkIncludeDb,
+      remote_ids: bulkRemoteIds.length > 0 ? [...bulkRemoteIds] : s.remote_ids,
+    }));
+    showBulkPanel = false;
+    onNotify('Pengaturan massal diterapkan ke semua website — klik Save Schedules untuk menyimpan');
+  }
+
+  function setAllSchedulesEnabled(enabled: boolean) {
+    backupCfg.site_schedules = (backupCfg.site_schedules || []).map((s: any) => ({
+      ...s,
+      enabled,
+    }));
+  }
+
+  const activeSchedCount = $derived(
+    (backupCfg.site_schedules || []).filter((s: any) => s.enabled).length
+  );
+
+  const filteredSiteSchedules = $derived(
+    (backupCfg.site_schedules || []).filter((s: any) => {
+      if (schedStatusFilter === 'active' && !s.enabled) return false;
+      if (schedStatusFilter === 'inactive' && s.enabled) return false;
+      if (!schedSearch.trim()) return true;
+      return (s.domain || '').toLowerCase().includes(schedSearch.trim().toLowerCase());
+    })
+  );
 
   function syncSiteSchedulesWithSites() {
     const existing: any[] = backupCfg.site_schedules || [];
@@ -1267,133 +1341,334 @@
       </div>
 
       <!-- Card 2: Per-Site Backup Schedules -->
-      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 class="text-sm font-semibold">Jadwal Backup Per Website (Harian / Mingguan / Bulanan · 24 Jam)</h3>
-            <p class="text-xs text-slate-500">Atur jadwal otomatis, akun tujuan (Google Drive / FTP), dan retensi masing-masing website secara independen.</p>
+      <div class="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <!-- Card Header -->
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 px-6 py-4 dark:border-slate-800">
+          <div class="flex items-center gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <h3 class="text-sm font-semibold text-slate-900 dark:text-white">Jadwal Backup Per Website</h3>
+                <span class="rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-700 dark:bg-teal-950/70 dark:text-teal-300">
+                  {activeSchedCount} / {(backupCfg.site_schedules || []).length} Aktif
+                </span>
+              </div>
+              <p class="mt-0.5 text-xs text-slate-500">Harian, Mingguan (Senin–Minggu), atau Bulanan dalam format 24 jam per website.</p>
+            </div>
           </div>
-          <button type="button" onclick={saveBackupCfg} class="rounded-xl bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
-            Save Schedules
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onclick={() => {
+                if (!showBulkPanel && bulkRemoteIds.length === 0) {
+                  bulkRemoteIds = (backupCfg.remotes || []).filter((r: any) => r.enabled).map((r: any) => r.id).slice(0, 1);
+                }
+                showBulkPanel = !showBulkPanel;
+              }}
+              class="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              {showBulkPanel ? 'Tutup Atur Massal' : 'Atur Massal'}
+            </button>
+            <button type="button" onclick={saveBackupCfg} class="rounded-xl bg-teal-700 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-teal-800">
+              Save Schedules
+            </button>
+          </div>
         </div>
 
-        {#if (backupCfg.site_schedules || []).length === 0}
-          <p class="text-xs text-slate-500">Belum ada website yang dibuat.</p>
-        {:else}
-          <div class="space-y-3">
-            {#each backupCfg.site_schedules || [] as sched}
-              <div class="rounded-xl border border-slate-200/80 bg-slate-50/40 p-4 dark:border-slate-800 dark:bg-slate-900/30">
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex flex-wrap items-center gap-3">
-                    <label class="flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-                      <input type="checkbox" bind:checked={sched.enabled} />
-                      <span>{sched.domain}</span>
-                    </label>
-                    <label class="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
-                      <input type="checkbox" bind:checked={sched.include_databases} />
-                      <span>+ Database</span>
-                    </label>
-                    <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                      BACKUP WEB ({sched.domain})/{sched.domain}-YYYY-MM-DD_HHMMSS.tar.gz
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={backupBusy}
-                    onclick={() => runBackupNow(sched.site_id, sched.remote_ids)}
-                    class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    Backup Now
-                  </button>
+        <!-- Bulk Apply Drawer -->
+        {#if showBulkPanel}
+          <div class="border-b border-teal-200/70 bg-teal-50/50 px-6 py-4 dark:border-teal-900/50 dark:bg-teal-950/20">
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-teal-900 dark:text-teal-200">Terapkan Jadwal yang Sama ke Semua Website</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick={() => setAllSchedulesEnabled(true)} class="rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50 dark:border-teal-800 dark:bg-slate-900 dark:text-teal-300">
+                  Aktifkan Semua
+                </button>
+                <button type="button" onclick={() => setAllSchedulesEnabled(false)} class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                  Nonaktifkan Semua
+                </button>
+              </div>
+            </div>
+            <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-12">
+              <div class="lg:col-span-3">
+                <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Frekuensi</span>
+                <div class="mt-1 grid grid-cols-3 gap-1 rounded-lg bg-white p-0.5 border border-slate-200 dark:border-slate-700 dark:bg-slate-900">
+                  {#each [['daily', 'Harian'], ['weekly', 'Mingguan'], ['monthly', 'Bulanan']] as [val, lbl]}
+                    <button
+                      type="button"
+                      onclick={() => (bulkFreq = val as any)}
+                      class="rounded-md py-1 text-[11px] font-semibold transition {bulkFreq === val ? 'bg-teal-700 text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}"
+                    >
+                      {lbl}
+                    </button>
+                  {/each}
                 </div>
+              </div>
+              <div class="lg:col-span-3">
+                {#if bulkFreq === 'weekly'}
+                  <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Hari</span>
+                  <div class="mt-1 flex flex-wrap gap-1">
+                    {#each DAYS_ID as d}
+                      <button
+                        type="button"
+                        onclick={() => (bulkDow = d.val)}
+                        class="rounded-md px-2 py-1 text-[11px] font-semibold transition {bulkDow === d.val ? 'bg-teal-700 text-white' : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'}"
+                      >
+                        {d.short}
+                      </button>
+                    {/each}
+                  </div>
+                {:else if bulkFreq === 'monthly'}
+                  <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Tanggal (1–28)</span>
+                  <input type="number" min="1" max="28" bind:value={bulkDom} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900" />
+                {:else}
+                  <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Hari</span>
+                  <div class="mt-1 rounded-lg border border-slate-200/70 bg-white/70 px-2.5 py-1 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-900/60">Setiap Hari</div>
+                {/if}
+              </div>
+              <div class="lg:col-span-2">
+                <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Jam (24 Jam)</span>
+                <div class="mt-1 flex items-center gap-1">
+                  <select bind:value={bulkHour} class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900">
+                    {#each HOURS_24 as h}<option value={h}>{h}</option>{/each}
+                  </select>
+                  <span class="font-mono text-xs font-bold">:</span>
+                  <select bind:value={bulkMin} class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900">
+                    {#each MINUTES_60 as m}<option value={m}>{m}</option>{/each}
+                  </select>
+                </div>
+              </div>
+              <div class="lg:col-span-1">
+                <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Hari</span>
+                <input type="number" min="1" bind:value={bulkRetention} title="Simpan berapa hari" class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900" />
+              </div>
+              <div class="lg:col-span-3">
+                <span class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">Tujuan Remote</span>
+                <div class="mt-1 flex flex-wrap gap-1">
+                  {#each backupCfg.remotes || [] as r}
+                    <button
+                      type="button"
+                      onclick={() => toggleBulkRemote(r.id)}
+                      class="rounded-md border px-2 py-1 text-[11px] font-medium transition {bulkRemoteIds.includes(r.id) ? 'border-teal-600 bg-teal-700 text-white' : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'}"
+                    >
+                      {r.name}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input type="checkbox" bind:checked={bulkIncludeDb} />
+                <span>Sertakan MariaDB SQL Dump</span>
+              </label>
+              <button type="button" onclick={applyBulkSchedule} class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+                Terapkan ke Semua ({(backupCfg.site_schedules || []).length} Website)
+              </button>
+            </div>
+          </div>
+        {/if}
 
-                <div class="mt-3 grid gap-3 md:grid-cols-2 lg:grid-cols-12">
-                  <!-- Remote Targets -->
-                  <div class="lg:col-span-4">
-                    <span class="block text-[11px] font-medium text-slate-500">Tujuan Remote Storage</span>
-                    {#if (backupCfg.remotes || []).length === 0}
-                      <p class="mt-1 text-[11px] text-amber-600">Tambahkan Google Drive / FTP di atas dulu.</p>
-                    {:else}
-                      <div class="mt-1 flex flex-wrap gap-1.5">
-                        {#each backupCfg.remotes || [] as r}
-                          <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] {(sched.remote_ids || []).includes(r.id) ? 'border-teal-600 bg-teal-50 text-teal-800 dark:border-teal-500 dark:bg-teal-950/60 dark:text-teal-200' : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}">
-                            <input
-                              type="checkbox"
-                              checked={(sched.remote_ids || []).includes(r.id)}
-                              onchange={() => toggleSiteRemote(sched, r.id)}
-                            />
-                            <span>{r.name}</span>
-                          </label>
-                        {/each}
+        <!-- Filter Bar -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/50 px-6 py-2.5 dark:border-slate-800/80 dark:bg-slate-900/30">
+          <div class="flex items-center gap-1 rounded-lg border border-slate-200/80 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-800">
+            {#each [['all', 'Semua'], ['active', 'Aktif'], ['inactive', 'Nonaktif']] as [k, lbl]}
+              <button
+                type="button"
+                onclick={() => (schedStatusFilter = k as any)}
+                class="rounded-md px-2.5 py-1 text-[11px] font-semibold transition {schedStatusFilter === k ? 'bg-slate-900 text-white dark:bg-teal-700' : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'}"
+              >
+                {lbl}
+              </button>
+            {/each}
+          </div>
+          <input
+            type="text"
+            bind:value={schedSearch}
+            placeholder="Cari domain website..."
+            class="w-full max-w-xs rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800"
+          />
+        </div>
+
+        <!-- Compact Scannable Website Rows -->
+        {#if (backupCfg.site_schedules || []).length === 0}
+          <div class="p-8 text-center text-xs text-slate-500">Belum ada website yang dibuat.</div>
+        {:else if filteredSiteSchedules.length === 0}
+          <div class="p-8 text-center text-xs text-slate-500">Tidak ada website yang cocok dengan filter.</div>
+        {:else}
+          <div class="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {#each filteredSiteSchedules as sched}
+              {@const isOpen = expandedSchedId === sched.site_id}
+              {@const assignedRemotes = (backupCfg.remotes || []).filter((r: any) => (sched.remote_ids || []).includes(r.id))}
+              <div class="transition {sched.enabled ? 'border-l-[3px] border-l-teal-600' : 'border-l-[3px] border-l-transparent'}">
+                <!-- Summary Row -->
+                <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                  <div class="flex min-w-0 flex-1 items-center gap-3">
+                    <!-- Toggle Switch -->
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={sched.enabled}
+                      aria-label={`Toggle auto backup ${sched.domain}`}
+                      onclick={() => (sched.enabled = !sched.enabled)}
+                      class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors {sched.enabled ? 'bg-teal-600' : 'bg-slate-300 dark:bg-slate-700'}"
+                    >
+                      <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform {sched.enabled ? 'translate-x-4.5' : 'translate-x-1'}"></span>
+                    </button>
+
+                    <!-- Domain & Summary -->
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="truncate text-sm font-semibold {sched.enabled ? 'text-slate-900 dark:text-white' : 'text-slate-500 dark:text-slate-400'}">
+                          {sched.domain}
+                        </span>
+                        {#if sched.include_databases}
+                          <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">+ DB</span>
+                        {/if}
+                        <span class="rounded-md bg-slate-100/90 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          {formatScheduleSummary(sched)} · {sched.retention_days}h
+                        </span>
                       </div>
-                    {/if}
-                  </div>
-
-                  <!-- Frequency -->
-                  <div class="lg:col-span-2">
-                    <span class="block text-[11px] font-medium text-slate-500">Frekuensi</span>
-                    <select bind:value={sched.frequency} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
-                      <option value="daily">Setiap Hari</option>
-                      <option value="weekly">Mingguan</option>
-                      <option value="monthly">Bulanan</option>
-                    </select>
-                  </div>
-
-                  <!-- Day of Week / Day of Month -->
-                  <div class="lg:col-span-2">
-                    {#if sched.frequency === 'weekly'}
-                      <span class="block text-[11px] font-medium text-slate-500">Hari (Senin–Minggu)</span>
-                      <select bind:value={sched.day_of_week} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
-                        <option value={1}>Senin</option>
-                        <option value={2}>Selasa</option>
-                        <option value={3}>Rabu</option>
-                        <option value={4}>Kamis</option>
-                        <option value={5}>Jumat</option>
-                        <option value={6}>Sabtu</option>
-                        <option value={0}>Minggu</option>
-                      </select>
-                    {:else if sched.frequency === 'monthly'}
-                      <span class="block text-[11px] font-medium text-slate-500">Tanggal (1–28)</span>
-                      <input type="number" min="1" max="28" bind:value={sched.day_of_month} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
-                    {:else}
-                      <span class="block text-[11px] font-medium text-slate-500">Hari</span>
-                      <div class="mt-1 rounded-lg border border-slate-200/60 bg-slate-100 px-2.5 py-1.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-800/60">Setiap Hari</div>
-                    {/if}
-                  </div>
-
-                  <!-- 24-hour Time Picker -->
-                  <div class="lg:col-span-2">
-                    <span class="block text-[11px] font-medium text-slate-500">Jam (24 Jam)</span>
-                    <div class="mt-1 flex items-center gap-1">
-                      <select
-                        value={getTimeHour(sched.time)}
-                        onchange={(ev) => setSchedTime(sched, (ev.target as HTMLSelectElement).value, getTimeMin(sched.time))}
-                        class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"
-                      >
-                        {#each HOURS_24 as h}
-                          <option value={h}>{h}</option>
-                        {/each}
-                      </select>
-                      <span class="font-mono text-xs font-bold">:</span>
-                      <select
-                        value={getTimeMin(sched.time)}
-                        onchange={(ev) => setSchedTime(sched, getTimeHour(sched.time), (ev.target as HTMLSelectElement).value)}
-                        class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"
-                      >
-                        {#each MINUTES_60 as m}
-                          <option value={m}>{m}</option>
-                        {/each}
-                      </select>
+                      <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                        {#if assignedRemotes.length === 0}
+                          <span class="text-[11px] font-medium text-amber-600 dark:text-amber-400">Belum ada remote storage dipilih</span>
+                        {:else}
+                          {#each assignedRemotes as ar}
+                            <span class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold {ar.kind === 'gdrive' ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'}">
+                              {ar.name}
+                            </span>
+                          {/each}
+                        {/if}
+                      </div>
                     </div>
                   </div>
 
-                  <!-- Retention -->
-                  <div class="lg:col-span-2">
-                    <span class="block text-[11px] font-medium text-slate-500">Simpan (Hari)</span>
-                    <input type="number" min="1" bind:value={sched.retention_days} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                  <!-- Row Actions -->
+                  <div class="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onclick={() => (expandedSchedId = isOpen ? null : sched.site_id)}
+                      class="rounded-lg border px-3 py-1.5 text-xs font-medium transition {isOpen ? 'border-teal-600 bg-teal-50 text-teal-800 dark:border-teal-500 dark:bg-teal-950/60 dark:text-teal-200' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'}"
+                    >
+                      {isOpen ? 'Tutup' : 'Atur'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onclick={() => runBackupNow(sched.site_id, sched.remote_ids)}
+                      class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      Backup Now
+                    </button>
                   </div>
                 </div>
+
+                <!-- Expanded Config Panel -->
+                {#if isOpen}
+                  <div class="border-t border-slate-100 bg-slate-50/70 px-6 py-4 dark:border-slate-800 dark:bg-slate-900/40">
+                    <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-12">
+                      <!-- Remote Storage Selection -->
+                      <div class="lg:col-span-4">
+                        <span class="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">Tujuan Remote Storage</span>
+                        {#if (backupCfg.remotes || []).length === 0}
+                          <p class="mt-1.5 text-xs text-amber-600">Tambahkan akun Google Drive / FTP di kartu atas terlebih dahulu.</p>
+                        {:else}
+                          <div class="mt-1.5 flex flex-wrap gap-1.5">
+                            {#each backupCfg.remotes || [] as r}
+                              {@const activeRemote = (sched.remote_ids || []).includes(r.id)}
+                              <button
+                                type="button"
+                                onclick={() => toggleSiteRemote(sched, r.id)}
+                                class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition {activeRemote ? 'border-teal-600 bg-teal-700 text-white' : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                              >
+                                <span class="text-[10px] uppercase opacity-75">{r.kind === 'gdrive' ? 'GDrive' : 'FTP'}</span>
+                                <span>{r.name}</span>
+                              </button>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+
+                      <!-- Frequency Segmented Control -->
+                      <div class="lg:col-span-3">
+                        <span class="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">Frekuensi</span>
+                        <div class="mt-1.5 grid grid-cols-3 gap-1 rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                          {#each [['daily', 'Harian'], ['weekly', 'Mingguan'], ['monthly', 'Bulanan']] as [val, lbl]}
+                            <button
+                              type="button"
+                              onclick={() => (sched.frequency = val)}
+                              class="rounded-md py-1.5 text-xs font-semibold transition {sched.frequency === val ? 'bg-teal-700 text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-700'}"
+                            >
+                              {lbl}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+
+                      <!-- Day Selector -->
+                      <div class="lg:col-span-3">
+                        {#if sched.frequency === 'weekly'}
+                          <span class="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">Hari (Senin–Minggu)</span>
+                          <div class="mt-1.5 flex flex-wrap gap-1">
+                            {#each DAYS_ID as d}
+                              <button
+                                type="button"
+                                onclick={() => (sched.day_of_week = d.val)}
+                                class="rounded-md px-2 py-1.5 text-xs font-semibold transition {Number(sched.day_of_week) === d.val ? 'bg-teal-700 text-white' : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+                              >
+                                {d.short}
+                              </button>
+                            {/each}
+                          </div>
+                        {:else if sched.frequency === 'monthly'}
+                          <span class="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">Tanggal Setiap Bulan (1–28)</span>
+                          <input type="number" min="1" max="28" bind:value={sched.day_of_month} class="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                        {:else}
+                          <span class="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">Hari</span>
+                          <div class="mt-1.5 rounded-lg border border-slate-200/70 bg-slate-100 px-3 py-1.5 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/60">Berjalan Setiap Hari</div>
+                        {/if}
+                      </div>
+
+                      <!-- 24h Time & Retention -->
+                      <div class="lg:col-span-2">
+                        <span class="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">Jam (24 Jam)</span>
+                        <div class="mt-1.5 flex items-center gap-1">
+                          <select
+                            value={getTimeHour(sched.time)}
+                            onchange={(ev) => setSchedTime(sched, (ev.target as HTMLSelectElement).value, getTimeMin(sched.time))}
+                            class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"
+                          >
+                            {#each HOURS_24 as h}<option value={h}>{h}</option>{/each}
+                          </select>
+                          <span class="font-mono text-xs font-bold">:</span>
+                          <select
+                            value={getTimeMin(sched.time)}
+                            onchange={(ev) => setSchedTime(sched, getTimeHour(sched.time), (ev.target as HTMLSelectElement).value)}
+                            class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"
+                          >
+                            {#each MINUTES_60 as m}<option value={m}>{m}</option>{/each}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-3 dark:border-slate-800">
+                      <div class="flex flex-wrap items-center gap-4">
+                        <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                          <input type="checkbox" bind:checked={sched.include_databases} />
+                          <span>Sertakan MariaDB SQL Dump</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                          <span>Simpan selama</span>
+                          <input type="number" min="1" bind:value={sched.retention_days} class="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center font-mono text-xs dark:border-slate-700 dark:bg-slate-800" />
+                          <span>hari</span>
+                        </label>
+                      </div>
+                      <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        Path: <span class="text-slate-700 dark:text-slate-200">NUVRA/BACKUP WEB ({sched.domain})/{sched.domain}-YYYY-MM-DD_HHMMSS.tar.gz</span>
+                      </div>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {/each}
           </div>
