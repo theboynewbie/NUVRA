@@ -447,6 +447,104 @@ pub enum BackupProvider {
     Sftp,
 }
 
+fn default_backup_base_path() -> String {
+    "NUVRA".to_string()
+}
+fn default_sched_freq() -> String {
+    "weekly".to_string()
+}
+fn default_sched_time() -> String {
+    "02:00".to_string()
+}
+fn default_sched_dow() -> u8 {
+    1
+}
+fn default_sched_dom() -> u8 {
+    1
+}
+fn default_retention() -> u32 {
+    7
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRemote {
+    pub id: String,
+    pub name: String,
+    /// "gdrive" | "ftp"
+    pub kind: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_backup_base_path")]
+    pub base_path: String,
+    // FTP / FTPS / SFTP
+    #[serde(default)]
+    pub ftp_protocol: String,
+    #[serde(default)]
+    pub ftp_host: String,
+    #[serde(default)]
+    pub ftp_port: u16,
+    #[serde(default)]
+    pub ftp_user: String,
+    #[serde(default)]
+    pub ftp_password: String,
+    // Google Drive
+    #[serde(default)]
+    pub gdrive_auth_mode: String,
+    #[serde(default)]
+    pub gdrive_client_id: String,
+    #[serde(default)]
+    pub gdrive_client_secret: String,
+    #[serde(default)]
+    pub gdrive_token_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteBackupSchedule {
+    pub site_id: String,
+    pub domain: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub remote_ids: Vec<String>,
+    /// "daily" | "weekly" | "monthly"
+    #[serde(default = "default_sched_freq")]
+    pub frequency: String,
+    /// 24-hour "HH:MM"
+    #[serde(default = "default_sched_time")]
+    pub time: String,
+    /// 1 = Monday .. 6 = Saturday, 0 or 7 = Sunday
+    #[serde(default = "default_sched_dow")]
+    pub day_of_week: u8,
+    /// 1..=28 (or 31)
+    #[serde(default = "default_sched_dom")]
+    pub day_of_month: u8,
+    #[serde(default = "default_retention")]
+    pub retention_days: u32,
+    #[serde(default = "default_true")]
+    pub include_databases: bool,
+    /// Optional custom subfolder name; empty -> "BACKUP WEB (<domain>)"
+    #[serde(default)]
+    pub folder_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRemoteStatus {
+    pub remote_id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub connected: bool,
+    pub base_path: String,
+    pub total_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub snapshot_count: usize,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackupConfig {
@@ -481,7 +579,14 @@ pub struct BackupConfig {
     pub schedule_day_of_week: u8,
     pub schedule_day_of_month: u8,
     // Empty = all websites; non-empty = backup only these domains
+    #[serde(default)]
     pub selected_domains: Vec<String>,
+    // Multi-remote storage accounts (multi Google Drive + FTP/FTPS/SFTP)
+    #[serde(default)]
+    pub remotes: Vec<BackupRemote>,
+    // Per-site backup schedules
+    #[serde(default)]
+    pub site_schedules: Vec<SiteBackupSchedule>,
 }
 
 impl Default for BackupConfig {
@@ -514,6 +619,8 @@ impl Default for BackupConfig {
             schedule_day_of_week: 0,
             schedule_day_of_month: 1,
             selected_domains: Vec::new(),
+            remotes: Vec::new(),
+            site_schedules: Vec::new(),
         }
     }
 }
@@ -522,6 +629,14 @@ impl Default for BackupConfig {
 pub struct BackupSnapshotInfo {
     pub name: String,
     pub source: String,
+    #[serde(default)]
+    pub remote_name: String,
+    #[serde(default)]
+    pub remote_kind: String,
+    #[serde(default)]
+    pub site_domain: String,
+    #[serde(default)]
+    pub rel_path: String,
     pub size_bytes: u64,
     pub modified_at: String,
 }

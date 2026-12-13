@@ -233,7 +233,7 @@ pub async fn reboot_instance(State(state): State<AppState>, auth: AuthUser) -> A
 
 // --- Backups (rclone FTP / SFTP / Google Drive + Restore) ---
 static BACKUP_PROGRESS: OnceLock<Mutex<(bool, u8, String, Option<String>)>> = OnceLock::new();
-static GDRIVE_OAUTH_STATES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static GDRIVE_OAUTH_STATES: OnceLock<Mutex<HashMap<String, (String, Option<String>)>>> = OnceLock::new();
 
 fn set_backup_progress(running: bool, percent: u8, msg: &str, error: Option<String>) {
     let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
@@ -282,6 +282,17 @@ fn redact_backup_config(mut cfg: BackupConfig) -> BackupConfig {
     if !cfg.gdrive_token_json.is_empty() {
         cfg.gdrive_token_json = REDACTED_SECRET.to_string();
     }
+    for r in &mut cfg.remotes {
+        if !r.ftp_password.is_empty() {
+            r.ftp_password = REDACTED_SECRET.to_string();
+        }
+        if !r.gdrive_client_secret.is_empty() {
+            r.gdrive_client_secret = REDACTED_SECRET.to_string();
+        }
+        if !r.gdrive_token_json.is_empty() {
+            r.gdrive_token_json = REDACTED_SECRET.to_string();
+        }
+    }
     cfg
 }
 
@@ -294,6 +305,19 @@ fn merge_redacted_backup_secrets(incoming: &mut BackupConfig, existing: &BackupC
     }
     if incoming.gdrive_token_json == REDACTED_SECRET {
         incoming.gdrive_token_json = existing.gdrive_token_json.clone();
+    }
+    for r in &mut incoming.remotes {
+        if let Some(prev) = existing.remotes.iter().find(|e| e.id == r.id) {
+            if r.ftp_password == REDACTED_SECRET {
+                r.ftp_password = prev.ftp_password.clone();
+            }
+            if r.gdrive_client_secret == REDACTED_SECRET {
+                r.gdrive_client_secret = prev.gdrive_client_secret.clone();
+            }
+            if r.gdrive_token_json == REDACTED_SECRET {
+                r.gdrive_token_json = prev.gdrive_token_json.clone();
+            }
+        }
     }
 }
 
@@ -435,42 +459,217 @@ pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, Stri
     }
 }
 
-pub async fn run_backup_now(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Value> {
+pub async fn get_backup_remotes_status(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Vec<BackupRemoteStatus>> {
+    require_admin(&auth)?;
+    let cfg = state.db.get_backup_config().unwrap_or_default();
+    let backend = state.backend.clone();
+    let statuses = tokio::task::spawn_blocking(move || backend.probe_backup_remotes(&cfg))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(statuses))
+}
+
+pub async fn execute_site_backup_job(
+    state: &AppState,
+    site_id: &str,
+    remote_ids_override: Option<Vec<String>>,
+    include_databases: bool,
+    retention_days: u32,
+    custom_folder: Option<String>,
+    trigger: &str,
+) -> Result<BackupRun, String> {
+    let cfg = state.db.get_backup_config().unwrap_or_default();
+    let site = state.db.get_site(site_id).map_err(|e| e.to_string())?;
+    let db_records = state.db.list_site_databases(&site.id).unwrap_or_default();
+
+    let sched_opt = cfg
+        .site_schedules
+        .iter()
+        .find(|s| s.site_id == site.id || s.domain.eq_ignore_ascii_case(&site.domain));
+    let remote_ids: Vec<String> = remote_ids_override
+        .filter(|v| !v.is_empty())
+        .or_else(|| sched_opt.map(|s| s.remote_ids.clone()).filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+
+    let all_remotes = nuvra_core::backup::effective_remotes(&cfg);
+    let target_names: Vec<String> = if remote_ids.is_empty() {
+        all_remotes
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.name.clone())
+            .collect()
+    } else {
+        all_remotes
+            .iter()
+            .filter(|r| r.enabled && remote_ids.iter().any(|id| id == &r.id))
+            .map(|r| r.name.clone())
+            .collect()
+    };
+    let provider_label = if target_names.is_empty() {
+        format!("{} ({})", site.domain, trigger)
+    } else {
+        format!("{} → {} [{}]", site.domain, target_names.join(" + "), trigger)
+    };
+
+    let started = Utc::now().to_rfc3339();
+    set_backup_progress(
+        true,
+        5,
+        &format!("[{}] Starting per-site backup...", site.domain),
+        None,
+    );
+    let backend = state.backend.clone();
+    let cfg_clone = cfg.clone();
+    let site_clone = site.clone();
+    let remote_ids_bg = remote_ids.clone();
+    let folder_bg = custom_folder.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let cb = |pct: u8, msg: &str| {
+            set_backup_progress(true, pct, msg, None);
+        };
+        backend.run_site_backup_with_progress(
+            &cfg_clone,
+            &site_clone,
+            &db_records,
+            &remote_ids_bg,
+            include_databases,
+            retention_days,
+            folder_bg.as_deref(),
+            Some(&cb),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    match res {
+        Ok((size_bytes, _archive_name, message)) => {
+            set_backup_progress(false, 100, &message, None);
+            let run = BackupRun {
+                id: Uuid::new_v4().to_string(),
+                provider: provider_label,
+                status: "success".to_string(),
+                size_bytes,
+                message,
+                started_at: started,
+                finished_at: Utc::now().to_rfc3339(),
+            };
+            let _ = state.db.insert_backup_run(&run);
+            Ok(run)
+        }
+        Err(e) => {
+            let err_msg = e.to_string();
+            set_backup_progress(false, 0, &format!("[{}] Backup failed", site.domain), Some(err_msg.clone()));
+            let run = BackupRun {
+                id: Uuid::new_v4().to_string(),
+                provider: provider_label,
+                status: "failed".to_string(),
+                size_bytes: 0,
+                message: err_msg.clone(),
+                started_at: started,
+                finished_at: Utc::now().to_rfc3339(),
+            };
+            let _ = state.db.insert_backup_run(&run);
+            Err(err_msg)
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct RunBackupNowReq {
+    pub site_id: Option<String>,
+    pub remote_ids: Option<Vec<String>>,
+}
+
+pub async fn run_backup_now(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    body: Option<Json<RunBackupNowReq>>,
+) -> ApiResult<Value> {
     require_admin(&auth)?;
     if is_backup_running() {
         return Err(err(StatusCode::CONFLICT, "A backup or restore job is already running"));
     }
+    let req = body.map(|b| b.0).unwrap_or_default();
     set_backup_progress(true, 5, "Starting background backup...", None);
     let bg_state = state.clone();
     let uid = auth.user.id.clone();
     let uname = auth.user.username.clone();
     let uip = auth.ip.clone();
+
     tokio::spawn(async move {
-        match execute_full_backup_job(&bg_state).await {
-            Ok(run) => {
-                let _ = bg_state.db.log_event(
-                    Some(&uid),
-                    &uname,
-                    "admin.backup.run",
-                    &run.provider,
-                    &run.message,
-                    &uip,
-                );
+        let cfg = bg_state.db.get_backup_config().unwrap_or_default();
+        if let Some(site_id) = req.site_id {
+            let sched = cfg.site_schedules.iter().find(|s| s.site_id == site_id);
+            let inc_db = sched.map(|s| s.include_databases).unwrap_or(cfg.include_databases);
+            let ret = sched.map(|s| s.retention_days).unwrap_or(cfg.retention_days);
+            let folder = sched.map(|s| s.folder_name.clone()).filter(|s| !s.trim().is_empty());
+            match execute_site_backup_job(&bg_state, &site_id, req.remote_ids, inc_db, ret, folder, "manual").await {
+                Ok(run) => {
+                    let _ = bg_state.db.log_event(Some(&uid), &uname, "admin.backup.run", &run.provider, &run.message, &uip);
+                }
+                Err(e) => {
+                    set_backup_progress(false, 0, "Backup failed", Some(e.clone()));
+                    let _ = bg_state.db.log_event(Some(&uid), &uname, "admin.backup.run", &site_id, &format!("Failed: {}", e), &uip);
+                }
             }
-            Err(e) => {
-                set_backup_progress(false, 0, "Backup failed", Some(e.clone()));
-                let _ = bg_state.db.log_event(
-                    Some(&uid),
-                    &uname,
-                    "admin.backup.run",
-                    "backup",
-                    &format!("Failed: {}", e),
-                    &uip,
-                );
+            return;
+        }
+
+        let all_sites = bg_state.db.list_sites().unwrap_or_default();
+        let targets: Vec<(String, Vec<String>, bool, u32, Option<String>)> = if !cfg.site_schedules.is_empty() {
+            cfg.site_schedules
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| {
+                    (
+                        s.site_id.clone(),
+                        s.remote_ids.clone(),
+                        s.include_databases,
+                        s.retention_days,
+                        if s.folder_name.trim().is_empty() { None } else { Some(s.folder_name.clone()) },
+                    )
+                })
+                .collect()
+        } else {
+            all_sites
+                .iter()
+                .map(|s| (s.id.clone(), Vec::new(), cfg.include_databases, cfg.retention_days, None))
+                .collect()
+        };
+
+        if targets.is_empty() {
+            set_backup_progress(false, 0, "No enabled sites to backup", Some("Enable at least one site schedule".into()));
+            return;
+        }
+
+        let total = targets.len();
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for (site_id, rids, inc_db, ret, folder) in targets {
+            match execute_site_backup_job(&bg_state, &site_id, Some(rids), inc_db, ret, folder, "manual").await {
+                Ok(run) => {
+                    ok_count += 1;
+                    let _ = bg_state.db.log_event(Some(&uid), &uname, "admin.backup.run", &run.provider, &run.message, &uip);
+                }
+                Err(e) => {
+                    err_count += 1;
+                    let _ = bg_state.db.log_event(Some(&uid), &uname, "admin.backup.run", &site_id, &format!("Failed: {}", e), &uip);
+                }
             }
         }
+        let summary = format!("Completed per-site backup: {}/{} succeeded, {} failed", ok_count, total, err_count);
+        set_backup_progress(
+            false,
+            if err_count == 0 { 100 } else { 0 },
+            &summary,
+            if err_count > 0 { Some(summary.clone()) } else { None },
+        );
     });
-    Ok(Json(json!({ "started": true, "message": "Backup started in background" })))
+    Ok(Json(json!({ "started": true, "message": "Per-site backup started in background" })))
 }
 
 pub async fn list_backup_snapshots(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Vec<BackupSnapshotInfo>> {
@@ -613,6 +812,7 @@ pub struct GdriveAuthStartReq {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
+    pub remote_id: Option<String>,
 }
 
 pub async fn gdrive_oauth_start(
@@ -625,15 +825,33 @@ pub async fn gdrive_oauth_start(
         return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client ID and Client Secret are required"));
     }
     let mut cfg = state.db.get_backup_config().unwrap_or_default();
-    cfg.gdrive_auth_mode = "oauth".to_string();
-    cfg.gdrive_client_id = req.client_id.trim().to_string();
+    let cid = req.client_id.trim().to_string();
     let incoming_secret = req.client_secret.trim();
-    if incoming_secret != REDACTED_SECRET {
-        cfg.gdrive_client_secret = incoming_secret.to_string();
+
+    if let Some(ref rid) = req.remote_id {
+        if let Some(remote) = cfg.remotes.iter_mut().find(|r| &r.id == rid) {
+            remote.gdrive_auth_mode = "oauth".to_string();
+            remote.gdrive_client_id = cid.clone();
+            if incoming_secret != REDACTED_SECRET {
+                remote.gdrive_client_secret = incoming_secret.to_string();
+            }
+            if remote.gdrive_client_secret.is_empty() {
+                return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client Secret is required"));
+            }
+        } else {
+            return Err(err(StatusCode::NOT_FOUND, "Target Google Drive remote not found; save remote first"));
+        }
+    } else {
+        cfg.gdrive_auth_mode = "oauth".to_string();
+        cfg.gdrive_client_id = cid.clone();
+        if incoming_secret != REDACTED_SECRET {
+            cfg.gdrive_client_secret = incoming_secret.to_string();
+        }
+        if cfg.gdrive_client_secret.is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client Secret is required"));
+        }
     }
-    if cfg.gdrive_client_secret.is_empty() {
-        return Err(err(StatusCode::BAD_REQUEST, "Google OAuth Client Secret is required"));
-    }
+
     cfg.updated_at = Utc::now().to_rfc3339();
     state
         .db
@@ -643,11 +861,14 @@ pub async fn gdrive_oauth_start(
     let state_token = Uuid::new_v4().simple().to_string();
     let map = GDRIVE_OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.lock() {
-        guard.insert(state_token.clone(), req.redirect_uri.trim().to_string());
+        guard.insert(
+            state_token.clone(),
+            (req.redirect_uri.trim().to_string(), req.remote_id.clone()),
+        );
     }
 
     let auth_url = nuvra_core::backup::gdrive_oauth_authorize_url(
-        &cfg.gdrive_client_id,
+        &cid,
         req.redirect_uri.trim(),
         &state_token,
     );
@@ -686,17 +907,24 @@ pub async fn gdrive_oauth_callback(
     let Some(st) = q.state else {
         return Html("<html><body><h2>Missing OAuth state</h2></body></html>".into());
     };
-    let redirect_uri = {
+    let state_entry = {
         let map = GDRIVE_OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()));
         map.lock().ok().and_then(|mut g| g.remove(&st))
     };
-    let Some(redirect_uri) = redirect_uri else {
+    let Some((redirect_uri, remote_id_opt)) = state_entry else {
         return Html("<html><body><h2>Invalid or expired OAuth state</h2></body></html>".into());
     };
 
     let mut cfg = state.db.get_backup_config().unwrap_or_default();
-    let cid = cfg.gdrive_client_id.clone();
-    let csec = cfg.gdrive_client_secret.clone();
+    let (cid, csec) = if let Some(ref rid) = remote_id_opt {
+        if let Some(r) = cfg.remotes.iter().find(|r| &r.id == rid) {
+            (r.gdrive_client_id.clone(), r.gdrive_client_secret.clone())
+        } else {
+            (cfg.gdrive_client_id.clone(), cfg.gdrive_client_secret.clone())
+        }
+    } else {
+        (cfg.gdrive_client_id.clone(), cfg.gdrive_client_secret.clone())
+    };
     let res = tokio::task::spawn_blocking(move || {
         nuvra_core::backup::gdrive_oauth_exchange_code(&cid, &csec, &redirect_uri, &code)
     })
@@ -704,9 +932,17 @@ pub async fn gdrive_oauth_callback(
 
     match res {
         Ok(Ok(token_json)) => {
-            cfg.gdrive_token_json = token_json;
-            cfg.gdrive_enabled = true;
-            cfg.gdrive_auth_mode = "oauth".to_string();
+            if let Some(ref rid) = remote_id_opt {
+                if let Some(r) = cfg.remotes.iter_mut().find(|r| &r.id == rid) {
+                    r.gdrive_token_json = token_json;
+                    r.enabled = true;
+                    r.gdrive_auth_mode = "oauth".to_string();
+                }
+            } else {
+                cfg.gdrive_token_json = token_json;
+                cfg.gdrive_enabled = true;
+                cfg.gdrive_auth_mode = "oauth".to_string();
+            }
             cfg.updated_at = Utc::now().to_rfc3339();
             let _ = state.db.set_backup_config(&cfg);
             Html(

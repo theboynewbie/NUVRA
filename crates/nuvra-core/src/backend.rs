@@ -70,6 +70,41 @@ pub trait SystemBackend: Send + Sync {
     ) -> BackendResult<(u64, String)> {
         self.run_full_backup(config, sites, db_records)
     }
+    fn run_site_backup_with_progress(
+        &self,
+        _config: &BackupConfig,
+        site: &Site,
+        _db_records: &[crate::models::Database],
+        _remote_ids: &[String],
+        _include_databases: bool,
+        _retention_days: u32,
+        _custom_folder: Option<&str>,
+        _on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<(u64, String, String)> {
+        let name = format!("{}-sandbox.tar.gz", site.domain);
+        Ok((0, name.clone(), format!("Sandbox backup {} OK", name)))
+    }
+    fn probe_backup_remotes(
+        &self,
+        config: &BackupConfig,
+    ) -> BackendResult<Vec<crate::models::BackupRemoteStatus>> {
+        Ok(crate::backup::effective_remotes(config)
+            .into_iter()
+            .map(|r| crate::models::BackupRemoteStatus {
+                remote_id: r.id,
+                name: r.name,
+                kind: r.kind,
+                enabled: r.enabled,
+                connected: r.enabled,
+                base_path: r.base_path,
+                total_bytes: None,
+                used_bytes: None,
+                free_bytes: None,
+                snapshot_count: 0,
+                error: None,
+            })
+            .collect())
+    }
     fn list_backup_snapshots(
         &self,
         _config: &BackupConfig,

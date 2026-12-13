@@ -112,23 +112,72 @@ async fn main() {
         }
     });
 
-    // Background scheduled backup runner (checks every 60s)
+    // Background scheduled backup runner (checks every 60s for per-site schedules + legacy fallback)
     let sched_state = app_state.clone();
     tokio::spawn(async move {
         use chrono::{Datelike, Timelike};
-        let mut last_ran_minute: Option<(u32, u32, u32)> = None;
+        let mut last_ran_per_site: std::collections::HashMap<String, (u32, u32, u32)> =
+            std::collections::HashMap::new();
+        let mut last_ran_legacy: Option<(u32, u32, u32)> = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            let cfg = sched_state
-                .db
-                .get_backup_config()
-                .unwrap_or_default();
+            let cfg = sched_state.db.get_backup_config().unwrap_or_default();
+            let now = chrono::Local::now();
+            let cur_key = (now.ordinal(), now.hour(), now.minute());
+            let dow = now.weekday().num_days_from_sunday(); // 0=Sun, 1=Mon..6=Sat
+
+            if !cfg.site_schedules.is_empty() {
+                for sched in &cfg.site_schedules {
+                    if !sched.enabled {
+                        continue;
+                    }
+                    if last_ran_per_site.get(&sched.site_id) == Some(&cur_key) {
+                        continue;
+                    }
+                    let mut tp = sched.time.trim().split(':');
+                    let sh = tp.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2);
+                    let sm = tp.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                    if now.hour() != sh || now.minute() != sm {
+                        continue;
+                    }
+                    let day_matches = match sched.frequency.as_str() {
+                        "daily" => true,
+                        "weekly" => {
+                            let target_dow = (sched.day_of_week % 7) as u32;
+                            dow == target_dow
+                        }
+                        "monthly" => {
+                            let target_dom = sched.day_of_month.clamp(1, 28) as u32;
+                            now.day() == target_dom
+                        }
+                        _ => false,
+                    };
+                    if day_matches {
+                        last_ran_per_site.insert(sched.site_id.clone(), cur_key);
+                        let folder = if sched.folder_name.trim().is_empty() {
+                            None
+                        } else {
+                            Some(sched.folder_name.clone())
+                        };
+                        let _ = routes::admin::execute_site_backup_job(
+                            &sched_state,
+                            &sched.site_id,
+                            Some(sched.remote_ids.clone()),
+                            sched.include_databases,
+                            sched.retention_days,
+                            folder,
+                            "scheduled",
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            }
+
             if !cfg.enabled {
                 continue;
             }
-            let now = chrono::Local::now();
-            let cur_key = (now.ordinal(), now.hour(), now.minute());
-            if last_ran_minute == Some(cur_key) {
+            if last_ran_legacy == Some(cur_key) {
                 continue;
             }
             let parts: Vec<&str> = cfg.schedule.split_whitespace().collect();
@@ -147,14 +196,13 @@ async fn main() {
                 expr.split(',')
                     .any(|p| p.trim().parse::<u32>().map(|n| n == val).unwrap_or(false))
             };
-            let dow = now.weekday().num_days_from_sunday();
             if field_matches(parts[0], now.minute())
                 && field_matches(parts[1], now.hour())
                 && field_matches(parts[2], now.day())
                 && field_matches(parts[3], now.month())
                 && (field_matches(parts[4], dow) || (dow == 0 && field_matches(parts[4], 7)))
             {
-                last_ran_minute = Some(cur_key);
+                last_ran_legacy = Some(cur_key);
                 let _ = routes::admin::execute_full_backup_job(&sched_state).await;
             }
         }
@@ -235,6 +283,7 @@ async fn main() {
         .route("/admin/backups/run", post(admin::run_backup_now))
         .route("/admin/backups/progress", get(admin::get_backup_progress))
         .route("/admin/backups/test", post(admin::test_backup_destination))
+        .route("/admin/backups/remotes/status", get(admin::get_backup_remotes_status))
         .route("/admin/backups/snapshots", get(admin::list_backup_snapshots))
         .route("/admin/backups/inspect", post(admin::inspect_backup_snapshot))
         .route("/admin/backups/restore", post(admin::restore_backup_snapshot))

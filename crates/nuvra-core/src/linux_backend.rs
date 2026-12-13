@@ -629,6 +629,36 @@ impl SystemBackend for LinuxSystemBackend {
         crate::backup::run_full_backup_with_progress(config, sites, db_records, on_progress)
     }
 
+    fn run_site_backup_with_progress(
+        &self,
+        config: &BackupConfig,
+        site: &Site,
+        db_records: &[crate::models::Database],
+        remote_ids: &[String],
+        include_databases: bool,
+        retention_days: u32,
+        custom_folder: Option<&str>,
+        on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<(u64, String, String)> {
+        crate::backup::run_site_backup_with_progress(
+            config,
+            site,
+            db_records,
+            remote_ids,
+            include_databases,
+            retention_days,
+            custom_folder,
+            on_progress,
+        )
+    }
+
+    fn probe_backup_remotes(
+        &self,
+        config: &BackupConfig,
+    ) -> BackendResult<Vec<crate::models::BackupRemoteStatus>> {
+        crate::backup::probe_backup_remotes(config)
+    }
+
     fn list_backup_snapshots(
         &self,
         config: &BackupConfig,

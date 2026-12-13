@@ -1070,6 +1070,62 @@ impl Db {
         cfg.ftp_password = self.crypto.decrypt(&cfg.ftp_password)?;
         cfg.gdrive_client_secret = self.crypto.decrypt(&cfg.gdrive_client_secret)?;
         cfg.gdrive_token_json = self.crypto.decrypt(&cfg.gdrive_token_json)?;
+        for r in &mut cfg.remotes {
+            r.ftp_password = self.crypto.decrypt(&r.ftp_password)?;
+            r.gdrive_client_secret = self.crypto.decrypt(&r.gdrive_client_secret)?;
+            r.gdrive_token_json = self.crypto.decrypt(&r.gdrive_token_json)?;
+        }
+        // Auto-migrate legacy single FTP/Google Drive into multi-remote list if remotes is empty
+        if cfg.remotes.is_empty() {
+            if cfg.gdrive_enabled || !cfg.gdrive_token_json.trim().is_empty() || !cfg.gdrive_client_id.trim().is_empty() {
+                cfg.remotes.push(BackupRemote {
+                    id: "legacy-gdrive".to_string(),
+                    name: "Google Drive Utama".to_string(),
+                    kind: "gdrive".to_string(),
+                    enabled: cfg.gdrive_enabled || !cfg.gdrive_token_json.trim().is_empty(),
+                    base_path: if cfg.gdrive_path.trim().is_empty() || cfg.gdrive_path.trim() == "nuvra-backups" {
+                        "NUVRA".to_string()
+                    } else {
+                        cfg.gdrive_path.clone()
+                    },
+                    ftp_protocol: String::new(),
+                    ftp_host: String::new(),
+                    ftp_port: 0,
+                    ftp_user: String::new(),
+                    ftp_password: String::new(),
+                    gdrive_auth_mode: if cfg.gdrive_auth_mode.is_empty() {
+                        "rclone_token".to_string()
+                    } else {
+                        cfg.gdrive_auth_mode.clone()
+                    },
+                    gdrive_client_id: cfg.gdrive_client_id.clone(),
+                    gdrive_client_secret: cfg.gdrive_client_secret.clone(),
+                    gdrive_token_json: cfg.gdrive_token_json.clone(),
+                });
+            }
+            if cfg.ftp_enabled || !cfg.ftp_host.trim().is_empty() {
+                cfg.remotes.push(BackupRemote {
+                    id: "legacy-ftp".to_string(),
+                    name: format!("{} ({})", cfg.ftp_protocol.to_uppercase(), cfg.ftp_host),
+                    kind: "ftp".to_string(),
+                    enabled: cfg.ftp_enabled,
+                    base_path: if cfg.ftp_path.trim().is_empty() || cfg.ftp_path.trim() == "/nuvra-backups" {
+                        "NUVRA".to_string()
+                    } else {
+                        cfg.ftp_path.clone()
+                    },
+                    ftp_protocol: if cfg.ftp_protocol.is_empty() { "ftp".to_string() } else { cfg.ftp_protocol.clone() },
+                    ftp_host: cfg.ftp_host.clone(),
+                    ftp_port: cfg.ftp_port,
+                    ftp_user: cfg.ftp_user.clone(),
+                    ftp_password: cfg.ftp_password.clone(),
+                    gdrive_auth_mode: String::new(),
+                    gdrive_client_id: String::new(),
+                    gdrive_client_secret: String::new(),
+                    gdrive_token_json: String::new(),
+                });
+            }
+        }
         Ok(cfg)
     }
 
@@ -1078,6 +1134,11 @@ impl Db {
         enc.ftp_password = self.crypto.encrypt(&cfg.ftp_password)?;
         enc.gdrive_client_secret = self.crypto.encrypt(&cfg.gdrive_client_secret)?;
         enc.gdrive_token_json = self.crypto.encrypt(&cfg.gdrive_token_json)?;
+        for r in &mut enc.remotes {
+            r.ftp_password = self.crypto.encrypt(&r.ftp_password)?;
+            r.gdrive_client_secret = self.crypto.encrypt(&r.gdrive_client_secret)?;
+            r.gdrive_token_json = self.crypto.encrypt(&r.gdrive_token_json)?;
+        }
         self.set_kv("backup_config", &enc)
     }
 

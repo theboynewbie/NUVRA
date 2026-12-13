@@ -81,11 +81,19 @@
     schedule_day_of_week: 0,
     schedule_day_of_month: 1,
     selected_domains: [],
+    remotes: [],
+    site_schedules: [],
   });
   let backupScopeMode = $state<'all' | 'selected'>('all');
   let backupExcludesText = $state('*/cache/*\n*/node_modules/*');
   let backupRuns = $state<any[]>([]);
   let backupSnapshots = $state<any[]>([]);
+  let remoteStatuses = $state<any[]>([]);
+  let loadingRemoteStatus = $state(false);
+  let remoteModal = $state<any | null>(null);
+  let backupLogFilter = $state('');
+  let backupLogStatus = $state<'all' | 'success' | 'failed'>('all');
+  let snapshotFilter = $state('');
   let backupBusy = $state(false);
   let backupProgress = $state(0);
   let backupStatusMsg = $state('');
@@ -156,12 +164,17 @@
           api('/admin/backups/runs'),
           api('/sites'),
         ]);
-        backupCfg = bCfg;
+        backupCfg = {
+          ...bCfg,
+          remotes: bCfg.remotes || [],
+          site_schedules: bCfg.site_schedules || [],
+        };
         backupRuns = bRuns;
         allSites = sList || [];
         backupExcludesText = (backupCfg.excludes || []).join('\n');
-        backupScopeMode = (backupCfg.selected_domains || []).length > 0 ? 'selected' : 'all';
-        if (backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
+        syncSiteSchedulesWithSites();
+        if ((backupCfg.remotes || []).length > 0 || backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
+          probeRemotes();
           refreshSnapshots();
         }
         try {
@@ -316,6 +329,142 @@
       : [...cur, domain];
   }
 
+  const HOURS_24 = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'));
+  const MINUTES_60 = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, '0'));
+
+  function syncSiteSchedulesWithSites() {
+    const existing: any[] = backupCfg.site_schedules || [];
+    const defaultRemoteIds = (backupCfg.remotes || []).filter((r: any) => r.enabled).map((r: any) => r.id);
+    const merged = allSites.map((s: any) => {
+      const found = existing.find((x: any) => x.site_id === s.id || x.domain === s.domain);
+      if (found) {
+        return {
+          ...found,
+          site_id: s.id,
+          domain: s.domain,
+          frequency: found.frequency || 'weekly',
+          time: found.time || '02:00',
+          day_of_week: typeof found.day_of_week === 'number' ? found.day_of_week : 1,
+          day_of_month: Number(found.day_of_month) || 1,
+          retention_days: Number(found.retention_days) || 7,
+          include_databases: found.include_databases !== false,
+          remote_ids: Array.isArray(found.remote_ids) ? found.remote_ids : [],
+          folder_name: found.folder_name || '',
+        };
+      }
+      return {
+        site_id: s.id,
+        domain: s.domain,
+        enabled: false,
+        remote_ids: defaultRemoteIds.slice(0, 1),
+        frequency: 'weekly',
+        time: '02:00',
+        day_of_week: 1,
+        day_of_month: 1,
+        retention_days: 7,
+        include_databases: true,
+        folder_name: '',
+      };
+    });
+    backupCfg.site_schedules = merged;
+  }
+
+  function getTimeHour(t: string): string {
+    return (t || '02:00').split(':')[0]?.padStart(2, '0') || '02';
+  }
+  function getTimeMin(t: string): string {
+    const m = (t || '02:00').split(':')[1]?.padStart(2, '0') || '00';
+    return MINUTES_60.includes(m) ? m : '00';
+  }
+  function setSchedTime(sched: any, hh: string, mm: string) {
+    sched.time = `${hh}:${mm}`;
+  }
+
+  function toggleSiteRemote(sched: any, remoteId: string) {
+    const list: string[] = sched.remote_ids || [];
+    if (list.includes(remoteId)) {
+      sched.remote_ids = list.filter((id) => id !== remoteId);
+    } else {
+      sched.remote_ids = [...list, remoteId];
+    }
+  }
+
+  function formatSizeGB(bytes?: number | null): string {
+    if (bytes === null || bytes === undefined) return '-';
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / 1024).toFixed(0)} KB`;
+  }
+
+  function openAddRemoteModal(kind: 'gdrive' | 'ftp') {
+    const id = `rem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    remoteModal = {
+      isNew: true,
+      id,
+      name: kind === 'gdrive' ? `Google Drive ${(backupCfg.remotes || []).filter((r: any) => r.kind === 'gdrive').length + 1}` : `FTP Server ${(backupCfg.remotes || []).filter((r: any) => r.kind === 'ftp').length + 1}`,
+      kind,
+      enabled: true,
+      base_path: 'NUVRA',
+      ftp_protocol: 'ftp',
+      ftp_host: '',
+      ftp_port: 21,
+      ftp_user: '',
+      ftp_password: '',
+      gdrive_auth_mode: 'rclone_token',
+      gdrive_client_id: '',
+      gdrive_client_secret: '',
+      gdrive_token_json: '',
+    };
+  }
+
+  function openEditRemoteModal(remote: any) {
+    remoteModal = { ...remote, isNew: false };
+  }
+
+  async function saveRemoteModal() {
+    if (!remoteModal) return;
+    const { isNew, ...clean } = remoteModal;
+    clean.name = (clean.name || '').trim() || (clean.kind === 'gdrive' ? 'Google Drive' : 'FTP Server');
+    clean.base_path = (clean.base_path || 'NUVRA').trim() || 'NUVRA';
+    clean.ftp_port = Number(clean.ftp_port) || (clean.ftp_protocol === 'sftp' ? 22 : 21);
+    const list: any[] = [...(backupCfg.remotes || [])];
+    if (isNew) {
+      list.push(clean);
+    } else {
+      const idx = list.findIndex((r) => r.id === clean.id);
+      if (idx >= 0) list[idx] = clean;
+      else list.push(clean);
+    }
+    backupCfg.remotes = list;
+    remoteModal = null;
+    await saveBackupCfg();
+    probeRemotes();
+    refreshSnapshots();
+  }
+
+  async function deleteRemote(remoteId: string) {
+    if (!confirm('Remove this remote storage account?')) return;
+    backupCfg.remotes = (backupCfg.remotes || []).filter((r: any) => r.id !== remoteId);
+    backupCfg.site_schedules = (backupCfg.site_schedules || []).map((s: any) => ({
+      ...s,
+      remote_ids: (s.remote_ids || []).filter((id: string) => id !== remoteId),
+    }));
+    await saveBackupCfg();
+    probeRemotes();
+    refreshSnapshots();
+  }
+
+  async function probeRemotes() {
+    loadingRemoteStatus = true;
+    try {
+      remoteStatuses = await api('/admin/backups/remotes/status');
+    } catch {
+      remoteStatuses = [];
+    } finally {
+      loadingRemoteStatus = false;
+    }
+  }
+
   function buildBackupPayload() {
     syncCronFromScheduleUI();
     return {
@@ -324,29 +473,51 @@
       retention_days: Number(backupCfg.retention_days) || 7,
       excludes: backupExcludesText.split('\n').map((s) => s.trim()).filter(Boolean),
       selected_domains: backupScopeMode === 'selected' ? (backupCfg.selected_domains || []) : [],
+      remotes: (backupCfg.remotes || []).map((r: any) => ({
+        ...r,
+        ftp_port: Number(r.ftp_port) || (r.ftp_protocol === 'sftp' ? 22 : 21),
+      })),
+      site_schedules: (backupCfg.site_schedules || []).map((s: any) => ({
+        ...s,
+        day_of_week: Number(s.day_of_week) || 0,
+        day_of_month: Number(s.day_of_month) || 1,
+        retention_days: Number(s.retention_days) || 7,
+      })),
     };
   }
 
   async function saveBackupCfg() {
     try {
-      backupCfg = await api('/admin/backups/config', {
+      const saved = await api('/admin/backups/config', {
         method: 'PUT',
         body: JSON.stringify(buildBackupPayload()),
       });
+      backupCfg = {
+        ...saved,
+        remotes: saved.remotes || [],
+        site_schedules: saved.site_schedules || [],
+      };
+      syncSiteSchedulesWithSites();
       onNotify('Backup configuration saved');
     } catch (e: any) {
       onNotify(e.message, true);
     }
   }
 
-  async function testBackupDest(target: 'ftp' | 'gdrive') {
+  async function testBackupDest(target: string, overrideRemote?: any) {
     testingTarget = target;
     try {
+      const payload = buildBackupPayload();
+      if (overrideRemote) {
+        const idx = payload.remotes.findIndex((r: any) => r.id === overrideRemote.id);
+        if (idx >= 0) payload.remotes[idx] = { ...overrideRemote };
+        else payload.remotes.push({ ...overrideRemote });
+      }
       const res = await api('/admin/backups/test', {
         method: 'POST',
-        body: JSON.stringify({ target, config: buildBackupPayload() }),
+        body: JSON.stringify({ target, config: payload }),
       });
-      onNotify(res.message || `${target.toUpperCase()} connection OK`);
+      onNotify(res.message || 'Connection OK');
     } catch (e: any) {
       onNotify(e.message, true);
     } finally {
@@ -354,22 +525,47 @@
     }
   }
 
-  async function connectGoogleDriveOAuth() {
+  async function connectGoogleDriveOAuth(targetRemote?: any) {
     try {
+      if (targetRemote) {
+        // Ensure remote is persisted before starting OAuth so callback can store token into it
+        const { isNew, ...clean } = targetRemote;
+        const list: any[] = [...(backupCfg.remotes || [])];
+        const idx = list.findIndex((r) => r.id === clean.id);
+        if (idx >= 0) list[idx] = clean;
+        else list.push(clean);
+        backupCfg.remotes = list;
+        await api('/admin/backups/config', {
+          method: 'PUT',
+          body: JSON.stringify(buildBackupPayload()),
+        });
+      }
       const redirectUri = `${window.location.origin}/api/admin/backups/gdrive/callback`;
       const res = await api('/admin/backups/gdrive/auth-url', {
         method: 'POST',
         body: JSON.stringify({
-          client_id: backupCfg.gdrive_client_id,
-          client_secret: backupCfg.gdrive_client_secret,
+          client_id: targetRemote ? targetRemote.gdrive_client_id : backupCfg.gdrive_client_id,
+          client_secret: targetRemote ? targetRemote.gdrive_client_secret : backupCfg.gdrive_client_secret,
           redirect_uri: redirectUri,
+          remote_id: targetRemote ? targetRemote.id : null,
         }),
       });
       const onMsg = async (ev: MessageEvent) => {
         if (ev.data?.type === 'nuvra-gdrive-connected') {
           window.removeEventListener('message', onMsg);
-          backupCfg = await api('/admin/backups/config');
+          const refreshed = await api('/admin/backups/config');
+          backupCfg = {
+            ...refreshed,
+            remotes: refreshed.remotes || [],
+            site_schedules: refreshed.site_schedules || [],
+          };
+          syncSiteSchedulesWithSites();
+          if (remoteModal && targetRemote && remoteModal.id === targetRemote.id) {
+            const updated = (backupCfg.remotes || []).find((r: any) => r.id === targetRemote.id);
+            if (updated) remoteModal = { ...updated, isNew: false };
+          }
           onNotify('Google Drive connected successfully!');
+          probeRemotes();
           refreshSnapshots();
         }
       };
@@ -414,31 +610,28 @@
             onNotify(p.message || 'Operation completed');
           }
           backupRuns = await api('/admin/backups/runs').catch(() => backupRuns);
-          if (backupCfg.ftp_enabled || backupCfg.gdrive_enabled) {
-            refreshSnapshots();
-          }
+          probeRemotes();
+          refreshSnapshots();
           if (onDone) onDone();
         }
       } catch {}
     }, 800);
   }
 
-  async function runBackupNow() {
-    if (backupScopeMode === 'selected' && (!backupCfg.selected_domains || backupCfg.selected_domains.length === 0)) {
-      backupError = 'Select at least 1 website to backup';
-      onNotify(backupError, true);
-      return;
-    }
+  async function runBackupNow(siteId?: string, remoteIds?: string[]) {
     backupError = '';
     backupBusy = true;
     backupProgress = 5;
-    backupStatusMsg = 'Starting background backup...';
+    backupStatusMsg = siteId ? 'Starting per-site backup...' : 'Starting batch per-site backup...';
     try {
       await api('/admin/backups/config', {
         method: 'PUT',
         body: JSON.stringify(buildBackupPayload()),
       });
-      await api('/admin/backups/run', { method: 'POST' });
+      await api('/admin/backups/run', {
+        method: 'POST',
+        body: JSON.stringify(siteId ? { site_id: siteId, remote_ids: remoteIds || null } : {}),
+      });
       startBackupProgressPoll();
     } catch (e: any) {
       backupBusy = false;
@@ -456,7 +649,7 @@
     try {
       const m = await api('/admin/backups/inspect', {
         method: 'POST',
-        body: JSON.stringify({ source: snap.source, snapshot_name: snap.name }),
+        body: JSON.stringify({ source: snap.source, snapshot_name: snap.rel_path || snap.name }),
       });
       restoreManifest = m;
       selectedRestoreDomains = (m?.sites || []).map((e: any) => e.site?.domain).filter(Boolean);
@@ -480,8 +673,8 @@
     const label =
       targetDomains && targetDomains.length > 0
         ? `${targetDomains.length} selected website(s): ${targetDomains.join(', ')}`
-        : 'ALL websites & databases';
-    if (!confirm(`Restore ${label} from "${snap.name}" (${snap.source.toUpperCase()})? Existing files/databases with matching names will be overwritten.`)) {
+        : snap.site_domain || 'ALL websites & databases';
+    if (!confirm(`Restore ${label} from "${snap.name}" (${snap.remote_name || snap.source})? Existing files/databases with matching names will be overwritten.`)) {
       return;
     }
     restoreModalSnap = null;
@@ -495,7 +688,7 @@
         method: 'POST',
         body: JSON.stringify({
           source: snap.source,
-          snapshot_name: snap.name,
+          snapshot_name: snap.rel_path || snap.name,
           target_domains: targetDomains && targetDomains.length > 0 ? targetDomains : null,
         }),
       });
@@ -507,6 +700,32 @@
       onNotify(e.message, true);
     }
   }
+
+  const filteredBackupRuns = $derived(
+    backupRuns.filter((r) => {
+      if (backupLogStatus !== 'all' && r.status !== backupLogStatus) return false;
+      if (!backupLogFilter.trim()) return true;
+      const q = backupLogFilter.toLowerCase();
+      return (
+        (r.provider || '').toLowerCase().includes(q) ||
+        (r.message || '').toLowerCase().includes(q) ||
+        (r.started_at || '').toLowerCase().includes(q)
+      );
+    })
+  );
+
+  const filteredSnapshots = $derived(
+    backupSnapshots.filter((s) => {
+      if (!snapshotFilter.trim()) return true;
+      const q = snapshotFilter.toLowerCase();
+      return (
+        (s.name || '').toLowerCase().includes(q) ||
+        (s.site_domain || '').toLowerCase().includes(q) ||
+        (s.remote_name || '').toLowerCase().includes(q) ||
+        (s.rel_path || '').toLowerCase().includes(q)
+      );
+    })
+  );
 
   async function addFwRule() {
     try {
@@ -911,17 +1130,21 @@
   <!-- Backups -->
   {:else if active === 'backups'}
     <div class="space-y-4">
-      <!-- Header & Schedule -->
+      <!-- Top Action Bar & Progress -->
       <div class="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="text-base font-semibold">Disaster Recovery Backups & Restore (rclone)</h2>
-            <p class="mt-0.5 text-xs text-slate-500">Full snapshots of all websites, MariaDB databases, and NGINX/PHP configs to FTP/SFTP and/or Google Drive.</p>
+            <h2 class="text-base font-semibold">Per-Site Backup & Multi-Remote Storage (rclone)</h2>
+            <p class="mt-0.5 text-xs text-slate-500">
+              Backup otomatis per website ke folder <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">NUVRA/BACKUP WEB (&lt;domain&gt;)/&lt;domain&gt;-YYYY-MM-DD_HHMMSS.tar.gz</code> di multi akun Google Drive atau FTP/SFTP.
+            </p>
           </div>
-          <div class="flex items-center gap-2">
-            <button type="button" onclick={saveBackupCfg} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">Save Config</button>
-            <button type="button" disabled={backupBusy} onclick={runBackupNow} class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50">
-              {backupBusy ? `Running (${backupProgress}%)...` : 'Run Full Backup Now'}
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" onclick={saveBackupCfg} class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800">
+              Save All Config
+            </button>
+            <button type="button" disabled={backupBusy} onclick={() => runBackupNow()} class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50">
+              {backupBusy ? `Running (${backupProgress}%)...` : 'Backup All Enabled Now'}
             </button>
           </div>
         </div>
@@ -944,263 +1167,276 @@
           </div>
         {/if}
 
-        <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-5">
-          <div class="flex flex-col justify-center gap-2">
-            <label class="flex items-center gap-2 text-sm font-medium">
-              <input type="checkbox" bind:checked={backupCfg.enabled} /> Enable Scheduled Backups
-            </label>
-            <label class="flex items-center gap-2 text-sm font-medium">
-              <input type="checkbox" bind:checked={backupCfg.include_databases} /> Include MariaDB SQL Dumps
-            </label>
-          </div>
-          <div>
-            <label for="bfreq" class="block text-xs font-medium">Schedule Frequency</label>
-            <select id="bfreq" bind:value={backupCfg.schedule_frequency} onchange={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
-              <option value="daily">Harian (Daily)</option>
-              <option value="weekly">Mingguan (Weekly)</option>
-              <option value="monthly">Bulanan (Monthly)</option>
-              <option value="custom">Custom Cron</option>
-            </select>
-          </div>
-          {#if backupCfg.schedule_frequency === 'weekly'}
-            <div>
-              <label for="bdow" class="block text-xs font-medium">Start Day</label>
-              <select id="bdow" bind:value={backupCfg.schedule_day_of_week} onchange={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800">
-                <option value={1}>Senin (Monday)</option>
-                <option value={2}>Selasa (Tuesday)</option>
-                <option value={3}>Rabu (Wednesday)</option>
-                <option value={4}>Kamis (Thursday)</option>
-                <option value={5}>Jumat (Friday)</option>
-                <option value={6}>Sabtu (Saturday)</option>
-                <option value={0}>Minggu (Sunday)</option>
-              </select>
-            </div>
-          {:else if backupCfg.schedule_frequency === 'monthly'}
-            <div>
-              <label for="bdom" class="block text-xs font-medium">Day of Month (1–28)</label>
-              <input id="bdom" type="number" min="1" max="28" bind:value={backupCfg.schedule_day_of_month} oninput={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-          {/if}
-          {#if backupCfg.schedule_frequency !== 'custom'}
-            <div>
-              <label for="btime" class="block text-xs font-medium">Start Time (24h HH:MM)</label>
-              <input id="btime" type="time" bind:value={backupCfg.schedule_time} oninput={syncCronFromScheduleUI} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-          {:else}
-            <div>
-              <label for="bsched" class="block text-xs font-medium">Cron Schedule</label>
-              <input id="bsched" type="text" bind:value={backupCfg.schedule} placeholder="0 2 * * *" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-          {/if}
-          <div>
-            <label for="bret" class="block text-xs font-medium">Retention (Days)</label>
-            <input id="bret" type="number" min="1" bind:value={backupCfg.retention_days} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-          </div>
-        </div>
-        <p class="text-[11px] text-slate-500">
-          Active Cron: <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">{backupCfg.schedule}</code> · Temporary archive in <code class="font-mono">/tmp</code> is deleted automatically right after upload finishes.
-        </p>
-
-        <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">Websites to Backup</span>
-            <div class="flex gap-1.5">
-              <button
-                type="button"
-                onclick={() => {
-                  backupScopeMode = 'all';
-                  backupCfg.selected_domains = [];
-                }}
-                class="rounded-lg px-3 py-1 text-xs font-medium {backupScopeMode === 'all' ? 'bg-teal-700 text-white' : 'border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800'}"
-              >
-                All Websites ({allSites.length})
-              </button>
-              <button
-                type="button"
-                onclick={() => (backupScopeMode = 'selected')}
-                class="rounded-lg px-3 py-1 text-xs font-medium {backupScopeMode === 'selected' ? 'bg-teal-700 text-white' : 'border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800'}"
-              >
-                Select Websites ({(backupCfg.selected_domains || []).length})
-              </button>
-            </div>
-          </div>
-          {#if backupScopeMode === 'selected'}
-            <div class="mt-2.5">
-              {#if allSites.length === 0}
-                <p class="text-xs text-slate-400">No websites created yet.</p>
-              {:else}
-                <div class="flex flex-wrap gap-2">
-                  {#each allSites as s}
-                    <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
-                      <input
-                        type="checkbox"
-                        checked={(backupCfg.selected_domains || []).includes(s.domain)}
-                        onchange={() => toggleBackupDomain(s.domain)}
-                      />
-                      <span class="font-medium">{s.domain}</span>
-                      <span class="rounded bg-slate-100 px-1 py-0.5 text-[10px] uppercase text-slate-500 dark:bg-slate-700 dark:text-slate-300">{s.site_type}</span>
-                    </label>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </div>
-
         <div>
-          <label for="bexcl" class="block text-xs font-medium">Excluded Directories (one per line)</label>
+          <label for="bexcl" class="block text-xs font-medium">Excluded Directories (global, one per line)</label>
           <textarea id="bexcl" rows="2" bind:value={backupExcludesText} class="mt-1 w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
         </div>
       </div>
 
-      <!-- Destinations: FTP/SFTP & Google Drive -->
-      <div class="grid gap-4 lg:grid-cols-2">
-        <!-- FTP / FTPS / SFTP -->
-        <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-          <div class="flex items-center justify-between">
-            <label class="flex items-center gap-2 text-sm font-semibold">
-              <input type="checkbox" bind:checked={backupCfg.ftp_enabled} />
-              FTP / FTPS / SFTP Destination
-            </label>
-            <button type="button" disabled={testingTarget === 'ftp'} onclick={() => testBackupDest('ftp')} class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
-              {testingTarget === 'ftp' ? 'Testing...' : 'Test Connection'}
-            </button>
-          </div>
-          <div class="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label for="fproto" class="block text-xs font-medium">Protocol</label>
-              <select
-                id="fproto"
-                bind:value={backupCfg.ftp_protocol}
-                onchange={() => {
-                  if (backupCfg.ftp_protocol === 'sftp' && backupCfg.ftp_port === 21) backupCfg.ftp_port = 22;
-                  else if (backupCfg.ftp_protocol !== 'sftp' && backupCfg.ftp_port === 22) backupCfg.ftp_port = 21;
-                }}
-                class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-              >
-                <option value="ftp">FTP</option>
-                <option value="ftps">FTPS (TLS)</option>
-                <option value="sftp">SFTP (SSH)</option>
-              </select>
-            </div>
-            <div>
-              <label for="fhost" class="block text-xs font-medium">Host / IP</label>
-              <input id="fhost" type="text" bind:value={backupCfg.ftp_host} placeholder="backup.example.com" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-            <div>
-              <label for="fport" class="block text-xs font-medium">Port</label>
-              <input id="fport" type="number" bind:value={backupCfg.ftp_port} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-          </div>
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label for="fuser" class="block text-xs font-medium">Username</label>
-              <input id="fuser" type="text" bind:value={backupCfg.ftp_user} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-            <div>
-              <label for="fpass" class="block text-xs font-medium">Password</label>
-              <PasswordInput id="fpass" bind:value={backupCfg.ftp_password} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
-            </div>
-          </div>
+      <!-- Card 1: Remote Storage Accounts (Multi Google Drive + FTP/SFTP, Auto-Detected Status) -->
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <label for="fpath" class="block text-xs font-medium">Remote Directory</label>
-            <input id="fpath" type="text" bind:value={backupCfg.ftp_path} placeholder="/nuvra-backups" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+            <h3 class="text-sm font-semibold">Remote Storage Accounts (Google Drive & FTP/SFTP)</h3>
+            <p class="text-xs text-slate-500">Tambahkan banyak akun Google Drive atau server FTP/SFTP. Setiap website dapat memakai akun berbeda atau sama.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" disabled={loadingRemoteStatus} onclick={probeRemotes} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+              {loadingRemoteStatus ? 'Detecting...' : 'Refresh Storage'}
+            </button>
+            <button type="button" onclick={() => openAddRemoteModal('gdrive')} class="rounded-xl bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+              + Google Drive
+            </button>
+            <button type="button" onclick={() => openAddRemoteModal('ftp')} class="rounded-xl border border-teal-700 px-3 py-1.5 text-xs font-semibold text-teal-700 hover:bg-teal-50 dark:border-teal-500 dark:text-teal-300 dark:hover:bg-teal-950/40">
+              + FTP / SFTP
+            </button>
           </div>
         </div>
 
-        <!-- Google Drive (rclone Token OR OAuth Client ID/Secret) -->
-        <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-          <div class="flex items-center justify-between">
-            <label class="flex items-center gap-2 text-sm font-semibold">
-              <input type="checkbox" bind:checked={backupCfg.gdrive_enabled} />
-              Google Drive Destination
-              {#if backupCfg.gdrive_token_json?.trim()}
-                <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">Token Ready</span>
-              {/if}
-            </label>
-            <button type="button" disabled={testingTarget === 'gdrive'} onclick={() => testBackupDest('gdrive')} class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
-              {testingTarget === 'gdrive' ? 'Testing...' : 'Test Connection'}
-            </button>
+        {#if (backupCfg.remotes || []).length === 0}
+          <div class="rounded-xl border border-dashed border-slate-300 p-5 text-center text-xs text-slate-500 dark:border-slate-700">
+            Belum ada remote storage terdaftar. Klik <strong>+ Google Drive</strong> atau <strong>+ FTP / SFTP</strong> untuk menambahkan tujuan backup.
           </div>
+        {:else}
+          <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {#each backupCfg.remotes || [] as remote}
+              {@const st = remoteStatuses.find((x) => x.remote_id === remote.id)}
+              <div class="flex flex-col justify-between gap-3 rounded-xl border border-slate-200/90 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-900/40">
+                <div class="space-y-1.5">
+                  <div class="flex items-start justify-between gap-2">
+                    <div>
+                      <div class="flex items-center gap-1.5">
+                        <span class="rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase {remote.kind === 'gdrive' ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'}">
+                          {remote.kind === 'gdrive' ? 'Google Drive' : (remote.ftp_protocol || 'FTP').toUpperCase()}
+                        </span>
+                        <span class="text-sm font-semibold text-slate-900 dark:text-white">{remote.name}</span>
+                      </div>
+                      <p class="mt-0.5 font-mono text-[11px] text-slate-500">
+                        Folder: {remote.base_path || 'NUVRA'}/BACKUP WEB (&lt;site&gt;)
+                      </p>
+                      {#if remote.kind === 'ftp' && remote.ftp_host}
+                        <p class="font-mono text-[11px] text-slate-400">{remote.ftp_user}@{remote.ftp_host}:{remote.ftp_port || 21}</p>
+                      {/if}
+                    </div>
+                    <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold {!remote.enabled ? 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400' : st?.connected ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : st && !st.connected ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}">
+                      {#if !remote.enabled}
+                        Disabled
+                      {:else if st?.connected}
+                        Connected
+                      {:else if st && !st.connected}
+                        Offline
+                      {:else}
+                        Ready
+                      {/if}
+                    </span>
+                  </div>
 
-          <div class="flex gap-2">
-            <button
-              type="button"
-              onclick={() => (backupCfg.gdrive_auth_mode = 'rclone_token')}
-              class="rounded-lg px-3 py-1.5 text-xs font-medium {backupCfg.gdrive_auth_mode !== 'oauth' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
-            >
-              rclone Token JSON
-            </button>
-            <button
-              type="button"
-              onclick={() => (backupCfg.gdrive_auth_mode = 'oauth')}
-              class="rounded-lg px-3 py-1.5 text-xs font-medium {backupCfg.gdrive_auth_mode === 'oauth' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
-            >
-              Google Cloud OAuth2 (Client ID)
-            </button>
-          </div>
+                  {#if st?.connected}
+                    <div class="rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-600 dark:bg-slate-950/50 dark:text-slate-300">
+                      {#if st.total_bytes}
+                        <div class="flex justify-between">
+                          <span>Used: <strong>{formatSizeGB(st.used_bytes)}</strong> / {formatSizeGB(st.total_bytes)}</span>
+                          <span>Free: <strong>{formatSizeGB(st.free_bytes)}</strong></span>
+                        </div>
+                        <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                          <div class="h-full rounded-full bg-teal-600" style={`width: ${Math.min(100, Math.round(((st.used_bytes || 0) / st.total_bytes) * 100))}%`}></div>
+                        </div>
+                      {/if}
+                      <div class="mt-1 text-slate-500">Snapshots terdeteksi: <strong>{st.snapshot_count}</strong> file</div>
+                    </div>
+                  {:else if st?.error && remote.enabled}
+                    <p class="truncate text-[11px] text-rose-600 dark:text-rose-400" title={st.error}>{st.error}</p>
+                  {/if}
+                </div>
 
-          {#if backupCfg.gdrive_auth_mode === 'oauth'}
-            <div class="grid gap-2 sm:grid-cols-2">
-              <div>
-                <label for="gcid" class="block text-xs font-medium">OAuth Client ID</label>
-                <input id="gcid" type="text" bind:value={backupCfg.gdrive_client_id} placeholder="xxxx.apps.googleusercontent.com" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                <div class="flex items-center justify-end gap-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-800">
+                  <button type="button" disabled={testingTarget === `remote:${remote.id}`} onclick={() => testBackupDest(`remote:${remote.id}`)} class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 disabled:opacity-50">
+                    {testingTarget === `remote:${remote.id}` ? 'Testing...' : 'Test'}
+                  </button>
+                  <button type="button" onclick={() => openEditRemoteModal(remote)} class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800">
+                    Edit
+                  </button>
+                  <button type="button" onclick={() => deleteRemote(remote.id)} class="rounded-lg px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40">
+                    Delete
+                  </button>
+                </div>
               </div>
-              <div>
-                <label for="gcsec" class="block text-xs font-medium">OAuth Client Secret</label>
-                <PasswordInput id="gcsec" bind:value={backupCfg.gdrive_client_secret} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" />
-              </div>
-            </div>
-            <div class="rounded-xl bg-slate-50 p-2.5 text-[11px] text-slate-600 dark:bg-slate-900 dark:text-slate-400">
-              Add this Authorized Redirect URI in Google Cloud Console:<br />
-              <code class="select-all font-mono text-teal-700 dark:text-teal-300">{typeof window !== 'undefined' ? window.location.origin : ''}/api/admin/backups/gdrive/callback</code>
-            </div>
-            <button type="button" onclick={connectGoogleDriveOAuth} class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700">
-              Connect Google Drive via Browser
-            </button>
-          {:else}
-            <p class="text-[11px] text-slate-500">
-              Run <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">rclone authorize "drive"</code> on your PC, then paste the JSON token below:
-            </p>
-            <textarea rows="3" bind:value={backupCfg.gdrive_token_json} placeholder={'{"access_token":"...","refresh_token":"..."}'} class="w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
-          {/if}
-
-          <div>
-            <label for="gpath" class="block text-xs font-medium">Google Drive Folder</label>
-            <input id="gpath" type="text" bind:value={backupCfg.gdrive_path} placeholder="nuvra-backups" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+            {/each}
           </div>
-        </div>
+        {/if}
       </div>
 
-      <!-- Remote Snapshots & Restore -->
-      <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-        <div class="flex items-center justify-between">
+      <!-- Card 2: Per-Site Backup Schedules -->
+      <div class="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 class="text-sm font-semibold">Remote Snapshots & Restore</h3>
-            <p class="text-xs text-slate-500">Restore all websites and databases from FTP/SFTP or Google Drive after server failure or migration.</p>
+            <h3 class="text-sm font-semibold">Jadwal Backup Per Website (Harian / Mingguan / Bulanan · 24 Jam)</h3>
+            <p class="text-xs text-slate-500">Atur jadwal otomatis, akun tujuan (Google Drive / FTP), dan retensi masing-masing website secara independen.</p>
           </div>
-          <button type="button" disabled={loadingSnapshots} onclick={refreshSnapshots} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
-            {loadingSnapshots ? 'Scanning...' : 'Refresh Snapshots'}
+          <button type="button" onclick={saveBackupCfg} class="rounded-xl bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+            Save Schedules
           </button>
         </div>
-        {#if backupSnapshots.length === 0}
-          <p class="mt-3 text-xs text-slate-500">No remote backup snapshots found yet.</p>
+
+        {#if (backupCfg.site_schedules || []).length === 0}
+          <p class="text-xs text-slate-500">Belum ada website yang dibuat.</p>
+        {:else}
+          <div class="space-y-3">
+            {#each backupCfg.site_schedules || [] as sched}
+              <div class="rounded-xl border border-slate-200/80 bg-slate-50/40 p-4 dark:border-slate-800 dark:bg-slate-900/30">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="flex flex-wrap items-center gap-3">
+                    <label class="flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                      <input type="checkbox" bind:checked={sched.enabled} />
+                      <span>{sched.domain}</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                      <input type="checkbox" bind:checked={sched.include_databases} />
+                      <span>+ Database</span>
+                    </label>
+                    <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      BACKUP WEB ({sched.domain})/{sched.domain}-YYYY-MM-DD_HHMMSS.tar.gz
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={backupBusy}
+                    onclick={() => runBackupNow(sched.site_id, sched.remote_ids)}
+                    class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    Backup Now
+                  </button>
+                </div>
+
+                <div class="mt-3 grid gap-3 md:grid-cols-2 lg:grid-cols-12">
+                  <!-- Remote Targets -->
+                  <div class="lg:col-span-4">
+                    <span class="block text-[11px] font-medium text-slate-500">Tujuan Remote Storage</span>
+                    {#if (backupCfg.remotes || []).length === 0}
+                      <p class="mt-1 text-[11px] text-amber-600">Tambahkan Google Drive / FTP di atas dulu.</p>
+                    {:else}
+                      <div class="mt-1 flex flex-wrap gap-1.5">
+                        {#each backupCfg.remotes || [] as r}
+                          <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] {(sched.remote_ids || []).includes(r.id) ? 'border-teal-600 bg-teal-50 text-teal-800 dark:border-teal-500 dark:bg-teal-950/60 dark:text-teal-200' : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'}">
+                            <input
+                              type="checkbox"
+                              checked={(sched.remote_ids || []).includes(r.id)}
+                              onchange={() => toggleSiteRemote(sched, r.id)}
+                            />
+                            <span>{r.name}</span>
+                          </label>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+
+                  <!-- Frequency -->
+                  <div class="lg:col-span-2">
+                    <span class="block text-[11px] font-medium text-slate-500">Frekuensi</span>
+                    <select bind:value={sched.frequency} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                      <option value="daily">Setiap Hari</option>
+                      <option value="weekly">Mingguan</option>
+                      <option value="monthly">Bulanan</option>
+                    </select>
+                  </div>
+
+                  <!-- Day of Week / Day of Month -->
+                  <div class="lg:col-span-2">
+                    {#if sched.frequency === 'weekly'}
+                      <span class="block text-[11px] font-medium text-slate-500">Hari (Senin–Minggu)</span>
+                      <select bind:value={sched.day_of_week} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+                        <option value={1}>Senin</option>
+                        <option value={2}>Selasa</option>
+                        <option value={3}>Rabu</option>
+                        <option value={4}>Kamis</option>
+                        <option value={5}>Jumat</option>
+                        <option value={6}>Sabtu</option>
+                        <option value={0}>Minggu</option>
+                      </select>
+                    {:else if sched.frequency === 'monthly'}
+                      <span class="block text-[11px] font-medium text-slate-500">Tanggal (1–28)</span>
+                      <input type="number" min="1" max="28" bind:value={sched.day_of_month} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                    {:else}
+                      <span class="block text-[11px] font-medium text-slate-500">Hari</span>
+                      <div class="mt-1 rounded-lg border border-slate-200/60 bg-slate-100 px-2.5 py-1.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-800/60">Setiap Hari</div>
+                    {/if}
+                  </div>
+
+                  <!-- 24-hour Time Picker -->
+                  <div class="lg:col-span-2">
+                    <span class="block text-[11px] font-medium text-slate-500">Jam (24 Jam)</span>
+                    <div class="mt-1 flex items-center gap-1">
+                      <select
+                        value={getTimeHour(sched.time)}
+                        onchange={(ev) => setSchedTime(sched, (ev.target as HTMLSelectElement).value, getTimeMin(sched.time))}
+                        class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"
+                      >
+                        {#each HOURS_24 as h}
+                          <option value={h}>{h}</option>
+                        {/each}
+                      </select>
+                      <span class="font-mono text-xs font-bold">:</span>
+                      <select
+                        value={getTimeMin(sched.time)}
+                        onchange={(ev) => setSchedTime(sched, getTimeHour(sched.time), (ev.target as HTMLSelectElement).value)}
+                        class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"
+                      >
+                        {#each MINUTES_60 as m}
+                          <option value={m}>{m}</option>
+                        {/each}
+                      </select>
+                    </div>
+                  </div>
+
+                  <!-- Retention -->
+                  <div class="lg:col-span-2">
+                    <span class="block text-[11px] font-medium text-slate-500">Simpan (Hari)</span>
+                    <input type="number" min="1" bind:value={sched.retention_days} class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                  </div>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <!-- Card 3: Remote Snapshots & Restore (Auto-Detected from FTP & Google Drive) -->
+      <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold">Remote Snapshots & Restore (Terbaca Otomatis)</h3>
+            <p class="text-xs text-slate-500">Daftar file backup yang terdeteksi otomatis dari semua akun Google Drive & FTP/SFTP aktif.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <input type="text" bind:value={snapshotFilter} placeholder="Filter site / remote..." class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+            <button type="button" disabled={loadingSnapshots} onclick={refreshSnapshots} class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+              {loadingSnapshots ? 'Scanning...' : 'Refresh Snapshots'}
+            </button>
+          </div>
+        </div>
+        {#if filteredSnapshots.length === 0}
+          <p class="mt-3 text-xs text-slate-500">Belum ada file snapshot backup yang terdeteksi.</p>
         {:else}
           <div class="mt-3 divide-y divide-slate-100 dark:divide-slate-800">
-            {#each backupSnapshots as snap}
+            {#each filteredSnapshots as snap}
               <div class="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                <div class="flex items-center gap-2">
-                  <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase dark:bg-slate-800">{snap.source}</span>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="rounded px-2 py-0.5 font-mono text-[10px] font-semibold {snap.remote_kind === 'gdrive' ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'}">
+                    {snap.remote_name || snap.source}
+                  </span>
+                  {#if snap.site_domain}
+                    <span class="rounded bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-800 dark:bg-teal-950/60 dark:text-teal-300">{snap.site_domain}</span>
+                  {/if}
                   <span class="font-mono font-medium">{snap.name}</span>
                   <span class="text-slate-500">({(snap.size_bytes / 1048576).toFixed(2)} MB)</span>
                 </div>
                 <div class="flex items-center gap-2">
                   <span class="text-slate-500">{snap.modified_at}</span>
                   <button type="button" disabled={backupBusy} onclick={() => openRestoreModal(snap)} class="rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
-                    Select Sites...
+                    Inspect
                   </button>
                   <button type="button" disabled={backupBusy} onclick={() => restoreSnapshot(snap)} class="rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50">
-                    {restoringName === snap.name ? 'Restoring...' : 'Restore All'}
+                    {restoringName === snap.name ? 'Restoring...' : 'Restore'}
                   </button>
                 </div>
               </div>
@@ -1209,28 +1445,174 @@
         {/if}
       </div>
 
-      <!-- Backup History -->
+      <!-- Card 4: Backup History Log -->
       <div class="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-[#11191D]">
-        <h3 class="text-sm font-semibold">Backup History</h3>
-        {#if backupRuns.length === 0}
-          <p class="mt-2 text-xs text-slate-500">No backup runs recorded yet.</p>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold">History Log Backup</h3>
+            <p class="text-xs text-slate-500">Riwayat eksekusi backup manual & terjadwal beserta status, ukuran, dan lokasi tujuan.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <select bind:value={backupLogStatus} class="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+              <option value="all">All Status</option>
+              <option value="success">Success</option>
+              <option value="failed">Failed</option>
+            </select>
+            <input type="text" bind:value={backupLogFilter} placeholder="Filter site / remote / pesan..." class="rounded-xl border border-slate-200 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800" />
+          </div>
+        </div>
+        {#if filteredBackupRuns.length === 0}
+          <p class="mt-3 text-xs text-slate-500">Belum ada riwayat log backup.</p>
         {:else}
-          <div class="mt-2 space-y-2">
-            {#each backupRuns as r}
-              <div class="flex items-center justify-between border-b border-slate-100 pb-2 text-xs dark:border-slate-800">
-                <span class="flex items-center gap-2">
-                  <span class="rounded px-1.5 py-0.5 text-[10px] font-semibold {r.status === 'success' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'}">{r.status}</span>
-                  <strong>{r.provider}</strong> — {r.message}
-                  {#if r.size_bytes > 0}
-                    <span class="text-slate-400">({(r.size_bytes / 1048576).toFixed(2)} MB)</span>
-                  {/if}
-                </span>
-                <span class="text-slate-500">{r.finished_at}</span>
-              </div>
-            {/each}
+          <div class="mt-3 overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead>
+                <tr class="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                  <th class="py-2 pr-3">Status</th>
+                  <th class="py-2 pr-3">Site & Target</th>
+                  <th class="py-2 pr-3">Size</th>
+                  <th class="py-2 pr-3">Detail</th>
+                  <th class="py-2">Finished</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {#each filteredBackupRuns as r}
+                  <tr>
+                    <td class="py-2 pr-3">
+                      <span class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase {r.status === 'success' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'}">{r.status}</span>
+                    </td>
+                    <td class="py-2 pr-3 font-medium">{r.provider}</td>
+                    <td class="py-2 pr-3 font-mono text-slate-500">{r.size_bytes > 0 ? `${(r.size_bytes / 1048576).toFixed(2)} MB` : '-'}</td>
+                    <td class="py-2 pr-3 text-slate-600 dark:text-slate-300">{r.message}</td>
+                    <td class="py-2 font-mono text-[11px] text-slate-500">{r.finished_at}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
           </div>
         {/if}
       </div>
+
+      <!-- Modal: Add / Edit Remote Storage -->
+      {#if remoteModal}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">
+          <div class="w-full max-w-lg space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-[#11191D]">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+              <h3 class="text-base font-semibold">
+                {remoteModal.isNew ? 'Tambah' : 'Edit'} {remoteModal.kind === 'gdrive' ? 'Akun Google Drive (rclone)' : 'Remote FTP / FTPS / SFTP'}
+              </h3>
+              <button type="button" onclick={() => (remoteModal = null)} class="rounded-lg border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">Close</button>
+            </div>
+
+            <div class="space-y-3">
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label for="rname" class="block text-xs font-medium">Nama Akun / Label</label>
+                  <input id="rname" type="text" bind:value={remoteModal.name} placeholder="Mis. GDrive LPPM / FTP Kantor" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+                <div>
+                  <label for="rbase" class="block text-xs font-medium">Root Folder Remote</label>
+                  <input id="rbase" type="text" bind:value={remoteModal.base_path} placeholder="NUVRA" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800" />
+                </div>
+              </div>
+              <label class="flex items-center gap-2 text-xs font-medium">
+                <input type="checkbox" bind:checked={remoteModal.enabled} /> Aktifkan remote storage ini
+              </label>
+
+              {#if remoteModal.kind === 'ftp'}
+                <div class="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label for="rfproto" class="block text-xs font-medium">Protocol</label>
+                    <select
+                      id="rfproto"
+                      bind:value={remoteModal.ftp_protocol}
+                      onchange={() => {
+                        if (remoteModal.ftp_protocol === 'sftp' && remoteModal.ftp_port === 21) remoteModal.ftp_port = 22;
+                        else if (remoteModal.ftp_protocol !== 'sftp' && remoteModal.ftp_port === 22) remoteModal.ftp_port = 21;
+                      }}
+                      class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                    >
+                      <option value="ftp">FTP</option>
+                      <option value="ftps">FTPS (TLS)</option>
+                      <option value="sftp">SFTP (SSH)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="rfhost" class="block text-xs font-medium">Host / IP</label>
+                    <input id="rfhost" type="text" bind:value={remoteModal.ftp_host} placeholder="backup.example.com" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  </div>
+                  <div>
+                    <label for="rfport" class="block text-xs font-medium">Port</label>
+                    <input id="rfport" type="number" bind:value={remoteModal.ftp_port} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  </div>
+                </div>
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label for="rfuser" class="block text-xs font-medium">Username</label>
+                    <input id="rfuser" type="text" bind:value={remoteModal.ftp_user} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  </div>
+                  <div>
+                    <label for="rfpass" class="block text-xs font-medium">Password</label>
+                    <PasswordInput id="rfpass" bind:value={remoteModal.ftp_password} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
+                  </div>
+                </div>
+              {:else}
+                <div class="flex gap-2">
+                  <button
+                    type="button"
+                    onclick={() => (remoteModal.gdrive_auth_mode = 'rclone_token')}
+                    class="rounded-lg px-3 py-1.5 text-xs font-medium {remoteModal.gdrive_auth_mode !== 'oauth' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
+                  >
+                    rclone Token JSON
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => (remoteModal.gdrive_auth_mode = 'oauth')}
+                    class="rounded-lg px-3 py-1.5 text-xs font-medium {remoteModal.gdrive_auth_mode === 'oauth' ? 'bg-teal-700 text-white' : 'border border-slate-200 dark:border-slate-700'}"
+                  >
+                    Google Cloud OAuth2
+                  </button>
+                </div>
+
+                {#if remoteModal.gdrive_auth_mode === 'oauth'}
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <div>
+                      <label for="rgcid" class="block text-xs font-medium">OAuth Client ID</label>
+                      <input id="rgcid" type="text" bind:value={remoteModal.gdrive_client_id} placeholder="xxxx.apps.googleusercontent.com" class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                    </div>
+                    <div>
+                      <label for="rgcsec" class="block text-xs font-medium">OAuth Client Secret</label>
+                      <PasswordInput id="rgcsec" bind:value={remoteModal.gdrive_client_secret} class="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800" />
+                    </div>
+                  </div>
+                  <div class="rounded-xl bg-slate-50 p-2.5 text-[11px] text-slate-600 dark:bg-slate-900 dark:text-slate-400">
+                    Authorized Redirect URI:<br />
+                    <code class="select-all font-mono text-teal-700 dark:text-teal-300">{typeof window !== 'undefined' ? window.location.origin : ''}/api/admin/backups/gdrive/callback</code>
+                  </div>
+                  <button type="button" onclick={() => connectGoogleDriveOAuth(remoteModal)} class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700">
+                    Connect Google Account via Browser
+                  </button>
+                {:else}
+                  <p class="text-[11px] text-slate-500">
+                    Jalankan <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">rclone authorize "drive"</code> di PC Anda (login dengan akun Google yang diinginkan), lalu tempel JSON token di bawah:
+                  </p>
+                  <textarea rows="3" bind:value={remoteModal.gdrive_token_json} placeholder={'{"access_token":"...","refresh_token":"..."}'} class="w-full rounded-xl border border-slate-200 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+                {/if}
+              {/if}
+            </div>
+
+            <div class="flex items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
+              <button type="button" disabled={testingTarget === `remote:${remoteModal.id}`} onclick={() => testBackupDest(`remote:${remoteModal.id}`, remoteModal)} class="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800 disabled:opacity-50">
+                {testingTarget === `remote:${remoteModal.id}` ? 'Testing...' : 'Test Connection'}
+              </button>
+              <div class="flex gap-2">
+                <button type="button" onclick={() => (remoteModal = null)} class="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium dark:border-slate-700">Cancel</button>
+                <button type="button" onclick={saveRemoteModal} class="rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Save Remote</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      {/if}
 
       {#if restoreModalSnap}
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">

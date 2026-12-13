@@ -1,7 +1,7 @@
 use crate::backend::{BackendError, BackendResult, SystemBackend};
 use crate::models::{
-    BackupConfig, BackupManifest, BackupSiteManifestEntry, BackupSnapshotInfo, Database, Site,
-    SiteType,
+    BackupConfig, BackupManifest, BackupRemote, BackupRemoteStatus, BackupSiteManifestEntry,
+    BackupSnapshotInfo, Database, Site, SiteType,
 };
 use std::fs;
 use std::io::Write;
@@ -84,6 +84,128 @@ fn sanitize_ini_value(val: &str) -> String {
         .to_string()
 }
 
+fn rclone_section_name(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        "r_default".to_string()
+    } else {
+        format!("r_{}", cleaned)
+    }
+}
+
+pub fn effective_remotes(config: &BackupConfig) -> Vec<BackupRemote> {
+    if !config.remotes.is_empty() {
+        return config.remotes.clone();
+    }
+    let mut list = Vec::new();
+    if config.gdrive_enabled || !config.gdrive_token_json.trim().is_empty() {
+        list.push(BackupRemote {
+            id: "legacy-gdrive".to_string(),
+            name: "Google Drive Utama".to_string(),
+            kind: "gdrive".to_string(),
+            enabled: config.gdrive_enabled,
+            base_path: if config.gdrive_path.trim().is_empty() {
+                "NUVRA".to_string()
+            } else {
+                config.gdrive_path.clone()
+            },
+            ftp_protocol: String::new(),
+            ftp_host: String::new(),
+            ftp_port: 0,
+            ftp_user: String::new(),
+            ftp_password: String::new(),
+            gdrive_auth_mode: config.gdrive_auth_mode.clone(),
+            gdrive_client_id: config.gdrive_client_id.clone(),
+            gdrive_client_secret: config.gdrive_client_secret.clone(),
+            gdrive_token_json: config.gdrive_token_json.clone(),
+        });
+    }
+    if config.ftp_enabled || !config.ftp_host.trim().is_empty() {
+        list.push(BackupRemote {
+            id: "legacy-ftp".to_string(),
+            name: format!("{} ({})", config.ftp_protocol.to_uppercase(), config.ftp_host),
+            kind: "ftp".to_string(),
+            enabled: config.ftp_enabled,
+            base_path: if config.ftp_path.trim().is_empty() {
+                "NUVRA".to_string()
+            } else {
+                config.ftp_path.clone()
+            },
+            ftp_protocol: config.ftp_protocol.clone(),
+            ftp_host: config.ftp_host.clone(),
+            ftp_port: config.ftp_port,
+            ftp_user: config.ftp_user.clone(),
+            ftp_password: config.ftp_password.clone(),
+            gdrive_auth_mode: String::new(),
+            gdrive_client_id: String::new(),
+            gdrive_client_secret: String::new(),
+            gdrive_token_json: String::new(),
+        });
+    }
+    list
+}
+
+fn append_remote_ini(
+    content: &mut String,
+    rclone_bin: &str,
+    section: &str,
+    remote: &BackupRemote,
+) -> BackendResult<()> {
+    if remote.kind == "ftp" {
+        let proto = remote.ftp_protocol.trim().to_lowercase();
+        let port = if remote.ftp_port == 0 {
+            if proto == "sftp" { 22 } else { 21 }
+        } else {
+            remote.ftp_port
+        };
+        let obscured = rclone_obscure(rclone_bin, &remote.ftp_password)?;
+        let safe_host = sanitize_ini_value(&remote.ftp_host);
+        let safe_user = sanitize_ini_value(&remote.ftp_user);
+        let safe_pass = sanitize_ini_value(&obscured);
+        if proto == "sftp" {
+            content.push_str(&format!(
+                "[{}]\ntype = sftp\nhost = {}\nport = {}\nuser = {}\npass = {}\n\n",
+                section, safe_host, port, safe_user, safe_pass
+            ));
+        } else {
+            content.push_str(&format!(
+                "[{}]\ntype = ftp\nhost = {}\nport = {}\nuser = {}\npass = {}\n",
+                section, safe_host, port, safe_user, safe_pass
+            ));
+            if proto == "ftps" {
+                content.push_str("explicit_tls = true\n");
+            }
+            content.push('\n');
+        }
+    } else if remote.kind == "gdrive" {
+        let single_line_token = sanitize_ini_value(
+            &remote
+                .gdrive_token_json
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(""),
+        );
+        content.push_str(&format!("[{}]\ntype = drive\nscope = drive\n", section));
+        let safe_cid = sanitize_ini_value(&remote.gdrive_client_id);
+        let safe_csec = sanitize_ini_value(&remote.gdrive_client_secret);
+        if !safe_cid.is_empty() {
+            content.push_str(&format!("client_id = {}\n", safe_cid));
+        }
+        if !safe_csec.is_empty() {
+            content.push_str(&format!("client_secret = {}\n", safe_csec));
+        }
+        if !single_line_token.is_empty() {
+            content.push_str(&format!("token = {}\n", single_line_token));
+        }
+        content.push('\n');
+    }
+    Ok(())
+}
+
 fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<TempFileGuard> {
     let conf_path = PathBuf::from(format!("/tmp/nuvra-rclone-{}.conf", uuid::Uuid::new_v4()));
     let mut content = String::new();
@@ -140,6 +262,11 @@ fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<T
         content.push('\n');
     }
 
+    for remote in &effective_remotes(config) {
+        let sec = rclone_section_name(&remote.id);
+        append_remote_ini(&mut content, rclone_bin, &sec, remote)?;
+    }
+
     fs::write(&conf_path, content)?;
     #[cfg(unix)]
     {
@@ -147,6 +274,49 @@ fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<T
         let _ = fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600));
     }
     Ok(TempFileGuard(conf_path))
+}
+
+fn resolve_remote_for_source(config: &BackupConfig, source: &str) -> BackendResult<(String, String)> {
+    match source {
+        "ftp" => Ok(("ftp_remote".to_string(), config.ftp_path.clone())),
+        "gdrive" => Ok(("gdrive_remote".to_string(), config.gdrive_path.clone())),
+        other => {
+            let clean_id = other.strip_prefix("remote:").unwrap_or(other);
+            let remotes = effective_remotes(config);
+            if let Some(r) = remotes.into_iter().find(|r| r.id == clean_id) {
+                Ok((rclone_section_name(&r.id), r.base_path))
+            } else {
+                Err(BackendError::CommandFailed(format!(
+                    "Unknown backup remote '{}'",
+                    source
+                )))
+            }
+        }
+    }
+}
+
+pub fn site_backup_subfolder(domain: &str, custom_folder: Option<&str>) -> String {
+    let custom = custom_folder
+        .unwrap_or("")
+        .trim()
+        .trim_matches('/')
+        .replace("..", "");
+    if !custom.is_empty() {
+        custom
+    } else {
+        format!("BACKUP WEB ({})", domain.trim())
+    }
+}
+
+fn join_remote_dir(base_path: &str, sub: &str) -> String {
+    let b = base_path.trim().trim_matches('/');
+    let s = sub.trim().trim_matches('/');
+    match (b.is_empty(), s.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => s.to_string(),
+        (false, true) => b.to_string(),
+        (false, false) => format!("{}/{}", b, s),
+    }
 }
 
 fn remote_spec(remote_name: &str, path: &str, filename: Option<&str>) -> String {
@@ -230,11 +400,298 @@ pub fn test_backup_destination(config: &BackupConfig, target: &str) -> BackendRe
             run_rclone(&rclone_bin, &conf.0, &["lsd", &spec])?;
             Ok("Google Drive connection succeeded".into())
         }
-        _ => Err(BackendError::CommandFailed(format!(
-            "Unknown backup target '{}'",
-            target
-        ))),
+        other => {
+            let clean_id = other.strip_prefix("remote:").unwrap_or(other);
+            let remotes = effective_remotes(config);
+            let remote = remotes
+                .into_iter()
+                .find(|r| r.id == clean_id)
+                .ok_or_else(|| BackendError::CommandFailed(format!("Unknown backup target '{}'", target)))?;
+            if remote.kind == "ftp" && remote.ftp_host.trim().is_empty() {
+                return Err(BackendError::CommandFailed("FTP/SFTP host is required".into()));
+            }
+            if remote.kind == "gdrive" && remote.gdrive_token_json.trim().is_empty() {
+                return Err(BackendError::CommandFailed(
+                    "Google Drive token JSON is required. Paste rclone token or connect via OAuth.".into(),
+                ));
+            }
+            let sec = rclone_section_name(&remote.id);
+            let spec = remote_spec(&sec, &remote.base_path, None);
+            let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &spec]);
+            run_rclone(&rclone_bin, &conf.0, &["lsd", &spec])?;
+            Ok(format!("{} ({}) connected — folder '{}' ready", remote.name, remote.kind.to_uppercase(), remote.base_path))
+        }
     }
+}
+
+pub fn probe_backup_remotes(config: &BackupConfig) -> BackendResult<Vec<BackupRemoteStatus>> {
+    let remotes = effective_remotes(config);
+    if remotes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rclone_bin = ensure_rclone()?;
+    let conf = build_rclone_conf(&rclone_bin, config)?;
+    let mut statuses = Vec::new();
+
+    for r in remotes {
+        let sec = rclone_section_name(&r.id);
+        let base_spec = remote_spec(&sec, &r.base_path, None);
+        if !r.enabled {
+            statuses.push(BackupRemoteStatus {
+                remote_id: r.id,
+                name: r.name,
+                kind: r.kind,
+                enabled: false,
+                connected: false,
+                base_path: r.base_path,
+                total_bytes: None,
+                used_bytes: None,
+                free_bytes: None,
+                snapshot_count: 0,
+                error: Some("Disabled".into()),
+            });
+            continue;
+        }
+        let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &base_spec]);
+        match run_rclone(&rclone_bin, &conf.0, &["lsd", &base_spec]) {
+            Ok(_) => {
+                let mut total_bytes = None;
+                let mut used_bytes = None;
+                let mut free_bytes = None;
+                let root_spec = format!("{}:", sec);
+                if let Ok(about_json) = run_rclone(&rclone_bin, &conf.0, &["about", &root_spec, "--json"]) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&about_json) {
+                        total_bytes = v["total"].as_u64();
+                        used_bytes = v["used"].as_u64();
+                        free_bytes = v["free"].as_u64();
+                    }
+                }
+                let snapshot_count = run_rclone(
+                    &rclone_bin,
+                    &conf.0,
+                    &["lsjson", &base_spec, "-R", "--files-only", "--include", "*.tar.gz"],
+                )
+                .ok()
+                .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(&j).ok())
+                .map(|v| v.len())
+                .unwrap_or(0);
+
+                statuses.push(BackupRemoteStatus {
+                    remote_id: r.id,
+                    name: r.name,
+                    kind: r.kind,
+                    enabled: true,
+                    connected: true,
+                    base_path: r.base_path,
+                    total_bytes,
+                    used_bytes,
+                    free_bytes,
+                    snapshot_count,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                statuses.push(BackupRemoteStatus {
+                    remote_id: r.id,
+                    name: r.name,
+                    kind: r.kind,
+                    enabled: true,
+                    connected: false,
+                    base_path: r.base_path,
+                    total_bytes: None,
+                    used_bytes: None,
+                    free_bytes: None,
+                    snapshot_count: 0,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(statuses)
+}
+
+pub fn run_site_backup_with_progress(
+    config: &BackupConfig,
+    site: &Site,
+    db_records: &[Database],
+    remote_ids: &[String],
+    include_databases: bool,
+    retention_days: u32,
+    custom_folder: Option<&str>,
+    on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+) -> BackendResult<(u64, String, String)> {
+    let report = |pct: u8, msg: &str| {
+        if let Some(cb) = on_progress {
+            cb(pct, msg);
+        }
+    };
+
+    let all_remotes = effective_remotes(config);
+    let target_remotes: Vec<BackupRemote> = if remote_ids.is_empty() {
+        all_remotes.into_iter().filter(|r| r.enabled).collect()
+    } else {
+        all_remotes
+            .into_iter()
+            .filter(|r| r.enabled && remote_ids.iter().any(|id| id == &r.id))
+            .collect()
+    };
+
+    if target_remotes.is_empty() {
+        return Err(BackendError::CommandFailed(format!(
+            "No enabled remote storage assigned for site '{}'",
+            site.domain
+        )));
+    }
+
+    report(8, &format!("[{}] Preparing rclone & staging...", site.domain));
+    let rclone_bin = ensure_rclone()?;
+    let conf = build_rclone_conf(&rclone_bin, config)?;
+
+    let local_ts = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    let uid_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let staging = PathBuf::from(format!("/tmp/nuvra-site-staging-{}", uid_suffix));
+    let _staging_guard = TempDirGuard(staging.clone());
+    let site_dir = staging.join("sites").join(&site.domain);
+    fs::create_dir_all(&site_dir)?;
+
+    let raw_tar_path = PathBuf::from(format!("/tmp/nuvra-site-{}.tar", uid_suffix));
+    let _raw_tar_guard = TempFileGuard(raw_tar_path.clone());
+    let archive_name = format!("{}-{}.tar.gz", site.domain, local_ts);
+    let archive_path = PathBuf::from(format!("/tmp/nuvra-site-{}.tar.gz", uid_suffix));
+    let _archive_guard = TempFileGuard(archive_path.clone());
+
+    let htdocs = Path::new(&site.root_dir);
+    let has_files = htdocs.exists();
+
+    let db_rec = db_records.iter().find(|d| d.site_id == site.id);
+    let fallback_wp_db = if site.site_type == SiteType::WordPress {
+        Some(format!("wp_{}", site.site_user.replace('-', "_")))
+    } else {
+        None
+    };
+    let db_name = db_rec.map(|d| d.name.clone()).or(fallback_wp_db);
+    let db_user = db_rec
+        .and_then(|d| d.users.first().map(|u| u.username.clone()))
+        .or_else(|| Some(site.site_user.replace('-', "_")));
+
+    let mut has_db_dump = false;
+    if include_databases {
+        if let Some(ref name) = db_name {
+            report(18, &format!("[{}] Dumping database '{}'...", site.domain, name));
+            let dump_path = site_dir.join("database.sql");
+            if let Ok(dump_file) = fs::File::create(&dump_path) {
+                let dump_status = Command::new("mysqldump")
+                    .args(["-u", "root", "--single-transaction", "--routines", "--triggers", name])
+                    .stdout(Stdio::from(dump_file))
+                    .stderr(Stdio::null())
+                    .status()?;
+                if dump_status.success() && fs::metadata(&dump_path).map(|m| m.len() > 0).unwrap_or(false) {
+                    has_db_dump = true;
+                } else {
+                    let _ = fs::remove_file(&dump_path);
+                }
+            }
+        }
+    }
+
+    let entry = BackupSiteManifestEntry {
+        site: site.clone(),
+        db_name,
+        db_user,
+        db_pass: None,
+        has_db_dump,
+        has_files,
+    };
+    let manifest = BackupManifest {
+        created_at: chrono::Utc::now().to_rfc3339(),
+        nuvra_version: env!("CARGO_PKG_VERSION").to_string(),
+        sites: vec![entry],
+    };
+    fs::write(
+        staging.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    )?;
+
+    report(32, &format!("[{}] Archiving web files...", site.domain));
+    let init_tar = Command::new("tar")
+        .args([
+            "-cf",
+            &raw_tar_path.to_string_lossy(),
+            "-C",
+            &staging.to_string_lossy(),
+            ".",
+        ])
+        .status()?;
+    if !init_tar.success() {
+        return Err(BackendError::CommandFailed("Failed to initialize site backup archive".into()));
+    }
+    drop(_staging_guard);
+
+    if has_files {
+        let mut tar_args: Vec<String> = vec!["-rf".into(), raw_tar_path.to_string_lossy().to_string()];
+        for excl in &config.excludes {
+            let e = excl.trim();
+            if !e.is_empty() {
+                tar_args.push(format!("--exclude={}", e));
+            }
+        }
+        tar_args.push(format!("--transform=s,^\\.,sites/{}/files,", site.domain));
+        tar_args.push("-C".into());
+        tar_args.push(htdocs.to_string_lossy().to_string());
+        tar_args.push(".".into());
+        let _ = Command::new("tar").args(&tar_args).status()?;
+    }
+
+    let comp_bin = resolve_parallel_gzip();
+    report(58, &format!("[{}] Compressing ({})...", site.domain, comp_bin));
+    let gzip_status = Command::new(comp_bin)
+        .args(["-f", &raw_tar_path.to_string_lossy()])
+        .status()?;
+    if !gzip_status.success() {
+        return Err(BackendError::CommandFailed("Failed to compress site backup archive".into()));
+    }
+    let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+    let archive_str = archive_path.to_string_lossy().to_string();
+
+    let subfolder = site_backup_subfolder(&site.domain, custom_folder);
+    let age_filter = format!("{}d", retention_days.max(1));
+    let include_pattern = format!("{}-*.tar.gz", site.domain);
+
+    let mut uploaded_labels = Vec::new();
+    let total_remotes = target_remotes.len();
+    for (idx, remote) in target_remotes.iter().enumerate() {
+        let pct = 70 + ((idx * 25) / total_remotes.max(1)) as u8;
+        let full_dir = join_remote_dir(&remote.base_path, &subfolder);
+        report(
+            pct,
+            &format!("[{}] Uploading to {} ({})...", site.domain, remote.name, full_dir),
+        );
+        let sec = rclone_section_name(&remote.id);
+        let base_spec = remote_spec(&sec, &remote.base_path, None);
+        let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &base_spec]);
+        let dir_spec = remote_spec(&sec, &full_dir, None);
+        let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
+        let dst = remote_spec(&sec, &full_dir, Some(&archive_name));
+        run_rclone(&rclone_bin, &conf.0, &["copyto", &archive_str, &dst])?;
+        if retention_days > 0 {
+            let _ = run_rclone(
+                &rclone_bin,
+                &conf.0,
+                &["delete", &dir_spec, "--min-age", &age_filter, "--include", &include_pattern],
+            );
+        }
+        uploaded_labels.push(format!("{}: {}/{}", remote.name, full_dir, archive_name));
+    }
+
+    report(100, &format!("[{}] Backup completed ({})", site.domain, archive_name));
+    let summary = format!(
+        "Site {} ({}) → {}",
+        site.domain,
+        archive_name,
+        uploaded_labels.join(" | ")
+    );
+    Ok((size_bytes, archive_name, summary))
 }
 
 pub fn run_full_backup(
@@ -443,33 +900,44 @@ pub fn list_backup_snapshots(config: &BackupConfig) -> BackendResult<Vec<BackupS
     let conf = build_rclone_conf(&rclone_bin, config)?;
     let mut results = Vec::new();
 
-    for (enabled, remote_name, path, label) in [
-        (config.ftp_enabled, "ftp_remote", config.ftp_path.as_str(), "ftp"),
-        (
-            config.gdrive_enabled,
-            "gdrive_remote",
-            config.gdrive_path.as_str(),
-            "gdrive",
-        ),
-    ] {
-        if !enabled {
+    for remote in effective_remotes(config) {
+        if !remote.enabled {
             continue;
         }
-        let spec = remote_spec(remote_name, path, None);
+        let sec = rclone_section_name(&remote.id);
+        let spec = remote_spec(&sec, &remote.base_path, None);
         if let Ok(json_out) = run_rclone(
             &rclone_bin,
             &conf.0,
-            &["lsjson", &spec, "--files-only", "--include", "nuvra-backup-*.tar.gz"],
+            &["lsjson", &spec, "-R", "--files-only", "--include", "*.tar.gz"],
         ) {
             if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&json_out) {
                 for item in items {
                     let name = item["Name"].as_str().unwrap_or("").to_string();
+                    let rel_path = item["Path"].as_str().unwrap_or(&name).to_string();
                     if name.is_empty() {
                         continue;
                     }
+                    // Extract site domain from "BACKUP WEB (<domain>)/..." or "<domain>-YYYY-..."
+                    let site_domain = if let Some(start) = rel_path.find("BACKUP WEB (") {
+                        let rest = &rel_path[start + 12..];
+                        rest.split(')').next().unwrap_or("").to_string()
+                    } else if let Some((prefix, _)) = name.split_once("-20") {
+                        if prefix == "nuvra-backup" {
+                            "Full Server".to_string()
+                        } else {
+                            prefix.to_string()
+                        }
+                    } else {
+                        String::new()
+                    };
                     results.push(BackupSnapshotInfo {
                         name,
-                        source: label.to_string(),
+                        source: remote.id.clone(),
+                        remote_name: remote.name.clone(),
+                        remote_kind: remote.kind.clone(),
+                        site_domain,
+                        rel_path,
                         size_bytes: item["Size"].as_u64().unwrap_or(0),
                         modified_at: item["ModTime"].as_str().unwrap_or("").to_string(),
                     });
@@ -489,20 +957,11 @@ pub fn inspect_backup_snapshot(
 ) -> BackendResult<BackupManifest> {
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
-    let (remote_name, remote_path) = match source {
-        "ftp" => ("ftp_remote", config.ftp_path.as_str()),
-        "gdrive" => ("gdrive_remote", config.gdrive_path.as_str()),
-        _ => {
-            return Err(BackendError::CommandFailed(format!(
-                "Unknown restore source '{}'",
-                source
-            )))
-        }
-    };
+    let (remote_name, remote_path) = resolve_remote_for_source(config, source)?;
 
     let tmp_archive = PathBuf::from(format!("/tmp/nuvra-inspect-{}.tar.gz", uuid::Uuid::new_v4()));
     let _arch_guard = TempFileGuard(tmp_archive.clone());
-    let src_spec = remote_spec(remote_name, remote_path, Some(snapshot_name));
+    let src_spec = remote_spec(&remote_name, &remote_path, Some(snapshot_name));
     run_rclone(
         &rclone_bin,
         &conf.0,
@@ -549,20 +1008,11 @@ pub fn restore_backup_snapshot(
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
 
-    let (remote_name, remote_path) = match source {
-        "ftp" => ("ftp_remote", config.ftp_path.as_str()),
-        "gdrive" => ("gdrive_remote", config.gdrive_path.as_str()),
-        _ => {
-            return Err(BackendError::CommandFailed(format!(
-                "Unknown restore source '{}'",
-                source
-            )))
-        }
-    };
+    let (remote_name, remote_path) = resolve_remote_for_source(config, source)?;
 
     let tmp_archive = PathBuf::from(format!("/tmp/nuvra-restore-{}.tar.gz", uuid::Uuid::new_v4()));
     let _arch_guard = TempFileGuard(tmp_archive.clone());
-    let src_spec = remote_spec(remote_name, remote_path, Some(snapshot_name));
+    let src_spec = remote_spec(&remote_name, &remote_path, Some(snapshot_name));
     run_rclone(
         &rclone_bin,
         &conf.0,
