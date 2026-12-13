@@ -107,7 +107,7 @@ pub fn effective_remotes(config: &BackupConfig) -> Vec<BackupRemote> {
             name: "Google Drive Utama".to_string(),
             kind: "gdrive".to_string(),
             enabled: config.gdrive_enabled,
-            base_path: if config.gdrive_path.trim().is_empty() {
+            base_path: if config.gdrive_path.trim().is_empty() || config.gdrive_path.trim() == "nuvra-backups" {
                 "NUVRA".to_string()
             } else {
                 config.gdrive_path.clone()
@@ -129,7 +129,7 @@ pub fn effective_remotes(config: &BackupConfig) -> Vec<BackupRemote> {
             name: format!("{} ({})", config.ftp_protocol.to_uppercase(), config.ftp_host),
             kind: "ftp".to_string(),
             enabled: config.ftp_enabled,
-            base_path: if config.ftp_path.trim().is_empty() {
+            base_path: if config.ftp_path.trim().is_empty() || config.ftp_path.trim() == "/nuvra-backups" {
                 "NUVRA".to_string()
             } else {
                 config.ftp_path.clone()
@@ -304,7 +304,7 @@ pub fn site_backup_subfolder(domain: &str, custom_folder: Option<&str>) -> Strin
     if !custom.is_empty() {
         custom
     } else {
-        format!("BACKUP WEB ({})", domain.trim())
+        format!("BACKUP WEB/{}", domain.trim())
     }
 }
 
@@ -723,6 +723,9 @@ pub fn run_site_backup_with_progress(
         let sec = rclone_section_name(&remote.id);
         let base_spec = remote_spec(&sec, &remote.base_path, None);
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &base_spec]);
+        let parent_dir = join_remote_dir(&remote.base_path, "BACKUP WEB");
+        let parent_spec = remote_spec(&sec, &parent_dir, None);
+        let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &parent_spec]);
         let dir_spec = remote_spec(&sec, &full_dir, None);
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec(&sec, &full_dir, Some(&archive_name));
@@ -979,8 +982,11 @@ pub fn list_backup_snapshots(config: &BackupConfig) -> BackendResult<Vec<BackupS
                     if name.is_empty() {
                         continue;
                     }
-                    // Extract site domain from "BACKUP WEB (<domain>)/..." or "<domain>-YYYY-..."
-                    let site_domain = if let Some(start) = rel_path.find("BACKUP WEB (") {
+                    // Extract site domain from "BACKUP WEB/<domain>/...", legacy "BACKUP WEB (<domain>)/...", or "<domain>-YYYY-..."
+                    let site_domain = if let Some(start) = rel_path.find("BACKUP WEB/") {
+                        let rest = &rel_path[start + 11..];
+                        rest.split('/').next().unwrap_or("").to_string()
+                    } else if let Some(start) = rel_path.find("BACKUP WEB (") {
                         let rest = &rel_path[start + 12..];
                         rest.split(')').next().unwrap_or("").to_string()
                     } else if let Some((prefix, _)) = name.split_once("-20") {

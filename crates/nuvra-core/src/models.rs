@@ -528,7 +528,7 @@ pub struct SiteBackupSchedule {
     pub retention_count: u32,
     #[serde(default = "default_true")]
     pub include_databases: bool,
-    /// Optional custom subfolder name; empty -> "BACKUP WEB (<domain>)"
+    /// Optional custom subfolder name; empty -> "BACKUP WEB/<domain>"
     #[serde(default)]
     pub folder_name: String,
 }

@@ -1229,7 +1229,7 @@
           <div>
             <h2 class="text-base font-semibold">Per-Site Backup & Multi-Remote Storage (rclone)</h2>
             <p class="mt-0.5 text-xs text-slate-500">
-              Backup otomatis per website ke folder <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">NUVRA/BACKUP WEB (&lt;domain&gt;)/&lt;domain&gt;-YYYY-MM-DD_HHMMSS.tar.gz</code> di multi akun Google Drive atau FTP/SFTP.
+              Backup otomatis per website ke folder <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">NUVRA/BACKUP WEB/&lt;domain&gt;/&lt;domain&gt;-YYYY-MM-DD_HHMMSS.tar.gz</code> di multi akun Google Drive atau FTP/SFTP.
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -1305,7 +1305,7 @@
                         <span class="text-sm font-semibold text-slate-900 dark:text-white">{remote.name}</span>
                       </div>
                       <p class="mt-0.5 font-mono text-[11px] text-slate-500">
-                        Folder: {remote.base_path || 'NUVRA'}/BACKUP WEB (&lt;site&gt;)
+                        Folder: {remote.base_path || 'NUVRA'}/BACKUP WEB/&lt;site&gt;
                       </p>
                       {#if remote.kind === 'ftp' && remote.ftp_host}
                         <p class="font-mono text-[11px] text-slate-400">{remote.ftp_user}@{remote.ftp_host}:{remote.ftp_port || 21}</p>
@@ -1683,7 +1683,7 @@
                         </label>
                       </div>
                       <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        Path: <span class="text-slate-700 dark:text-slate-200">NUVRA/BACKUP WEB ({sched.domain})/{sched.domain}-YYYY-MM-DD_HHMMSS.tar.gz</span>
+                        Path: <span class="text-slate-700 dark:text-slate-200">NUVRA/BACKUP WEB/{sched.domain}/{sched.domain}-YYYY-MM-DD_HHMMSS.tar.gz</span>
                       </div>
                     </div>
                   </div>
