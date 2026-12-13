@@ -4,7 +4,7 @@ use crate::models::{
     BackupSnapshotInfo, Database, Site, SiteType,
 };
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -326,6 +326,121 @@ fn remote_spec(remote_name: &str, path: &str, filename: Option<&str>) -> String 
         (true, Some(f)) => format!("{}:{}", remote_name, f),
         (false, None) => format!("{}:{}", remote_name, clean_path),
         (false, Some(f)) => format!("{}:{}/{}", remote_name, clean_path, f),
+    }
+}
+
+fn resolve_site_remote_dir(base_path: &str, domain: &str, custom_folder: Option<&str>) -> String {
+    let custom = custom_folder
+        .unwrap_or("")
+        .trim()
+        .trim_matches('/')
+        .replace("..", "");
+    if !custom.is_empty() {
+        return join_remote_dir(base_path, &custom);
+    }
+    let clean_base = base_path.trim().trim_matches('/');
+    let clean_domain = domain.trim().trim_matches('/');
+    if clean_base.to_ascii_uppercase().contains("BACKUP WEB") {
+        join_remote_dir(clean_base, clean_domain)
+    } else {
+        join_remote_dir(clean_base, &format!("BACKUP WEB/{}", clean_domain))
+    }
+}
+
+fn parse_rclone_stats_percent(line: &str) -> Option<u8> {
+    for part in line.split(',') {
+        let trimmed = part.trim();
+        if let Some(num_str) = trimmed.strip_suffix('%') {
+            if let Ok(v) = num_str.trim().parse::<f32>() {
+                return Some(v.clamp(0.0, 100.0) as u8);
+            }
+        }
+    }
+    None
+}
+
+fn run_rclone_upload_with_progress(
+    rclone_bin: &str,
+    conf_path: &Path,
+    remote_kind: &str,
+    archive_str: &str,
+    dst_spec: &str,
+    on_stats: &dyn Fn(Option<u8>, &str),
+) -> BackendResult<()> {
+    let conf_str = conf_path.to_string_lossy().to_string();
+    let mut args: Vec<&str> = vec![
+        "--config",
+        &conf_str,
+        "copyto",
+        archive_str,
+        dst_spec,
+        "--retries",
+        "10",
+        "--low-level-retries",
+        "20",
+        "--retries-sleep",
+        "10s",
+        "--timeout",
+        "10m",
+        "--contimeout",
+        "60s",
+        "--stats",
+        "2s",
+        "--stats-one-line",
+        "--stats-log-level",
+        "NOTICE",
+    ];
+    if remote_kind == "gdrive" {
+        args.extend_from_slice(&[
+            "--drive-chunk-size",
+            "64M",
+            "--drive-pacer-min-sleep",
+            "10ms",
+        ]);
+    }
+
+    let mut child = Command::new(rclone_bin)
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut last_errors: Vec<String> = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('%') && (trimmed.contains("ETA") || trimmed.contains("/s")) {
+                let pct = parse_rclone_stats_percent(trimmed);
+                // Strip leading timestamp/NOTICE prefix if present
+                let clean = trimmed
+                    .split("NOTICE:")
+                    .last()
+                    .unwrap_or(trimmed)
+                    .trim();
+                on_stats(pct, clean);
+            } else {
+                if last_errors.len() >= 8 {
+                    last_errors.remove(0);
+                }
+                last_errors.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        let err_msg = if last_errors.is_empty() {
+            format!("rclone upload failed with exit code {:?}", status.code())
+        } else {
+            last_errors.join(" | ")
+        };
+        Err(BackendError::CommandFailed(err_msg))
     }
 }
 
@@ -708,28 +823,49 @@ pub fn run_site_backup_with_progress(
     let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
     let archive_str = archive_path.to_string_lossy().to_string();
 
-    let subfolder = site_backup_subfolder(&site.domain, custom_folder);
     let keep_count = retention_count as usize;
 
     let mut uploaded_labels = Vec::new();
-    let total_remotes = target_remotes.len();
+    let total_remotes = target_remotes.len().max(1);
     for (idx, remote) in target_remotes.iter().enumerate() {
-        let pct = 70 + ((idx * 25) / total_remotes.max(1)) as u8;
-        let full_dir = join_remote_dir(&remote.base_path, &subfolder);
+        let slice_start = 70u8 + ((idx * 28) / total_remotes) as u8;
+        let slice_span = (28 / total_remotes).max(1) as u8;
+        let full_dir = resolve_site_remote_dir(&remote.base_path, &site.domain, custom_folder);
         report(
-            pct,
+            slice_start,
             &format!("[{}] Uploading to {} ({})...", site.domain, remote.name, full_dir),
         );
         let sec = rclone_section_name(&remote.id);
         let base_spec = remote_spec(&sec, &remote.base_path, None);
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &base_spec]);
-        let parent_dir = join_remote_dir(&remote.base_path, "BACKUP WEB");
-        let parent_spec = remote_spec(&sec, &parent_dir, None);
-        let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &parent_spec]);
+        if !remote.base_path.to_ascii_uppercase().contains("BACKUP WEB")
+            && custom_folder.map(|s| s.trim().is_empty()).unwrap_or(true)
+        {
+            let parent_dir = join_remote_dir(&remote.base_path, "BACKUP WEB");
+            let parent_spec = remote_spec(&sec, &parent_dir, None);
+            let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &parent_spec]);
+        }
         let dir_spec = remote_spec(&sec, &full_dir, None);
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec(&sec, &full_dir, Some(&archive_name));
-        run_rclone(&rclone_bin, &conf.0, &["copyto", &archive_str, &dst])?;
+        run_rclone_upload_with_progress(
+            &rclone_bin,
+            &conf.0,
+            &remote.kind,
+            &archive_str,
+            &dst,
+            &|upload_pct, stats_line| {
+                let p = if let Some(up) = upload_pct {
+                    slice_start + (((up as u16) * (slice_span as u16)) / 100) as u8
+                } else {
+                    slice_start
+                };
+                report(
+                    p.min(98),
+                    &format!("[{}] {} — {}", site.domain, remote.name, stats_line),
+                );
+            },
+        )?;
         let pruned = prune_old_site_backups(
             &rclone_bin,
             &conf.0,

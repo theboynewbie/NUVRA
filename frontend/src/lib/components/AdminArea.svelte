@@ -1305,7 +1305,7 @@
                         <span class="text-sm font-semibold text-slate-900 dark:text-white">{remote.name}</span>
                       </div>
                       <p class="mt-0.5 font-mono text-[11px] text-slate-500">
-                        Folder: {remote.base_path || 'NUVRA'}/BACKUP WEB/&lt;site&gt;
+                        Folder: {(remote.base_path || 'NUVRA').toUpperCase().includes('BACKUP WEB') ? `${remote.base_path}/<site>` : `${remote.base_path || 'NUVRA'}/BACKUP WEB/<site>`}
                       </p>
                       {#if remote.kind === 'ftp' && remote.ftp_host}
                         <p class="font-mono text-[11px] text-slate-400">{remote.ftp_user}@{remote.ftp_host}:{remote.ftp_port || 21}</p>
