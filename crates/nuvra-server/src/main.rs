@@ -112,18 +112,67 @@ async fn main() {
         }
     });
 
-    // Background scheduled backup runner (checks every 60s for per-site schedules + legacy fallback)
+    // Background scheduled backup queue + NTP-aligned tick runner (checks every 15s, never blocks on upload)
+    enum ScheduledJob {
+        Site {
+            site_id: String,
+            domain: String,
+            remote_ids: Vec<String>,
+            include_databases: bool,
+            retention_count: u32,
+            folder: Option<String>,
+        },
+        LegacyFull,
+    }
+    let (backup_tx, mut backup_rx) = tokio::sync::mpsc::unbounded_channel::<ScheduledJob>();
+    let worker_state = app_state.clone();
+    tokio::spawn(async move {
+        while let Some(job) = backup_rx.recv().await {
+            match job {
+                ScheduledJob::Site {
+                    site_id,
+                    domain,
+                    remote_ids,
+                    include_databases,
+                    retention_count,
+                    folder,
+                } => {
+                    tracing::info!("Scheduled backup starting for {}", domain);
+                    match routes::admin::execute_site_backup_job(
+                        &worker_state,
+                        &site_id,
+                        Some(remote_ids),
+                        include_databases,
+                        retention_count,
+                        folder,
+                        "scheduled",
+                    )
+                    .await
+                    {
+                        Ok(run) => tracing::info!("Scheduled backup finished for {}: {}", domain, run.message),
+                        Err(e) => tracing::error!("Scheduled backup failed for {}: {}", domain, e),
+                    }
+                }
+                ScheduledJob::LegacyFull => {
+                    tracing::info!("Scheduled legacy full backup starting");
+                    let _ = routes::admin::execute_full_backup_job(&worker_state).await;
+                }
+            }
+        }
+    });
+
     let sched_state = app_state.clone();
     tokio::spawn(async move {
         use chrono::{Datelike, Timelike};
-        let mut last_ran_per_site: std::collections::HashMap<String, (u32, u32, u32)> =
+        // Key: (year, ordinal_day, hour, minute) so a site never runs twice in the same scheduled minute
+        let mut last_ran_per_site: std::collections::HashMap<String, (i32, u32, u32, u32)> =
             std::collections::HashMap::new();
-        let mut last_ran_legacy: Option<(u32, u32, u32)> = None;
+        let mut last_ran_legacy: Option<(i32, u32, u32, u32)> = None;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let cfg = sched_state.db.get_backup_config().unwrap_or_default();
             let now = chrono::Local::now();
-            let cur_key = (now.ordinal(), now.hour(), now.minute());
+            let cur_key = (now.year(), now.ordinal(), now.hour(), now.minute());
             let dow = now.weekday().num_days_from_sunday(); // 0=Sun, 1=Mon..6=Sat
 
             if !cfg.site_schedules.is_empty() {
@@ -159,16 +208,14 @@ async fn main() {
                         } else {
                             Some(sched.folder_name.clone())
                         };
-                        let _ = routes::admin::execute_site_backup_job(
-                            &sched_state,
-                            &sched.site_id,
-                            Some(sched.remote_ids.clone()),
-                            sched.include_databases,
-                            sched.retention_count,
+                        let _ = backup_tx.send(ScheduledJob::Site {
+                            site_id: sched.site_id.clone(),
+                            domain: sched.domain.clone(),
+                            remote_ids: sched.remote_ids.clone(),
+                            include_databases: sched.include_databases,
+                            retention_count: sched.retention_count,
                             folder,
-                            "scheduled",
-                        )
-                        .await;
+                        });
                     }
                 }
                 continue;
@@ -203,7 +250,7 @@ async fn main() {
                 && (field_matches(parts[4], dow) || (dow == 0 && field_matches(parts[4], 7)))
             {
                 last_ran_legacy = Some(cur_key);
-                let _ = routes::admin::execute_full_backup_job(&sched_state).await;
+                let _ = backup_tx.send(ScheduledJob::LegacyFull);
             }
         }
     });

@@ -253,6 +253,27 @@ pub struct BackupProgressResp {
     pub percent: u8,
     pub message: String,
     pub error: Option<String>,
+    pub server_time_local: String,
+    pub server_timezone: String,
+    pub ntp_synced: bool,
+}
+
+fn read_server_ntp_clock() -> (String, String, bool) {
+    let now = chrono::Local::now();
+    let time_str = now.format("%d %b %Y %H:%M:%S (UTC%:z)").to_string();
+    let tz = std::fs::read_to_string("/etc/timezone")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| now.format("%Z").to_string());
+    let ntp_synced = std::path::Path::new("/run/systemd/timesync/synchronized").exists()
+        || std::process::Command::new("timedatectl")
+            .args(["show", "-p", "NTPSynchronized", "--value"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+            .unwrap_or(false);
+    (time_str, tz, ntp_synced)
 }
 
 pub async fn get_backup_progress(auth: AuthUser) -> ApiResult<BackupProgressResp> {
@@ -262,11 +283,15 @@ pub async fn get_backup_progress(auth: AuthUser) -> ApiResult<BackupProgressResp
         .lock()
         .map(|g| g.clone())
         .unwrap_or((false, 0, String::new(), None));
+    let (server_time_local, server_timezone, ntp_synced) = read_server_ntp_clock();
     Ok(Json(BackupProgressResp {
         running,
         percent,
         message,
         error,
+        server_time_local,
+        server_timezone,
+        ntp_synced,
     }))
 }
 

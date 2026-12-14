@@ -114,6 +114,7 @@
   let inspectLoading = $state(false);
   let restoreMode = $state<'all' | 'selected'>('all');
   let selectedRestoreDomains = $state<string[]>([]);
+  let serverClockInfo = $state<{ timeLocal: string; timezone: string; ntpSynced: boolean } | null>(null);
 
   // Security (UFW + Basic Auth)
   let firewallRules = $state<any[]>([]);
@@ -187,6 +188,13 @@
         }
         try {
           const p = await api('/admin/backups/progress');
+          if (p?.server_time_local) {
+            serverClockInfo = {
+              timeLocal: p.server_time_local,
+              timezone: p.server_timezone || 'Local',
+              ntpSynced: Boolean(p.ntp_synced),
+            };
+          }
           if (p?.running) {
             backupBusy = true;
             backupProgress = p.percent || 10;
@@ -1365,11 +1373,17 @@
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 px-6 py-4 dark:border-slate-800">
           <div class="flex items-center gap-3">
             <div>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <h3 class="text-sm font-semibold text-slate-900 dark:text-white">Jadwal Backup Per Website</h3>
                 <span class="rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-700 dark:bg-teal-950/70 dark:text-teal-300">
                   {activeSchedCount} / {(backupCfg.site_schedules || []).length} Aktif
                 </span>
+                {#if serverClockInfo}
+                  <span class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    <span class="h-1.5 w-1.5 rounded-full {serverClockInfo.ntpSynced ? 'bg-emerald-500' : 'bg-amber-500'}"></span>
+                    {serverClockInfo.timezone} · {serverClockInfo.timeLocal} · {serverClockInfo.ntpSynced ? 'NTP Synced' : 'Local Clock'}
+                  </span>
+                {/if}
               </div>
               <p class="mt-0.5 text-xs text-slate-500">Harian, Mingguan (Senin–Minggu), atau Bulanan dalam format 24 jam per website.</p>
             </div>
