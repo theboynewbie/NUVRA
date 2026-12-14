@@ -6,6 +6,7 @@
   import SiteDetail from './lib/components/SiteDetail.svelte';
   import AdminArea from './lib/components/AdminArea.svelte';
   import PasswordInput from './lib/components/PasswordInput.svelte';
+  import QRCode from 'qrcode';
 
   let user = $state<any>(null);
   let authChecking = $state(true);
@@ -151,7 +152,10 @@
   let showUserMenu = $state(false);
   let show2faModal = $state(false);
   let totpSetup = $state<{ secret: string; otpauth_url: string } | null>(null);
+  let totpQrDataUrl = $state('');
+  let copiedTotpSecret = $state(false);
   let totpVerifyCode = $state('');
+  let totpInputEl = $state<HTMLInputElement | null>(null);
 
   // Edit Profile Modal
   let showProfileModal = $state(false);
@@ -290,7 +294,9 @@
       });
       if (res.requires_2fa) {
         requires2fa = true;
+        loginTotp = '';
         notify('Enter your 6-digit 2FA authenticator code');
+        queueMicrotask(() => totpInputEl?.focus());
         return;
       }
       setToken(null);
@@ -476,9 +482,30 @@
 
   async function open2faSetup() {
     show2faModal = true;
+    copiedTotpSecret = false;
     if (!user?.totp_enabled) {
       totpSetup = await api('/auth/2fa/setup', { method: 'POST' });
+      if (totpSetup?.otpauth_url) {
+        try {
+          totpQrDataUrl = await QRCode.toDataURL(totpSetup.otpauth_url, {
+            width: 192,
+            margin: 1,
+            color: { dark: '#0B1F24', light: '#FFFFFF' },
+          });
+        } catch {
+          totpQrDataUrl = '';
+        }
+      }
     }
+  }
+
+  async function copyTotpSecret() {
+    if (!totpSetup?.secret) return;
+    try {
+      await navigator.clipboard.writeText(totpSetup.secret);
+      copiedTotpSecret = true;
+      setTimeout(() => (copiedTotpSecret = false), 2000);
+    } catch {}
   }
 
   async function confirmEnable2fa() {
@@ -635,7 +662,11 @@
         <div class="flex flex-col items-center text-center">
           <img src={nuvraIcon} alt="Logo" class="h-20 w-20 object-contain select-none" />
           <p class="mt-3 text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
-            {needsSetup ? 'Initial Administrator Setup' : 'Manage your website with ease'}
+            {needsSetup
+              ? 'Initial Administrator Setup'
+              : requires2fa
+                ? 'Two-Factor Authentication'
+                : 'Manage your website with ease'}
           </p>
         </div>
 
@@ -712,6 +743,59 @@
               {setupBusy ? 'Creating account...' : 'Create Admin & Sign In'}
             </button>
           </form>
+        {:else if requires2fa}
+          <form class="mt-6 space-y-5" onsubmit={handleLogin}>
+            <div class="rounded-xl border border-teal-200/80 bg-teal-50/60 p-3.5 text-center dark:border-teal-900/60 dark:bg-teal-950/30">
+              <div class="mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-xl bg-teal-700 text-white shadow-xs">
+                <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                </svg>
+              </div>
+              <p class="text-sm font-semibold text-slate-900 dark:text-white">Verifikasi Dua Faktor (2FA)</p>
+              <p class="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                Masukkan 6 digit kode dari aplikasi Authenticator untuk akun <span class="font-mono font-semibold text-teal-700 dark:text-teal-300">{loginUser}</span>.
+              </p>
+            </div>
+
+            <div>
+              <label for="ltotp" class="block text-center text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Authenticator Code
+              </label>
+              <input
+                bind:this={totpInputEl}
+                id="ltotp"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength={6}
+                required
+                bind:value={loginTotp}
+                placeholder="000000"
+                class="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-center font-mono text-2xl font-bold tracking-[0.35em] text-slate-900 focus:border-teal-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div class="space-y-2.5">
+              <button
+                type="submit"
+                disabled={loginBusy}
+                class="w-full rounded-xl bg-teal-700 px-4 py-3 text-base font-semibold text-white transition hover:bg-teal-800 disabled:opacity-50"
+              >
+                {loginBusy ? 'Verifying...' : 'Verify & Sign In'}
+              </button>
+              <button
+                type="button"
+                disabled={loginBusy}
+                onclick={() => {
+                  requires2fa = false;
+                  loginTotp = '';
+                }}
+                class="w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/60"
+              >
+                ← Back to Login
+              </button>
+            </div>
+          </form>
         {:else}
           <form class="mt-7 space-y-4" onsubmit={handleLogin}>
             <div>
@@ -733,19 +817,6 @@
                 class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base dark:border-slate-700 dark:bg-slate-900"
               />
             </div>
-            {#if requires2fa}
-              <div>
-                <label for="ltotp" class="block text-sm font-medium text-slate-700 dark:text-slate-300">2FA Authenticator Code</label>
-                <input
-                  id="ltotp"
-                  type="text"
-                  required
-                  bind:value={loginTotp}
-                  placeholder="123456"
-                  class="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-base dark:border-slate-700 dark:bg-slate-900"
-                />
-              </div>
-            {/if}
             <button
               type="submit"
               disabled={loginBusy}
@@ -1806,9 +1877,31 @@
             {#if user.role === 'admin'}
               <p class="mt-1.5 text-xs font-medium text-amber-600 dark:text-amber-400">Two-Factor Authentication is mandatory for Administrator accounts.</p>
             {/if}
-            <p class="mt-2 text-xs text-slate-500">Add this Base32 secret to Google Authenticator / 1Password:</p>
-            <code class="mt-2 block break-all rounded-lg bg-[#F5F7F7] p-2.5 font-mono text-xs dark:bg-slate-800">{totpSetup.secret}</code>
-            <input type="text" placeholder="Enter 6-digit code" bind:value={totpVerifyCode} class="mt-3 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900" />
+            <p class="mt-2 text-xs text-slate-500">Scan QR Code ini di Google Authenticator / Authy, atau masukkan kode unik secara manual:</p>
+            {#if totpQrDataUrl}
+              <div class="mt-3 flex justify-center">
+                <div class="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs">
+                  <img src={totpQrDataUrl} alt="2FA QR Code" class="h-44 w-44 select-none" />
+                </div>
+              </div>
+            {/if}
+            <div class="mt-3">
+              <div class="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-500">
+                <span>Secret Key (Manual Setup)</span>
+                <button type="button" onclick={copyTotpSecret} class="font-semibold text-teal-700 hover:underline dark:text-teal-400">
+                  {copiedTotpSecret ? 'Copied!' : 'Copy'}
+                </button>
+              </div>
+              <code class="block break-all rounded-lg bg-[#F5F7F7] p-2.5 text-center font-mono text-xs select-all dark:bg-slate-800">{totpSetup.secret}</code>
+            </div>
+            <input
+              type="text"
+              inputmode="numeric"
+              maxlength={6}
+              placeholder="Enter 6-digit code"
+              bind:value={totpVerifyCode}
+              class="mt-3 w-full rounded-lg border border-[#E2E8E9] px-3 py-2 text-center font-mono text-base tracking-[0.25em] dark:border-slate-700 dark:bg-slate-900"
+            />
             <div class="mt-4 flex justify-end gap-2">
               {#if user.role === 'admin'}
                 <button type="button" onclick={handleLogout} class="rounded-lg border border-[#E2E8E9] px-3 py-1.5 text-sm dark:border-slate-700">Logout</button>
