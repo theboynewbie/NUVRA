@@ -644,6 +644,24 @@ pub struct BackupSnapshotInfo {
     pub modified_at: String,
 }
 
+fn default_manifest_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupDatabaseDumpEntry {
+    pub name: String,
+    #[serde(default)]
+    pub users: Vec<String>,
+    pub dump_path: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSiteManifestEntry {
     pub site: Site,
@@ -652,10 +670,18 @@ pub struct BackupSiteManifestEntry {
     pub db_pass: Option<String>,
     pub has_db_dump: bool,
     pub has_files: bool,
+    #[serde(default)]
+    pub databases: Vec<BackupDatabaseDumpEntry>,
+    #[serde(default)]
+    pub files_status: String,
+    #[serde(default)]
+    pub files_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
+    #[serde(default = "default_manifest_version")]
+    pub manifest_version: u32,
     pub created_at: String,
     pub nuvra_version: String,
     pub sites: Vec<BackupSiteManifestEntry>,

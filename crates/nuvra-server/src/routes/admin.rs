@@ -415,9 +415,11 @@ pub async fn execute_full_backup_job(state: &AppState) -> Result<BackupRun, Stri
     }
     let mut db_records = Vec::new();
     for s in &sites {
-        if let Ok(mut dbs) = state.db.list_site_databases(&s.id) {
-            db_records.append(&mut dbs);
-        }
+        let mut dbs = state
+            .db
+            .list_site_databases(&s.id)
+            .map_err(|e| format!("Failed to read database inventory for '{}': {}", s.domain, e))?;
+        db_records.append(&mut dbs);
     }
 
     let mut dests = Vec::new();
@@ -509,7 +511,10 @@ pub async fn execute_site_backup_job(
 ) -> Result<BackupRun, String> {
     let cfg = state.db.get_backup_config().unwrap_or_default();
     let site = state.db.get_site(site_id).map_err(|e| e.to_string())?;
-    let db_records = state.db.list_site_databases(&site.id).unwrap_or_default();
+    let db_records = state
+        .db
+        .list_site_databases(&site.id)
+        .map_err(|e| format!("Failed to read database inventory for '{}': {}", site.domain, e))?;
 
     let sched_opt = cfg
         .site_schedules
@@ -774,24 +779,24 @@ pub async fn restore_backup_snapshot(
 
         match res {
             Ok(Ok(restored)) => {
-                let existing_sites = bg_state.db.list_sites().unwrap_or_default();
+                let existing_sites = match bg_state.db.list_sites() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        set_backup_progress(false, 0, "Restore failed", Some(format!("Failed to list existing sites: {}", e)));
+                        return;
+                    }
+                };
                 let mut restored_domains = Vec::new();
                 for entry in restored {
-                    restored_domains.push(entry.site.domain.clone());
-                    let already_exists = existing_sites
+                    let existing = existing_sites
                         .iter()
-                        .any(|s| s.domain.eq_ignore_ascii_case(&entry.site.domain));
-                    if !already_exists {
-                        let _ = bg_state.db.insert_site(&entry.site);
-                        if let Some(ref db_name) = entry.db_name {
-                            let _ = bg_state.db.create_database(
-                                &entry.site.id,
-                                None,
-                                db_name,
-                                "utf8mb4",
-                                entry.db_user.as_deref(),
-                                entry.db_pass.as_deref(),
-                            );
+                        .find(|s| s.domain.eq_ignore_ascii_case(&entry.site.domain));
+                    let target_site_id = if let Some(ex) = existing {
+                        ex.id.clone()
+                    } else {
+                        if let Err(e) = bg_state.db.insert_site(&entry.site) {
+                            set_backup_progress(false, 0, "Restore failed", Some(format!("Failed to register site '{}': {}", entry.site.domain, e)));
+                            return;
                         }
                         let ssh_fallback = format!("Nvr!{}", Uuid::new_v4().simple());
                         let _ = bg_state.db.create_ssh_user(
@@ -800,7 +805,38 @@ pub async fn restore_backup_snapshot(
                             entry.db_pass.as_deref().unwrap_or(&ssh_fallback),
                             &entry.site.root_dir,
                         );
+                        entry.site.id.clone()
+                    };
+
+                    let existing_dbs = bg_state.db.list_site_databases(&target_site_id).unwrap_or_default();
+                    let db_items: Vec<(String, Option<String>)> = if !entry.databases.is_empty() {
+                        entry
+                            .databases
+                            .iter()
+                            .filter(|d| d.status == "dumped")
+                            .map(|d| (d.name.clone(), d.users.first().cloned()))
+                            .collect()
+                    } else if let Some(ref db_name) = entry.db_name {
+                        vec![(db_name.clone(), entry.db_user.clone())]
+                    } else {
+                        Vec::new()
+                    };
+                    for (db_name, db_user) in db_items {
+                        if !existing_dbs.iter().any(|d| d.name == db_name) {
+                            if let Err(e) = bg_state.db.create_database(
+                                &target_site_id,
+                                None,
+                                &db_name,
+                                "utf8mb4",
+                                db_user.as_deref().or(entry.db_user.as_deref()),
+                                entry.db_pass.as_deref(),
+                            ) {
+                                set_backup_progress(false, 0, "Restore failed", Some(format!("Failed to register DB '{}' for '{}': {}", db_name, entry.site.domain, e)));
+                                return;
+                            }
+                        }
                     }
+                    restored_domains.push(entry.site.domain.clone());
                 }
                 let msg = format!(
                     "Restored {} site(s) from {}",
