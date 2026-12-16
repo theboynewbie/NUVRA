@@ -555,29 +555,6 @@ impl Db {
         Ok((row.0, row.1, row.2, plain_pw))
     }
 
-    pub fn get_db_server_credentials(&self, server_id: &str) -> DbResult<(String, u16, String, String, bool)> {
-        let conn = self.conn.lock().unwrap();
-        let row = conn
-            .query_row(
-                "SELECT host, port, master_user, master_password, is_local FROM db_servers WHERE id=?1 LIMIT 1",
-                [server_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)? as u16,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)? != 0,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| DbError::NotFound(format!("DB server '{}' not found", server_id)))?;
-        drop(conn);
-        let plain_pw = self.crypto.decrypt(&row.3)?;
-        Ok((row.0, row.1, row.2, plain_pw, row.4))
-    }
-
     pub fn add_db_server(
         &self,
         name: &str,

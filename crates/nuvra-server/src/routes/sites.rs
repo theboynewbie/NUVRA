@@ -546,7 +546,7 @@ pub async fn create_database(
     let charset = req.charset.as_deref().unwrap_or("utf8mb4").to_string();
     let ext_conn = if let Some(ref sid) = req.db_server_id {
         if !sid.trim().is_empty() {
-            let (host, port, mu, mp, is_local) = state
+            let (_srv_name, host, port, mu, mp, is_local) = state
                 .db
                 .get_db_server_credentials(sid)
                 .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
