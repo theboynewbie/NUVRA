@@ -182,6 +182,16 @@ pub trait SystemBackend: Send + Sync {
         Ok(())
     }
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String>;
+    fn create_db_with_options(
+        &self,
+        db_name: &str,
+        _charset: &str,
+        _target_conn: Option<(&str, u16, &str, &str)>,
+        db_user: Option<&str>,
+        db_pass: Option<&str>,
+    ) -> BackendResult<String> {
+        self.create_db_and_user(db_name, db_user, db_pass)
+    }
     fn drop_db(&self, db_name: &str) -> BackendResult<String>;
     fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String>;
     fn drop_db_user(&self, db_user: &str) -> BackendResult<String>;

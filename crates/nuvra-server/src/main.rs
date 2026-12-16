@@ -115,6 +115,7 @@ async fn main() {
     // Background scheduled backup queue + NTP-aligned tick runner (checks every 15s, never blocks on upload)
     enum ScheduledJob {
         Site {
+            job_id: String,
             site_id: String,
             domain: String,
             remote_ids: Vec<String>,
@@ -125,11 +126,26 @@ async fn main() {
         LegacyFull,
     }
     let (backup_tx, mut backup_rx) = tokio::sync::mpsc::unbounded_channel::<ScheduledJob>();
+    if let Ok(pending) = app_state.db.list_pending_backups() {
+        for p in pending {
+            tracing::info!("Recovering pending scheduled backup for {} ({})", p.domain, p.job_id);
+            let _ = backup_tx.send(ScheduledJob::Site {
+                job_id: p.job_id,
+                site_id: p.site_id,
+                domain: p.domain,
+                remote_ids: p.remote_ids,
+                include_databases: p.include_databases,
+                retention_count: p.retention_count,
+                folder: p.folder,
+            });
+        }
+    }
     let worker_state = app_state.clone();
     tokio::spawn(async move {
         while let Some(job) = backup_rx.recv().await {
             match job {
                 ScheduledJob::Site {
+                    job_id,
                     site_id,
                     domain,
                     remote_ids,
@@ -152,6 +168,7 @@ async fn main() {
                         Ok(run) => tracing::info!("Scheduled backup finished for {}: {}", domain, run.message),
                         Err(e) => tracing::error!("Scheduled backup failed for {}: {}", domain, e),
                     }
+                    let _ = worker_state.db.remove_pending_backup(&job_id);
                 }
                 ScheduledJob::LegacyFull => {
                     tracing::info!("Scheduled legacy full backup starting");
@@ -208,7 +225,20 @@ async fn main() {
                         } else {
                             Some(sched.folder_name.clone())
                         };
+                        let job_id = uuid::Uuid::new_v4().to_string();
+                        let pending_rec = nuvra_core::models::PendingBackupJob {
+                            job_id: job_id.clone(),
+                            site_id: sched.site_id.clone(),
+                            domain: sched.domain.clone(),
+                            remote_ids: sched.remote_ids.clone(),
+                            include_databases: sched.include_databases,
+                            retention_count: sched.retention_count,
+                            folder: folder.clone(),
+                            queued_at: chrono::Utc::now().to_rfc3339(),
+                        };
+                        let _ = sched_state.db.enqueue_pending_backup(&pending_rec);
                         let _ = backup_tx.send(ScheduledJob::Site {
+                            job_id,
                             site_id: sched.site_id.clone(),
                             domain: sched.domain.clone(),
                             remote_ids: sched.remote_ids.clone(),

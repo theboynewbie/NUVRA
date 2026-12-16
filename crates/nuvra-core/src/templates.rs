@@ -459,23 +459,37 @@ php_admin_value[realpath_cache_ttl] = 5
 }
 
 pub fn render_varnish_vcl(domain: &str, cfg: &VarnishConfig) -> String {
-    let excludes = cfg.excludes.join("|");
-    let params = cfg.excluded_params.join("|");
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|&c| c != '"' && c != '\n' && c != '\r' && c != '\0' && c != ';')
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let excludes: Vec<String> = cfg.excludes.iter().map(|s| clean(s)).filter(|s| !s.is_empty()).collect();
+    let params: Vec<String> = cfg.excluded_params.iter().map(|s| clean(s)).filter(|s| !s.is_empty()).collect();
+    let ex_pat = if excludes.is_empty() { "/wp-admin".to_string() } else { excludes.join("|") };
+    let pr_pat = if params.is_empty() { "utm_source".to_string() } else { params.join("|") };
+    let clean_dom = clean(domain);
     format!(
         r#"# Varnish VCL for {domain}
 sub vcl_recv {{
-    if (req.url ~ "^({excludes})") {{
-        return (pass);
+    if (req.http.host == "{domain}" || req.http.host == "www.{domain}") {{
+        if (req.url ~ "^({excludes})") {{
+            return (pass);
+        }}
+        set req.url = regsuball(req.url, "([?&])({params})=[^&]*", "\1");
     }}
-    set req.url = regsuball(req.url, "([?&])({params})=[^&]*", "\1");
 }}
 sub vcl_backend_response {{
-    set beresp.ttl = {ttl}s;
+    if (bereq.http.host == "{domain}" || bereq.http.host == "www.{domain}") {{
+        set beresp.ttl = {ttl}s;
+    }}
 }}
 "#,
-        domain = domain,
-        excludes = if excludes.is_empty() { "/wp-admin" } else { &excludes },
-        params = if params.is_empty() { "utm_source" } else { &params },
+        domain = clean_dom,
+        excludes = ex_pat,
+        params = pr_pat,
         ttl = cfg.cache_lifetime,
     )
 }

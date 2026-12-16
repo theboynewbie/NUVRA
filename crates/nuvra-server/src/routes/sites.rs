@@ -543,12 +543,40 @@ pub async fn create_database(
     let site = load_site_checked(&state, &auth, &id)?;
     validate_db_name(&req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let was_empty = state.db.list_site_databases(&site.id).map(|d| d.is_empty()).unwrap_or(false);
+    let charset = req.charset.as_deref().unwrap_or("utf8mb4").to_string();
+    let ext_conn = if let Some(ref sid) = req.db_server_id {
+        if !sid.trim().is_empty() {
+            let (host, port, mu, mp, is_local) = state
+                .db
+                .get_db_server_credentials(sid)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            if is_local {
+                None
+            } else {
+                Some((host, port, mu, mp))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let backend = state.backend.clone();
     let db_name_bg = req.name.clone();
+    let charset_bg = charset.clone();
     let db_user_bg = req.username.clone();
     let db_pass_bg = req.password.clone();
     tokio::task::spawn_blocking(move || {
-        backend.create_db_and_user(&db_name_bg, db_user_bg.as_deref(), db_pass_bg.as_deref())
+        let conn_ref = ext_conn
+            .as_ref()
+            .map(|(h, p, u, pw)| (h.as_str(), *p, u.as_str(), pw.as_str()));
+        backend.create_db_with_options(
+            &db_name_bg,
+            &charset_bg,
+            conn_ref,
+            db_user_bg.as_deref(),
+            db_pass_bg.as_deref(),
+        )
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

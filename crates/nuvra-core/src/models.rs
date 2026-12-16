@@ -699,6 +699,18 @@ pub struct BackupRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingBackupJob {
+    pub job_id: String,
+    pub site_id: String,
+    pub domain: String,
+    pub remote_ids: Vec<String>,
+    pub include_databases: bool,
+    pub retention_count: u32,
+    pub folder: Option<String>,
+    pub queued_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSettings {
     pub custom_domain: Option<String>,
     pub custom_domain_ssl: bool,

@@ -500,12 +500,51 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn write_varnish_config(&self, site: &Site) -> BackendResult<()> {
-        let vcl = render_varnish_vcl(&site.domain, &site.varnish);
-        fs::create_dir_all("/etc/varnish/sites")?;
-        fs::write(format!("/etc/varnish/sites/{}.vcl", site.domain), vcl)?;
-        let default_vcl = "vcl 4.1;\n\nbackend default {\n    .host = \"127.0.0.1\";\n    .port = \"8080\";\n}\n";
-        let _ = fs::write("/etc/varnish/default.vcl", default_vcl);
-        let _ = Self::run_cmd("systemctl", &["reload", "varnish"]);
+        let sites_dir = Path::new("/etc/varnish/sites");
+        fs::create_dir_all(sites_dir)?;
+        let site_vcl_path = sites_dir.join(format!("{}.vcl", site.domain));
+        let prev_site_vcl = fs::read_to_string(&site_vcl_path).ok();
+        let prev_default_vcl = fs::read_to_string("/etc/varnish/default.vcl").ok();
+
+        if site.varnish.enabled {
+            let vcl = render_varnish_vcl(&site.domain, &site.varnish);
+            fs::write(&site_vcl_path, vcl)?;
+        } else if site_vcl_path.exists() {
+            fs::remove_file(&site_vcl_path)?;
+        }
+
+        let mut includes = String::new();
+        if let Ok(entries) = fs::read_dir(sites_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("vcl"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                includes.push_str(&format!("include \"{}\";\n", p.display()));
+            }
+        }
+        let default_vcl = format!(
+            "vcl 4.1;\n\nbackend default {{\n    .host = \"127.0.0.1\";\n    .port = \"8080\";\n}}\n\n{}",
+            includes
+        );
+        fs::write("/etc/varnish/default.vcl", default_vcl)?;
+
+        if Path::new("/usr/sbin/varnishd").exists() {
+            if let Err(e) = Self::run_cmd("/usr/sbin/varnishd", &["-C", "-f", "/etc/varnish/default.vcl"]) {
+                if let Some(prev) = prev_site_vcl {
+                    let _ = fs::write(&site_vcl_path, prev);
+                } else {
+                    let _ = fs::remove_file(&site_vcl_path);
+                }
+                if let Some(prev_def) = prev_default_vcl {
+                    let _ = fs::write("/etc/varnish/default.vcl", prev_def);
+                }
+                return Err(e);
+            }
+        }
+        Self::run_cmd("systemctl", &["reload", "varnish"])?;
         Ok(())
     }
 
@@ -1030,26 +1069,74 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String> {
+        self.create_db_with_options(db_name, "utf8mb4", None, db_user, db_pass)
+    }
+
+    fn create_db_with_options(
+        &self,
+        db_name: &str,
+        charset: &str,
+        target_conn: Option<(&str, u16, &str, &str)>,
+        db_user: Option<&str>,
+        db_pass: Option<&str>,
+    ) -> BackendResult<String> {
         validate_db_name(db_name)?;
-        let mut sql = format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n", db_name);
+        let (cs, coll) = match charset.trim().to_ascii_lowercase().as_str() {
+            "utf8" | "utf8mb3" => ("utf8mb3", "utf8mb3_unicode_ci"),
+            "latin1" => ("latin1", "latin1_swedish_ci"),
+            _ => ("utf8mb4", "utf8mb4_unicode_ci"),
+        };
+        let mut sql = format!(
+            "CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET {} COLLATE {};\n",
+            db_name, cs, coll
+        );
         if let (Some(u), Some(p)) = (db_user, db_pass) {
             if !u.is_empty() {
                 validate_db_name(u)?;
                 let escaped_p = Self::escape_mysql_literal(p)?;
+                let host_grant = if target_conn.is_some() { "%" } else { "localhost" };
                 sql.push_str(&format!(
-                    "CREATE USER IF NOT EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
+                    "CREATE USER IF NOT EXISTS '{u}'@'{hg}' IDENTIFIED BY '{p}';\n\
                      CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
-                     ALTER USER IF EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
+                     ALTER USER IF EXISTS '{u}'@'{hg}' IDENTIFIED BY '{p}';\n\
                      ALTER USER IF EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
-                     GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'localhost';\n\
+                     GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'{hg}';\n\
                      GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'127.0.0.1';\n\
                      FLUSH PRIVILEGES;\n",
-                    u = u, p = escaped_p, db = db_name
+                    u = u,
+                    p = escaped_p,
+                    db = db_name,
+                    hg = host_grant
                 ));
             }
         }
-        Self::run_mysql_sql(&sql)?;
-        Ok(format!("Created MariaDB/MySQL database '{}'", db_name))
+        if let Some((host, port, master_user, master_pass)) = target_conn {
+            let mysql_bin = Self::resolve_trusted_bin("mysql");
+            let port_str = port.to_string();
+            let mut child = Command::new(&mysql_bin)
+                .env("MYSQL_PWD", master_pass)
+                .args(["-h", host, "-P", &port_str, "-u", master_user])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(sql.as_bytes())?;
+            }
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                return Err(BackendError::CommandFailed(format!(
+                    "Remote MariaDB/MySQL ({}:{}) error: {}",
+                    host,
+                    port,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            Ok(format!("Created database '{}' ({}) on {}:{}", db_name, cs, host, port))
+        } else {
+            Self::run_mysql_sql(&sql)?;
+            Ok(format!("Created MariaDB/MySQL database '{}' ({})", db_name, cs))
+        }
     }
 
     fn drop_db(&self, db_name: &str) -> BackendResult<String> {
