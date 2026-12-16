@@ -302,7 +302,7 @@ pub fn render_vhost_with_wp_multisite(
   }}
 {{% endif %}}
 {{% if pagespeed %}}
-  pagespeed on;
+  # PageSpeed module is not bundled in Ubuntu NGINX; use WordPress cache/minify + Gzip
 {{% endif %}}
 
 {security_locations}
@@ -317,7 +317,33 @@ pub fn render_vhost_with_wp_multisite(
         location_block = location_block
     );
 
-    Tera::one_off(&template_str, &ctx, false).unwrap_or_else(|_| template_str)
+    let rendered = Tera::one_off(&template_str, &ctx, false).unwrap_or_else(|_| template_str);
+    preserve_custom_vhost_block(&site.vhost_content, rendered)
+}
+
+fn extract_custom_vhost_block(vhost: &str) -> Option<String> {
+    const START_MARK: &str = "# BEGIN NUVRA CUSTOM";
+    const END_MARK: &str = "# END NUVRA CUSTOM";
+    let start = vhost.find(START_MARK)?;
+    let rest = &vhost[start..];
+    let end_rel = rest.find(END_MARK)?;
+    let end = start + end_rel + END_MARK.len();
+    Some(vhost[start..end].trim().to_string())
+}
+
+fn preserve_custom_vhost_block(existing_vhost: &str, rendered: String) -> String {
+    let Some(custom_block) = extract_custom_vhost_block(existing_vhost) else {
+        return rendered;
+    };
+    if rendered.contains("# BEGIN NUVRA CUSTOM") {
+        return rendered;
+    }
+    if let Some(pos) = rendered.rfind('}') {
+        let (head, tail) = rendered.split_at(pos);
+        format!("{}\n  {}\n{}", head.trim_end(), custom_block, tail)
+    } else {
+        format!("{}\n{}\n", rendered, custom_block)
+    }
 }
 
 fn sanitize_fpm_settings(raw: &str) -> String {
@@ -494,6 +520,17 @@ mod tests {
         let magento = render_vhost(&sample_site(SiteType::Php, VhostTemplate::Magento), None);
         assert_eq!(magento.matches("\n  root ").count(), 1);
         assert!(magento.contains("root /home/exuser/htdocs/pub;"));
+    }
+
+    #[test]
+    fn test_custom_vhost_block_is_preserved_across_rerender() {
+        let mut site = sample_site(SiteType::WordPress, VhostTemplate::WordPress);
+        site.vhost_content = "server {\n  # BEGIN NUVRA CUSTOM\n  add_header X-Custom-Rule \"kept\";\n  # END NUVRA CUSTOM\n}".to_string();
+        let rerendered = render_vhost(&site, None);
+        assert!(rerendered.contains("# BEGIN NUVRA CUSTOM"));
+        assert!(rerendered.contains("add_header X-Custom-Rule \"kept\";"));
+        assert!(rerendered.contains("# END NUVRA CUSTOM"));
+        assert!(!rerendered.contains("pagespeed on;"));
     }
 
     #[test]

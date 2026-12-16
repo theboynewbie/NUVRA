@@ -232,19 +232,32 @@ pub async fn reboot_instance(State(state): State<AppState>, auth: AuthUser) -> A
 }
 
 // --- Backups (rclone FTP / SFTP / Google Drive + Restore) ---
-static BACKUP_PROGRESS: OnceLock<Mutex<(bool, u8, String, Option<String>)>> = OnceLock::new();
+static BACKUP_PROGRESS: OnceLock<Mutex<(bool, u8, String, Option<String>, Option<String>)>> = OnceLock::new();
 static GDRIVE_OAUTH_STATES: OnceLock<Mutex<HashMap<String, (String, Option<String>)>>> = OnceLock::new();
 
 fn set_backup_progress(running: bool, percent: u8, msg: &str, error: Option<String>) {
-    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None, None)));
     if let Ok(mut guard) = lock.lock() {
-        *guard = (running, percent, msg.to_string(), error);
+        let job_id = if running {
+            guard.4.clone().or_else(|| Some(Uuid::new_v4().to_string()))
+        } else {
+            guard.4.clone()
+        };
+        *guard = (running, percent, msg.to_string(), error, job_id);
     }
 }
 
-fn is_backup_running() -> bool {
-    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
-    lock.lock().map(|g| g.0).unwrap_or(false)
+fn try_start_backup_job(percent: u8, msg: &str) -> Result<String, String> {
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None, None)));
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "Backup progress lock poisoned".to_string())?;
+    if guard.0 {
+        return Err("A backup or restore job is already running".to_string());
+    }
+    let job_id = Uuid::new_v4().to_string();
+    *guard = (true, percent, msg.to_string(), None, Some(job_id.clone()));
+    Ok(job_id)
 }
 
 #[derive(Serialize)]
@@ -253,6 +266,7 @@ pub struct BackupProgressResp {
     pub percent: u8,
     pub message: String,
     pub error: Option<String>,
+    pub job_id: Option<String>,
     pub server_time_local: String,
     pub server_timezone: String,
     pub ntp_synced: bool,
@@ -278,17 +292,18 @@ fn read_server_ntp_clock() -> (String, String, bool) {
 
 pub async fn get_backup_progress(auth: AuthUser) -> ApiResult<BackupProgressResp> {
     require_admin(&auth)?;
-    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None)));
-    let (running, percent, message, error) = lock
+    let lock = BACKUP_PROGRESS.get_or_init(|| Mutex::new((false, 0, String::new(), None, None)));
+    let (running, percent, message, error, job_id) = lock
         .lock()
         .map(|g| g.clone())
-        .unwrap_or((false, 0, String::new(), None));
+        .unwrap_or((false, 0, String::new(), None, None));
     let (server_time_local, server_timezone, ntp_synced) = read_server_ntp_clock();
     Ok(Json(BackupProgressResp {
         running,
         percent,
         message,
         error,
+        job_id,
         server_time_local,
         server_timezone,
         ntp_synced,
@@ -620,11 +635,9 @@ pub async fn run_backup_now(
     body: Option<Json<RunBackupNowReq>>,
 ) -> ApiResult<Value> {
     require_admin(&auth)?;
-    if is_backup_running() {
-        return Err(err(StatusCode::CONFLICT, "A backup or restore job is already running"));
-    }
+    let _job_id = try_start_backup_job(5, "Starting background backup...")
+        .map_err(|m| err(StatusCode::CONFLICT, m))?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    set_backup_progress(true, 5, "Starting background backup...", None);
     let bg_state = state.clone();
     let uid = auth.user.id.clone();
     let uname = auth.user.username.clone();
@@ -752,11 +765,9 @@ pub async fn restore_backup_snapshot(
     Json(req): Json<RestoreBackupReq>,
 ) -> ApiResult<Value> {
     require_admin(&auth)?;
-    if is_backup_running() {
-        return Err(err(StatusCode::CONFLICT, "A backup or restore job is already running"));
-    }
+    let _job_id = try_start_backup_job(20, &format!("Downloading & restoring {}...", req.snapshot_name))
+        .map_err(|m| err(StatusCode::CONFLICT, m))?;
     let cfg = state.db.get_backup_config().unwrap_or_default();
-    set_backup_progress(true, 20, &format!("Downloading & restoring {}...", req.snapshot_name), None);
 
     let bg_state = state.clone();
     let source = req.source.clone();

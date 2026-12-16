@@ -1360,54 +1360,75 @@ pub fn list_backup_snapshots(config: &BackupConfig) -> BackendResult<Vec<BackupS
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
     let mut results = Vec::new();
+    let mut errors = Vec::new();
+    let mut enabled_count = 0usize;
 
     for remote in effective_remotes(config) {
         if !remote.enabled {
             continue;
         }
+        enabled_count += 1;
         let sec = rclone_section_name(&remote.id);
         let spec = remote_spec(&sec, &remote.base_path, None);
-        if let Ok(json_out) = run_rclone(
+        match run_rclone(
             &rclone_bin,
             &conf.0,
             &["lsjson", &spec, "-R", "--files-only", "--include", "*.tar.gz"],
         ) {
-            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&json_out) {
-                for item in items {
-                    let name = item["Name"].as_str().unwrap_or("").to_string();
-                    let rel_path = item["Path"].as_str().unwrap_or(&name).to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    // Extract site domain from "BACKUP WEB/<domain>/...", legacy "BACKUP WEB (<domain>)/...", or "<domain>-YYYY-..."
-                    let site_domain = if let Some(start) = rel_path.find("BACKUP WEB/") {
-                        let rest = &rel_path[start + 11..];
-                        rest.split('/').next().unwrap_or("").to_string()
-                    } else if let Some(start) = rel_path.find("BACKUP WEB (") {
-                        let rest = &rel_path[start + 12..];
-                        rest.split(')').next().unwrap_or("").to_string()
-                    } else if let Some((prefix, _)) = name.split_once("-20") {
-                        if prefix == "nuvra-backup" {
-                            "Full Server".to_string()
-                        } else {
-                            prefix.to_string()
+            Ok(json_out) => match serde_json::from_str::<Vec<serde_json::Value>>(&json_out) {
+                Ok(items) => {
+                    for item in items {
+                        let name = item["Name"].as_str().unwrap_or("").to_string();
+                        let rel_path = item["Path"].as_str().unwrap_or(&name).to_string();
+                        if name.is_empty() {
+                            continue;
                         }
-                    } else {
-                        String::new()
-                    };
-                    results.push(BackupSnapshotInfo {
-                        name,
-                        source: remote.id.clone(),
-                        remote_name: remote.name.clone(),
-                        remote_kind: remote.kind.clone(),
-                        site_domain,
-                        rel_path,
-                        size_bytes: item["Size"].as_u64().unwrap_or(0),
-                        modified_at: item["ModTime"].as_str().unwrap_or("").to_string(),
-                    });
+                        // Extract site domain from "BACKUP WEB/<domain>/...", legacy "BACKUP WEB (<domain>)/...", or "<domain>-YYYY-..."
+                        let site_domain = if let Some(start) = rel_path.find("BACKUP WEB/") {
+                            let rest = &rel_path[start + 11..];
+                            rest.split('/').next().unwrap_or("").to_string()
+                        } else if let Some(start) = rel_path.find("BACKUP WEB (") {
+                            let rest = &rel_path[start + 12..];
+                            rest.split(')').next().unwrap_or("").to_string()
+                        } else if let Some((prefix, _)) = name.split_once("-20") {
+                            if prefix == "nuvra-backup" {
+                                "Full Server".to_string()
+                            } else {
+                                prefix.to_string()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        results.push(BackupSnapshotInfo {
+                            name,
+                            source: remote.id.clone(),
+                            remote_name: remote.name.clone(),
+                            remote_kind: remote.kind.clone(),
+                            site_domain,
+                            rel_path,
+                            size_bytes: item["Size"].as_u64().unwrap_or(0),
+                            modified_at: item["ModTime"].as_str().unwrap_or("").to_string(),
+                        });
+                    }
                 }
+                Err(e) => {
+                    errors.push(format!("{}: invalid snapshot list JSON ({})", remote.name, e));
+                }
+            },
+            Err(e) => {
+                errors.push(format!("{}: {}", remote.name, e));
             }
         }
+    }
+
+    if enabled_count > 0 && results.is_empty() && !errors.is_empty() {
+        return Err(BackendError::CommandFailed(format!(
+            "Failed to list backup snapshots: {}",
+            errors.join(" | ")
+        )));
+    }
+    if !errors.is_empty() {
+        eprintln!("Warning: partial snapshot listing errors: {}", errors.join(" | "));
     }
 
     results.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
