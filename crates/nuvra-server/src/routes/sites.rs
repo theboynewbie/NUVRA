@@ -484,6 +484,9 @@ pub async fn update_settings(
             site_bg.php_settings = Some(php);
             backend.write_php_pool(&site_bg).map_err(|e| e.to_string())?;
         }
+        if matches!(site_bg.site_type, SiteType::NodeJs | SiteType::Python) {
+            backend.write_app_service(&site_bg).map_err(|e| e.to_string())?;
+        }
         let cert_p = format!("/etc/nginx/ssl/{}/fullchain.pem", site_bg.domain);
         let key_p = format!("/etc/nginx/ssl/{}/privkey.pem", site_bg.domain);
         let ssl_ref = if std::path::Path::new(&cert_p).exists() && std::path::Path::new(&key_p).exists() {
@@ -934,19 +937,19 @@ pub async fn issue_letsencrypt(
         let cert = backend
             .issue_letsencrypt_ssl(&site_bg)
             .map_err(|e| e.to_string())?;
-        let updated_vhost = if let Ok((cert_path, key_path)) = backend.write_ssl_files(
-            &site_bg.domain,
-            &cert.cert_pem,
-            &cert.key_pem,
-            cert.chain_pem.as_deref(),
-        ) {
-            let vhost = render_vhost(&site_bg, Some((&cert_path, &key_path)));
-            let _ = backend.write_vhost_and_reload(&site_bg.domain, &vhost);
-            Some(vhost)
-        } else {
-            None
-        };
-        Ok((cert, updated_vhost))
+        let (cert_path, key_path) = backend
+            .write_ssl_files(
+                &site_bg.domain,
+                &cert.cert_pem,
+                &cert.key_pem,
+                cert.chain_pem.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+        let vhost = render_vhost(&site_bg, Some((&cert_path, &key_path)));
+        backend
+            .write_vhost_and_reload(&site_bg.domain, &vhost)
+            .map_err(|e| e.to_string())?;
+        Ok((cert, Some(vhost)))
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1997,8 +2000,20 @@ pub async fn update_varnish(
         None
     };
     site.vhost_content = render_vhost(&site, ssl_pair);
-    let _ = state.backend.write_varnish_config(&site);
-    let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    let site = tokio::task::spawn_blocking(move || -> Result<Site, String> {
+        backend
+            .write_varnish_config(&site_bg)
+            .map_err(|e| e.to_string())?;
+        backend
+            .write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content)
+            .map_err(|e| e.to_string())?;
+        Ok(site_bg)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "varnish.update", &site.domain, &format!("enabled={}", site.varnish.enabled), &auth.ip);
     Ok(Json(site.varnish))

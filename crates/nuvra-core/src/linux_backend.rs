@@ -282,64 +282,7 @@ impl SystemBackend for LinuxSystemBackend {
 
         // For Node.js / Python sites, register & start a systemd service
         if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
-            let port = site.app_port.unwrap_or(3000);
-            let (exec_cmd, extra_path) = if site.site_type == SiteType::NodeJs {
-                let raw_ver = site.runtime_version.as_deref().unwrap_or("22").trim();
-                let major = raw_ver.trim_start_matches('v').split('.').next().unwrap_or("22");
-                let versioned_bin = format!("/usr/local/bin/node-{}", major);
-                let node_dir = format!("/usr/local/nuvra-node/{}/bin", major);
-                if !Path::new(&versioned_bin).exists() && matches!(major, "20" | "22" | "24") {
-                    let cmd = format!(
-                        "arch=$(uname -m); na=linux-x64; [ \"$arch\" = aarch64 ] || [ \"$arch\" = arm64 ] && na=linux-arm64; \
-                        td=$(mktemp -d); curl -fsSL -o \"$td/SHASUMS256.txt\" https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt && \
-                        nt=$(awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\" \"$td/SHASUMS256.txt\"); \
-                        if [ -n \"$nt\" ]; then curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
-                        (cd \"$td\" && grep \" $nt$\" SHASUMS256.txt | sha256sum -c - >/dev/null 2>&1) && \
-                        mkdir -p /usr/local/nuvra-node/{m} && tar -xJf \"$td/$nt\" -C /usr/local/nuvra-node/{m} --strip-components=1 && \
-                        ln -sf /usr/local/nuvra-node/{m}/bin/node /usr/local/bin/node-{m} && \
-                        ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; fi; rm -rf \"$td\"",
-                        m = major
-                    );
-                    let _ = Command::new("bash").args(["-c", &cmd]).status();
-                }
-                let bin = if Path::new(&versioned_bin).exists() {
-                    versioned_bin
-                } else {
-                    "/usr/bin/node".to_string()
-                };
-                (
-                    format!("{} server.js", bin),
-                    if Path::new(&node_dir).exists() {
-                        format!("Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n", node_dir)
-                    } else {
-                        String::new()
-                    },
-                )
-            } else {
-                let raw_ver = site.runtime_version.as_deref().unwrap_or("3.14").trim();
-                let ver_bin = format!("/usr/bin/python{}", raw_ver);
-                let py_bin = if Path::new(&ver_bin).exists() {
-                    ver_bin
-                } else {
-                    "/usr/bin/python3".to_string()
-                };
-                (format!("{} app.py", py_bin), String::new())
-            };
-            let mem_max = std::env::var("NUVRA_APP_MEMORY_MAX").unwrap_or_else(|_| "512M".to_string());
-            let unit = format!(
-                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\nMemoryMax={mem_max}\nCPUQuota=100%\nTasksMax=128\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths={htdocs}\n\n[Install]\nWantedBy=multi-user.target\n",
-                domain = site.domain,
-                user = site.site_user,
-                htdocs = htdocs.display(),
-                extra_path = extra_path,
-                port = port,
-                exec_cmd = exec_cmd,
-                mem_max = mem_max
-            );
-            let svc_name = format!("nuvra-app-{}", site.site_user);
-            let _ = fs::write(format!("/etc/systemd/system/{}.service", svc_name), unit);
-            let _ = Self::run_cmd("systemctl", &["daemon-reload"]);
-            let _ = Self::run_cmd("systemctl", &["enable", "--now", &svc_name]);
+            self.write_app_service(site)?;
         }
 
         self.write_vhost_and_reload(&site.domain, &site.vhost_content)?;
@@ -397,6 +340,94 @@ impl SystemBackend for LinuxSystemBackend {
                     let _ = Self::run_cmd("systemctl", &["disable", "--now", &svc_name]);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn write_app_service(&self, site: &Site) -> BackendResult<()> {
+        if !matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
+            return Ok(());
+        }
+        Self::ensure_linux_user(&site.site_user)?;
+        let htdocs = Self::site_htdocs(site);
+        let port = site.app_port.unwrap_or(3000);
+        let (exec_cmd, extra_path) = if site.site_type == SiteType::NodeJs {
+            let raw_ver = site.runtime_version.as_deref().unwrap_or("22").trim();
+            let major = raw_ver.trim_start_matches('v').split('.').next().unwrap_or("22");
+            let versioned_bin = format!("/usr/local/bin/node-{}", major);
+            let node_dir = format!("/usr/local/nuvra-node/{}/bin", major);
+            if !Path::new(&versioned_bin).exists() && matches!(major, "20" | "22" | "24") {
+                let cmd = format!(
+                    "arch=$(uname -m); na=linux-x64; [ \"$arch\" = aarch64 ] || [ \"$arch\" = arm64 ] && na=linux-arm64; \
+                    td=$(mktemp -d); curl -fsSL -o \"$td/SHASUMS256.txt\" https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt && \
+                    nt=$(awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\" \"$td/SHASUMS256.txt\"); \
+                    if [ -n \"$nt\" ]; then curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
+                    (cd \"$td\" && grep \" $nt$\" SHASUMS256.txt | sha256sum -c - >/dev/null 2>&1) && \
+                    mkdir -p /usr/local/nuvra-node/{m} && tar -xJf \"$td/$nt\" -C /usr/local/nuvra-node/{m} --strip-components=1 && \
+                    ln -sf /usr/local/nuvra-node/{m}/bin/node /usr/local/bin/node-{m} && \
+                    ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; fi; rm -rf \"$td\"",
+                    m = major
+                );
+                let _ = Command::new("bash").args(["-c", &cmd]).status();
+            }
+            let bin = if Path::new(&versioned_bin).exists() {
+                versioned_bin
+            } else if Path::new("/usr/bin/node").exists() {
+                "/usr/bin/node".to_string()
+            } else {
+                return Err(BackendError::CommandFailed(format!(
+                    "Node.js runtime v{} is not installed and fallback /usr/bin/node was not found",
+                    major
+                )));
+            };
+            (
+                format!("{} server.js", bin),
+                if Path::new(&node_dir).exists() {
+                    format!("Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n", node_dir)
+                } else {
+                    String::new()
+                },
+            )
+        } else {
+            let raw_ver = site.runtime_version.as_deref().unwrap_or("3.14").trim();
+            let ver_bin = format!("/usr/bin/python{}", raw_ver);
+            let py_bin = if Path::new(&ver_bin).exists() {
+                ver_bin
+            } else if Path::new("/usr/bin/python3").exists() {
+                "/usr/bin/python3".to_string()
+            } else {
+                return Err(BackendError::CommandFailed(format!(
+                    "Python runtime {} is not installed",
+                    raw_ver
+                )));
+            };
+            (format!("{} app.py", py_bin), String::new())
+        };
+        let mem_max = std::env::var("NUVRA_APP_MEMORY_MAX").unwrap_or_else(|_| "512M".to_string());
+        let unit = format!(
+            "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\nMemoryMax={mem_max}\nCPUQuota=100%\nTasksMax=128\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths={htdocs}\n\n[Install]\nWantedBy=multi-user.target\n",
+            domain = site.domain,
+            user = site.site_user,
+            htdocs = htdocs.display(),
+            extra_path = extra_path,
+            port = port,
+            exec_cmd = exec_cmd,
+            mem_max = mem_max
+        );
+        let svc_name = format!("nuvra-app-{}", site.site_user);
+        let unit_path = format!("/etc/systemd/system/{}.service", svc_name);
+        let prev_unit = fs::read_to_string(&unit_path).ok();
+        fs::write(&unit_path, unit)?;
+        if let Err(e) = Self::run_cmd("systemctl", &["daemon-reload"])
+            .and_then(|_| Self::run_cmd("systemctl", &["enable", &svc_name]))
+            .and_then(|_| Self::run_cmd("systemctl", &["restart", &svc_name]))
+        {
+            if let Some(prev) = prev_unit {
+                let _ = fs::write(&unit_path, prev);
+                let _ = Self::run_cmd("systemctl", &["daemon-reload"]);
+                let _ = Self::run_cmd("systemctl", &["restart", &svc_name]);
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -502,15 +533,34 @@ impl SystemBackend for LinuxSystemBackend {
             ],
         )?;
         let le_dir = PathBuf::from(format!("/etc/letsencrypt/live/{}", site.domain));
-        let cert_pem = fs::read_to_string(le_dir.join("fullchain.pem"))?;
+        let fullchain_path = le_dir.join("fullchain.pem");
+        let cert_pem = fs::read_to_string(&fullchain_path)?;
         let key_pem = fs::read_to_string(le_dir.join("privkey.pem"))?;
         let now = chrono::Utc::now();
+        let valid_until = Command::new("openssl")
+            .args(["x509", "-enddate", "-noout", "-in", &fullchain_path.to_string_lossy()])
+            .output()
+            .ok()
+            .and_then(|out| {
+                if !out.status.success() {
+                    return None;
+                }
+                let s = String::from_utf8_lossy(&out.stdout);
+                let raw = s.trim().strip_prefix("notAfter=")?.trim();
+                // OpenSSL outputs e.g. "Mar 16 02:30:00 2027 GMT"
+                let norm = raw.trim_end_matches("GMT").trim();
+                chrono::NaiveDateTime::parse_from_str(norm, "%b %e %H:%M:%S %Y")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(norm, "%b %d %H:%M:%S %Y"))
+                    .ok()
+                    .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc).to_rfc3339())
+            })
+            .unwrap_or_else(|| (now + chrono::Duration::days(90)).to_rfc3339());
         Ok(SslCertificate {
             id: uuid::Uuid::new_v4().to_string(),
             site_id: site.id.clone(),
             issuer: "Let's Encrypt".to_string(),
             valid_from: now.to_rfc3339(),
-            valid_until: (now + chrono::Duration::days(90)).to_rfc3339(),
+            valid_until,
             sans: vec![site.domain.clone()],
             is_letsencrypt: true,
             cert_pem,

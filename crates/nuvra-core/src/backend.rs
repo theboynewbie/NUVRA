@@ -40,6 +40,9 @@ pub trait SystemBackend: Send + Sync {
     fn set_site_app_running(&self, _site: &Site, _enabled: bool) -> BackendResult<()> {
         Ok(())
     }
+    fn write_app_service(&self, _site: &Site) -> BackendResult<()> {
+        Ok(())
+    }
     fn write_vhost_and_reload(&self, domain: &str, content: &str) -> BackendResult<String>;
     fn write_php_pool(&self, site: &Site) -> BackendResult<()>;
     fn write_varnish_config(&self, site: &Site) -> BackendResult<()>;

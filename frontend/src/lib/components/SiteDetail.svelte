@@ -2212,7 +2212,7 @@
             </div>
             <div>
               <label for="chmodoctal" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Octal Mode</label>
-              <input id="chmodoctal" type="text" required pattern="[0-7]{3,4}" bind:value={chmodModal.mode} placeholder="0755" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900" />
+              <input id="chmodoctal" type="text" required pattern={"[0-7]{3,4}"} bind:value={chmodModal.mode} placeholder="0755" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900" />
             </div>
             {#if chmodModal.item.is_dir}
               <label class="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
