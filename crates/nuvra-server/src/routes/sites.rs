@@ -307,16 +307,24 @@ pub async fn delete_site(
         return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
     }
     let site = load_site_checked(&state, &auth, &id)?;
-    let dbs = state.db.list_site_databases(&site.id).unwrap_or_default();
+    let dbs = state
+        .db
+        .list_site_databases(&site.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let backend = state.backend.clone();
     let site_bg = site.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         for db in dbs {
-            let _ = backend.drop_db(&db.name);
+            backend.drop_db(&db.name).map_err(|e| format!("Failed to drop DB '{}': {}", db.name, e))?;
         }
-        let _ = backend.delete_site_filesystem(&site_bg);
+        backend
+            .delete_site_filesystem(&site_bg)
+            .map_err(|e| format!("Failed to remove site files/config: {}", e))?;
+        Ok(())
     })
-    .await;
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state
         .db
         .delete_site(&site.id)
@@ -470,11 +478,11 @@ pub async fn update_settings(
     let site_bg_clone = site.clone();
     let backend = state.backend.clone();
     let mut site_bg = site_bg_clone;
-    site = tokio::task::spawn_blocking(move || {
+    site = tokio::task::spawn_blocking(move || -> Result<Site, String> {
         if let Some(mut php) = req_php {
             php.version = backend.resolve_php_version(&php.version);
             site_bg.php_settings = Some(php);
-            let _ = backend.write_php_pool(&site_bg);
+            backend.write_php_pool(&site_bg).map_err(|e| e.to_string())?;
         }
         let cert_p = format!("/etc/nginx/ssl/{}/fullchain.pem", site_bg.domain);
         let key_p = format!("/etc/nginx/ssl/{}/privkey.pem", site_bg.domain);
@@ -484,11 +492,14 @@ pub async fn update_settings(
             None
         };
         site_bg.vhost_content = render_vhost(&site_bg, ssl_ref);
-        let _ = backend.write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content);
-        site_bg
+        backend
+            .write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content)
+            .map_err(|e| e.to_string())?;
+        Ok(site_bg)
     })
     .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     state
         .db
         .update_site(&site)
@@ -582,7 +593,10 @@ pub async fn delete_database(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
     let backend = state.backend.clone();
     let target_name = target.name.clone();
-    let _ = tokio::task::spawn_blocking(move || backend.drop_db(&target_name)).await;
+    tokio::task::spawn_blocking(move || backend.drop_db(&target_name))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.db.delete_database(&target.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &target.name, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -647,7 +661,10 @@ pub async fn delete_db_user(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database user not found in this site"))?;
     let backend = state.backend.clone();
     let target_uname = target_user.username.clone();
-    let _ = tokio::task::spawn_blocking(move || backend.drop_db_user(&target_uname)).await;
+    tokio::task::spawn_blocking(move || backend.drop_db_user(&target_uname))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.db.delete_db_user(&target_user.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.delete", &target_user.username, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -1883,8 +1900,16 @@ pub async fn create_cron(
     }
     let c = state.db.create_cron(&site.id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Ok(all) = state.db.list_crons(&site.id) {
-        let _ = state.backend.sync_crons(&site, &all);
+    let all = state.db.list_crons(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    if let Err(sync_err) = tokio::task::spawn_blocking(move || backend.sync_crons(&site_bg, &all))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+    {
+        let _ = state.db.delete_cron(&c.id);
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, sync_err));
     }
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.create", &site.domain, &format!("{} {}", c.schedule, c.command), &auth.ip);
     Ok(Json(c))
@@ -1901,19 +1926,25 @@ pub async fn update_cron(
     if req.command.trim().is_empty() || req.command.contains('\n') || req.command.contains('\r') || req.command.contains('\0') {
         return Err(err(StatusCode::BAD_REQUEST, "Cron command must be a non-empty single line"));
     }
-    let exists = state
+    let prev = state
         .db
         .list_crons(&site.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .into_iter()
-        .any(|c| c.id == cron_id);
-    if !exists {
-        return Err(err(StatusCode::NOT_FOUND, "Cron job not found in this site"));
-    }
+        .find(|c| c.id == cron_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Cron job not found in this site"))?;
     state.db.update_cron(&cron_id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Ok(all) = state.db.list_crons(&site.id) {
-        let _ = state.backend.sync_crons(&site, &all);
+    let all = state.db.list_crons(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    if let Err(sync_err) = tokio::task::spawn_blocking(move || backend.sync_crons(&site_bg, &all))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+    {
+        let _ = state.db.update_cron(&cron_id, &prev.schedule, &prev.command, prev.enabled);
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, sync_err));
     }
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.update", &site.domain, &cron_id, &auth.ip);
     Ok(Json(json!({ "updated": true })))
@@ -1925,19 +1956,21 @@ pub async fn delete_cron(
     Path((id, cron_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    let exists = state
+    let all = state
         .db
         .list_crons(&site.id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .into_iter()
-        .any(|c| c.id == cron_id);
-    if !exists {
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !all.iter().any(|c| c.id == cron_id) {
         return Err(err(StatusCode::NOT_FOUND, "Cron job not found in this site"));
     }
+    let remaining: Vec<CronJob> = all.into_iter().filter(|c| c.id != cron_id).collect();
+    let backend = state.backend.clone();
+    let site_bg = site.clone();
+    tokio::task::spawn_blocking(move || backend.sync_crons(&site_bg, &remaining))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.db.delete_cron(&cron_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Ok(all) = state.db.list_crons(&site.id) {
-        let _ = state.backend.sync_crons(&site, &all);
-    }
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.delete", &site.domain, &cron_id, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }

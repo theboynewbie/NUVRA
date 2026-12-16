@@ -409,10 +409,18 @@ impl SystemBackend for LinuxSystemBackend {
         fs::rename(&tmp, &target)?;
 
         match Self::run_cmd("nginx", &["-t"]) {
-            Ok(_) => {
-                Self::run_cmd("systemctl", &["reload", "nginx"])?;
-                Ok("NGINX config validated and reloaded".to_string())
-            }
+            Ok(_) => match Self::run_cmd("systemctl", &["reload", "nginx"]) {
+                Ok(_) => Ok("NGINX config validated and reloaded".to_string()),
+                Err(e) => {
+                    if let Some(prev) = backup {
+                        let _ = fs::write(&target, prev);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                    let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
+                    Err(e)
+                }
+            },
             Err(e) => {
                 if let Some(prev) = backup {
                     let _ = fs::write(&target, prev);
@@ -432,7 +440,8 @@ impl SystemBackend for LinuxSystemBackend {
             adjusted.version = ver.clone();
             let pool = render_php_fpm_pool(&site.site_user, &adjusted);
             let path = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
-            fs::write(path, pool)?;
+            let backup = fs::read_to_string(&path).ok();
+            fs::write(&path, pool)?;
             let svc = format!("php{}-fpm", ver);
             let sock = format!("/run/php/php{}-fpm-{}.sock", ver, site.site_user);
             let reload_ok = Self::run_cmd("systemctl", &["reload", &svc]).is_ok();
@@ -445,7 +454,15 @@ impl SystemBackend for LinuxSystemBackend {
                 }
             }
             if !reload_ok || !Path::new(&sock).exists() {
-                Self::run_cmd("systemctl", &["restart", &svc])?;
+                if let Err(e) = Self::run_cmd("systemctl", &["restart", &svc]) {
+                    if let Some(prev) = backup {
+                        let _ = fs::write(&path, prev);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                    let _ = Self::run_cmd("systemctl", &["restart", &svc]);
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -1367,11 +1384,21 @@ impl SystemBackend for LinuxSystemBackend {
         let mut child = Command::new("crontab")
             .args(["-u", &site.site_user, "-"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(content.as_bytes())?;
         }
-        let _ = child.wait();
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(BackendError::CommandFailed(if err_msg.is_empty() {
+                format!("crontab sync failed for '{}'", site.site_user)
+            } else {
+                format!("crontab sync failed for '{}': {}", site.site_user, err_msg)
+            }));
+        }
         Ok(())
     }
 
