@@ -1115,7 +1115,7 @@ impl SystemBackend for LinuxSystemBackend {
             let port_str = port.to_string();
             let mut child = Command::new(&mysql_bin)
                 .env("MYSQL_PWD", master_pass)
-                .args(["-h", host, "-P", &port_str, "-u", master_user])
+                .args(["-h", host, "-P", port_str.as_str(), "-u", master_user])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
