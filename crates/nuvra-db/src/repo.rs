@@ -235,11 +235,16 @@ impl Db {
         new_password: Option<&str>,
     ) -> DbResult<PanelUser> {
         let assigned_json = serde_json::to_string(assigned_sites)?;
+        let new_hash = match new_password {
+            Some(pw) if !pw.is_empty() => Some(hash_password(pw)?),
+            _ => None,
+        };
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
         if let Some(u) = username {
-            conn.execute("UPDATE users SET username=?1 WHERE id=?2", params![u, id])?;
+            tx.execute("UPDATE users SET username=?1 WHERE id=?2", params![u, id])?;
         }
-        conn.execute(
+        tx.execute(
             "UPDATE users SET email=?1, first_name=?2, last_name=?3, role=?4, assigned_sites_json=?5, timezone=?6, active=?7 WHERE id=?8",
             params![
                 email,
@@ -252,12 +257,10 @@ impl Db {
                 id
             ],
         )?;
-        if let Some(pw) = new_password {
-            if !pw.is_empty() {
-                let hash = hash_password(pw)?;
-                conn.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
-            }
+        if let Some(hash) = new_hash {
+            tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
         }
+        tx.commit()?;
         drop(conn);
         Ok(self.get_user_by_id(id)?.0)
     }
@@ -272,20 +275,23 @@ impl Db {
         timezone: &str,
         new_password: Option<&str>,
     ) -> DbResult<PanelUser> {
+        let new_hash = match new_password {
+            Some(pw) if !pw.is_empty() => Some(hash_password(pw)?),
+            _ => None,
+        };
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE users SET username=?1, email=?2, first_name=?3, last_name=?4, timezone=?5 WHERE id=?6",
             params![username, email, first_name, last_name, timezone, id],
         )?;
         if n == 0 {
             return Err(DbError::NotFound(format!("User '{}' not found", id)));
         }
-        if let Some(pw) = new_password {
-            if !pw.is_empty() {
-                let hash = hash_password(pw)?;
-                conn.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
-            }
+        if let Some(hash) = new_hash {
+            tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
         }
+        tx.commit()?;
         drop(conn);
         Ok(self.get_user_by_id(id)?.0)
     }
@@ -666,37 +672,38 @@ impl Db {
     ) -> DbResult<Database> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let srv_id = match db_server_id {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => {
-                let conn = self.conn.lock().unwrap();
-                conn.query_row("SELECT id FROM db_servers LIMIT 1", [], |r| r.get::<_, String>(0))
-                    .unwrap_or_else(|_| "local".to_string())
-            }
+        let prepared_user = match (username, password) {
+            (Some(u), Some(p)) if !u.is_empty() => Some((u.to_string(), hash_password(p)?)),
+            _ => None,
         };
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let srv_id = match db_server_id {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => conn
+                .query_row("SELECT id FROM db_servers LIMIT 1", [], |r| r.get::<_, String>(0))
+                .unwrap_or_else(|_| "local".to_string()),
+        };
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO databases (id, site_id, db_server_id, name, charset, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, site_id, srv_id, name, charset, now],
         )?;
         let mut users = Vec::new();
-        if let (Some(u), Some(p)) = (username, password) {
-            if !u.is_empty() {
-                let uid = Uuid::new_v4().to_string();
-                let hash = hash_password(p)?;
-                conn.execute(
-                    "INSERT INTO db_users (id, database_id, username, password_hash, privilege, created_at) VALUES (?1, ?2, ?3, ?4, 'read_write', ?5)",
-                    params![uid, id, u, hash, now],
-                )?;
-                users.push(DbUser {
-                    id: uid,
-                    database_id: id.clone(),
-                    username: u.to_string(),
-                    privilege: DbPrivilege::ReadWrite,
-                    created_at: now.clone(),
-                });
-            }
+        if let Some((u, hash)) = prepared_user {
+            let uid = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO db_users (id, database_id, username, password_hash, privilege, created_at) VALUES (?1, ?2, ?3, ?4, 'read_write', ?5)",
+                params![uid, id, u, hash, now],
+            )?;
+            users.push(DbUser {
+                id: uid,
+                database_id: id.clone(),
+                username: u,
+                privilege: DbPrivilege::ReadWrite,
+                created_at: now.clone(),
+            });
         }
+        tx.commit()?;
         Ok(Database {
             id,
             site_id: site_id.to_string(),

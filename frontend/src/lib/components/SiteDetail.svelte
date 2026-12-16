@@ -247,7 +247,7 @@
     busy = true;
     try {
       const payload: any = {
-        aliases: aliasesText.split(',').map((s) => s.trim()).filter(Boolean),
+        aliases: aliasesText.split(',').map((s: string) => s.trim()).filter(Boolean),
         pagespeed_enabled: pagespeedEnabled,
         http3_enabled: http3Enabled,
         app_port: Number(appPort) || null,
@@ -511,8 +511,8 @@
           basic_auth_enabled: secBasicEnabled,
           basic_auth_user: secBasicUser || null,
           basic_auth_password: secBasicPass || null,
-          ip_blocklist: ipBlockText.split('\n').map((s) => s.trim()).filter(Boolean),
-          bot_blocklist: botBlockText.split('\n').map((s) => s.trim()).filter(Boolean),
+          ip_blocklist: ipBlockText.split('\n').map((s: string) => s.trim()).filter(Boolean),
+          bot_blocklist: botBlockText.split('\n').map((s: string) => s.trim()).filter(Boolean),
         }),
       });
       secBasicPass = '';
@@ -1076,8 +1076,8 @@
       const payload = {
         ...varnishCfg,
         cache_lifetime: Number(varnishCfg.cache_lifetime),
-        excluded_params: varnishExParamsText.split(',').map((s) => s.trim()).filter(Boolean),
-        excludes: varnishExcludesText.split('\n').map((s) => s.trim()).filter(Boolean),
+        excluded_params: varnishExParamsText.split(',').map((s: string) => s.trim()).filter(Boolean),
+        excludes: varnishExcludesText.split('\n').map((s: string) => s.trim()).filter(Boolean),
       };
       const updated = await api(`/sites/${site.id}/varnish`, {
         method: 'PUT',
