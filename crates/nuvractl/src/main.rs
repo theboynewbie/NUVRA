@@ -514,13 +514,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nuvra_core::SandboxSystemBackend;
+    use nuvra_core::backend::LocalSandboxBackend;
 
     #[test]
     fn db_export_import_backup_fail_on_invalid_paths_and_succeed_when_valid() {
         let tmp = std::env::temp_dir().join(format!("nuvractl-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let backend = SandboxSystemBackend::new(tmp.clone());
+        let backend = LocalSandboxBackend::new(tmp.clone());
 
         // Export to non-existent directory must fail
         let bad_export = tmp.join("missing_dir").join("dump.sql");
