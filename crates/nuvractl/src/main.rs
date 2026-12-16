@@ -336,15 +336,14 @@ fn run_db_backup(
     ))
 }
 
-fn main() {
-    let cli = Cli::parse();
+fn run_cli(cli: Cli) -> Result<(), String> {
     let data_dir = std::env::var("NUVRA_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
-    let db = Db::open(&data_dir.join("nuvra.db")).expect("Failed to open NUVRA database");
+    let db = Db::open(&data_dir.join("nuvra.db")).map_err(|e| format!("Failed to open NUVRA database: {}", e))?;
     let backend = create_backend(data_dir.clone());
 
-    let res: Result<(), String> = match cli.command {
+    match cli.command {
         Commands::UserList => {
             let users = db.list_users().map_err(|e| e.to_string()).unwrap_or_default();
             for u in users {
@@ -502,9 +501,11 @@ fn main() {
         Commands::VarnishCachePurge { domain, purge } => {
             backend.purge_varnish(&domain, &purge).map(|m| println!("{}", m)).map_err(|e| e.to_string())
         }
-    };
+    }
+}
 
-    if let Err(e) = res {
+fn main() {
+    if let Err(e) = run_cli(Cli::parse()) {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
