@@ -915,13 +915,22 @@ impl SystemBackend for LocalSandboxBackend {
     }
 
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
+        crate::validation::validate_db_name(db_name)?;
         let dump = format!("-- NUVRA SQL Dump for {}\n-- Generated at {}\n", db_name, Utc::now().to_rfc3339());
         fs::write(dest_path, &dump)?;
         Ok(dump)
     }
 
-    fn import_db(&self, db_name: &str, _src_path: &Path) -> BackendResult<String> {
-        Ok(format!("Imported SQL into '{}' (sandbox mode)", db_name))
+    fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String> {
+        crate::validation::validate_db_name(db_name)?;
+        let meta = fs::metadata(src_path)?;
+        if !meta.is_file() {
+            return Err(BackendError::CommandFailed(format!(
+                "Import source '{}' is not a file",
+                src_path.display()
+            )));
+        }
+        Ok(format!("Imported {} ({} bytes) into '{}' (sandbox mode)", src_path.display(), meta.len(), db_name))
     }
 
     fn write_ssl_files(

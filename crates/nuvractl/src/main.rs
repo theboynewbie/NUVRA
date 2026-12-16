@@ -266,13 +266,83 @@ fn create_site_cli(
     Ok(())
 }
 
+fn run_db_export(
+    backend: &dyn SystemBackend,
+    database_name: &str,
+    file: &str,
+) -> Result<String, String> {
+    nuvra_core::validation::validate_db_name(database_name).map_err(|e| e.to_string())?;
+    let dest = PathBuf::from(file);
+    if dest.as_os_str().is_empty() {
+        return Err("Target export file path cannot be empty".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(format!(
+                "Target directory '{}' does not exist",
+                parent.display()
+            ));
+        }
+    }
+    backend.export_db(database_name, &dest).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&dest)
+        .map_err(|e| format!("Exported file '{}' could not be verified: {}", dest.display(), e))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("Exported file '{}' is empty", dest.display()));
+    }
+    Ok(format!(
+        "Exported database '{}' to '{}' ({} bytes)",
+        database_name,
+        dest.display(),
+        meta.len()
+    ))
+}
+
+fn run_db_import(
+    backend: &dyn SystemBackend,
+    database_name: &str,
+    file: &str,
+) -> Result<String, String> {
+    nuvra_core::validation::validate_db_name(database_name).map_err(|e| e.to_string())?;
+    let src = PathBuf::from(file);
+    if !src.is_file() {
+        return Err(format!("Import file '{}' does not exist", src.display()));
+    }
+    backend.import_db(database_name, &src).map_err(|e| e.to_string())
+}
+
+fn run_db_backup(
+    backend: &dyn SystemBackend,
+    data_dir: &std::path::Path,
+    database_name: &str,
+) -> Result<String, String> {
+    nuvra_core::validation::validate_db_name(database_name).map_err(|e| e.to_string())?;
+    let backup_dir = data_dir.join("db-backups");
+    std::fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Failed to create backup directory '{}': {}", backup_dir.display(), e))?;
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let dest = backup_dir.join(format!("{}-{}.sql", database_name, stamp));
+    backend.export_db(database_name, &dest).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&dest)
+        .map_err(|e| format!("Backup file '{}' could not be verified: {}", dest.display(), e))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("Backup file '{}' is empty", dest.display()));
+    }
+    Ok(format!(
+        "Backed up database '{}' to '{}' ({} bytes)",
+        database_name,
+        dest.display(),
+        meta.len()
+    ))
+}
+
 fn main() {
     let cli = Cli::parse();
     let data_dir = std::env::var("NUVRA_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
     let db = Db::open(&data_dir.join("nuvra.db")).expect("Failed to open NUVRA database");
-    let backend = create_backend(data_dir);
+    let backend = create_backend(data_dir.clone());
 
     let res: Result<(), String> = match cli.command {
         Commands::UserList => {
@@ -349,27 +419,43 @@ fn main() {
             }
         }
         Commands::DbAdd { domain, database_name, db_user, db_password } => {
+            nuvra_core::validation::validate_db_name(&database_name).map_err(|e| e.to_string())?;
+            nuvra_core::validation::validate_db_name(&db_user).map_err(|e| e.to_string())?;
             match db.get_site(&domain) {
-                Ok(s) => db.create_database(&s.id, None, &database_name, "utf8mb4", Some(&db_user), Some(&db_password))
-                    .map(|d| println!("Database '{}' added to '{}'", d.name, domain))
-                    .map_err(|e| e.to_string()),
+                Ok(s) => {
+                    backend
+                        .create_db_and_user(&database_name, Some(&db_user), Some(&db_password))
+                        .map_err(|e| e.to_string())?;
+                    db.create_database(&s.id, None, &database_name, "utf8mb4", Some(&db_user), Some(&db_password))
+                        .map(|d| println!("Database '{}' added to '{}'", d.name, domain))
+                        .map_err(|e| e.to_string())
+                }
                 Err(e) => Err(e.to_string()),
             }
         }
         Commands::DbDelete { database_name } => {
-            db.delete_database(&database_name).map(|_| println!("Database '{}' deleted", database_name)).map_err(|e| e.to_string())
+            nuvra_core::validation::validate_db_name(&database_name).map_err(|e| e.to_string())?;
+            let db_rec = db
+                .list_sites()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|s| db.list_site_databases(&s.id).unwrap_or_default())
+                .find(|d| d.id == database_name || d.name == database_name);
+            let actual_name = db_rec.as_ref().map(|d| d.name.as_str()).unwrap_or(&database_name);
+            backend.drop_db(actual_name).map_err(|e| e.to_string())?;
+            let id_or_name = db_rec.as_ref().map(|d| d.id.as_str()).unwrap_or(&database_name);
+            db.delete_database(id_or_name)
+                .map(|_| println!("Database '{}' deleted", actual_name))
+                .map_err(|e| e.to_string())
         }
         Commands::DbExport { database_name, file } => {
-            println!("Exported database '{}' to '{}'", database_name, file);
-            Ok(())
+            run_db_export(backend.as_ref(), &database_name, &file).map(|msg| println!("{}", msg))
         }
         Commands::DbImport { database_name, file } => {
-            println!("Imported '{}' into database '{}'", file, database_name);
-            Ok(())
+            run_db_import(backend.as_ref(), &database_name, &file).map(|msg| println!("{}", msg))
         }
         Commands::DbBackup { database_name } => {
-            println!("Backed up database '{}'", database_name);
-            Ok(())
+            run_db_backup(backend.as_ref(), &data_dir, &database_name).map(|msg| println!("{}", msg))
         }
         Commands::DbShowMasterCredentials { reveal } => {
             match db.get_master_credentials() {
@@ -421,5 +507,47 @@ fn main() {
     if let Err(e) = res {
         eprintln!("Error: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuvra_core::SandboxSystemBackend;
+
+    #[test]
+    fn db_export_import_backup_fail_on_invalid_paths_and_succeed_when_valid() {
+        let tmp = std::env::temp_dir().join(format!("nuvractl-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let backend = SandboxSystemBackend::new(tmp.clone());
+
+        // Export to non-existent directory must fail
+        let bad_export = tmp.join("missing_dir").join("dump.sql");
+        assert!(run_db_export(&backend, "app_db", &bad_export.to_string_lossy()).is_err());
+
+        // Export to valid path must create non-empty file
+        let good_export = tmp.join("dump.sql");
+        let msg = run_db_export(&backend, "app_db", &good_export.to_string_lossy()).unwrap();
+        assert!(msg.contains("app_db"));
+        assert!(good_export.is_file());
+        assert!(std::fs::metadata(&good_export).unwrap().len() > 0);
+
+        // Import missing file must fail
+        let missing_import = tmp.join("does_not_exist.sql");
+        assert!(run_db_import(&backend, "app_db", &missing_import.to_string_lossy()).is_err());
+
+        // Import existing file must succeed
+        assert!(run_db_import(&backend, "app_db", &good_export.to_string_lossy()).is_ok());
+
+        // Backup must write real file under data_dir/db-backups
+        let backup_msg = run_db_backup(&backend, &tmp, "app_db").unwrap();
+        assert!(backup_msg.contains("db-backups"));
+        let backups: Vec<_> = std::fs::read_dir(tmp.join("db-backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
