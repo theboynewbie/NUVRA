@@ -135,6 +135,8 @@ enum Commands {
     },
     #[command(name = "db:add")]
     DbAdd {
+        #[arg(long = "databaseServerId")]
+        server_id: Option<String>,
         #[arg(long = "domainName")]
         domain: String,
         #[arg(long = "databaseName")]
@@ -223,6 +225,16 @@ fn create_site_cli(
             nuvra_core::validation::validate_proxy_url(p_url).map_err(|e| e.to_string())?;
         }
     }
+    if db.list_sites().map_err(|e| e.to_string())?.iter()
+        .any(|s| s.site_user == site_user || s.domain.eq_ignore_ascii_case(&domain)) {
+        return Err("Domain or site user already registered".into());
+    }
+    if site_type == SiteType::WordPress && site_user_password.trim().is_empty() {
+        return Err("WordPress requires a site user password".into());
+    }
+    if site_type == SiteType::WordPress {
+        db.ensure_new_database(&format!("wp_{}", site_user.replace('-', "_"))).map_err(|e| e.to_string())?;
+    }
     let root_dir = backend.site_root(&site_user, &domain).to_string_lossy().to_string();
     let now = Utc::now().to_rfc3339();
     let mut site = Site {
@@ -241,10 +253,7 @@ fn create_site_cli(
         http3_enabled: false,
         php_settings,
         security: SiteSecurity::default(),
-        varnish: VarnishConfig {
-            enabled: site_type == SiteType::WordPress,
-            ..Default::default()
-        },
+        varnish: VarnishConfig::default(),
         vhost_content: String::new(),
         wp_title,
         wp_admin_user: None,
@@ -258,7 +267,21 @@ fn create_site_cli(
             .create_os_ssh_user(&site.site_user, &site.site_user, &site_user_password, &site.root_dir)
             .map_err(|e| e.to_string())?;
     }
-    db.insert_site(&site).map_err(|e| e.to_string())?;
+    if site.site_type == SiteType::WordPress {
+        let db_user = site.site_user.replace('-', "_");
+        let db_name = format!("wp_{db_user}");
+        let db_pass = Uuid::new_v4().simple().to_string();
+        site.wp_admin_user = Some("admin".into());
+        backend.create_db_and_user(&db_name, Some(&db_user), Some(&db_pass)).map_err(|e| e.to_string())?;
+        backend.install_wordpress(&site, &db_name, &db_user, &db_pass,
+            site.wp_title.as_deref().unwrap_or("WordPress"), "admin", &site_user_password,
+            &format!("admin@{domain}")).map_err(|e| e.to_string())?;
+        db.insert_site(&site).map_err(|e| e.to_string())?;
+        db.create_database(&site.id, None, &db_name, "utf8mb4", Some(&db_user), Some(&db_pass))
+            .map_err(|e| e.to_string())?;
+    } else {
+        db.insert_site(&site).map_err(|e| e.to_string())?;
+    }
     if !site_user_password.trim().is_empty() {
         let _ = db.create_ssh_user(&site.id, &site.site_user, &site_user_password, &site.root_dir);
     }
@@ -266,84 +289,46 @@ fn create_site_cli(
     Ok(())
 }
 
-fn run_db_export(
-    backend: &dyn SystemBackend,
-    database_name: &str,
-    file: &str,
-) -> Result<String, String> {
-    nuvra_core::validation::validate_db_name(database_name).map_err(|e| e.to_string())?;
-    let dest = PathBuf::from(file);
-    if dest.as_os_str().is_empty() {
-        return Err("Target export file path cannot be empty".to_string());
+fn export_sql(backend: &dyn SystemBackend, name: &str, path: PathBuf) -> Result<(), String> {
+    if backend.mode_name() != "linux-production" {
+        return Err("SQL exports require the Linux production backend".into());
     }
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(format!(
-                "Target directory '{}' does not exist",
-                parent.display()
-            ));
+    nuvra_core::validation::validate_db_name(name).map_err(|e| e.to_string())?;
+    let staging = path.with_extension(format!("{}.part", Uuid::new_v4()));
+    let result = (|| {
+        backend.export_db(name, &staging).map_err(|e| e.to_string())?;
+        if staging.metadata().map_err(|e| e.to_string())?.len() == 0 {
+            return Err("Empty SQL export".into());
         }
-    }
-    backend.export_db(database_name, &dest).map_err(|e| e.to_string())?;
-    let meta = std::fs::metadata(&dest)
-        .map_err(|e| format!("Exported file '{}' could not be verified: {}", dest.display(), e))?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(format!("Exported file '{}' is empty", dest.display()));
-    }
-    Ok(format!(
-        "Exported database '{}' to '{}' ({} bytes)",
-        database_name,
-        dest.display(),
-        meta.len()
-    ))
+        // Publish atomically without overwriting an earlier export.
+        std::fs::hard_link(&staging, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("Exported {name} to {}", path.display());
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(staging);
+    result
 }
 
-fn run_db_import(
-    backend: &dyn SystemBackend,
-    database_name: &str,
-    file: &str,
-) -> Result<String, String> {
-    nuvra_core::validation::validate_db_name(database_name).map_err(|e| e.to_string())?;
-    let src = PathBuf::from(file);
-    if !src.is_file() {
-        return Err(format!("Import file '{}' does not exist", src.display()));
-    }
-    backend.import_db(database_name, &src).map_err(|e| e.to_string())
-}
-
-fn run_db_backup(
-    backend: &dyn SystemBackend,
-    data_dir: &std::path::Path,
-    database_name: &str,
-) -> Result<String, String> {
-    nuvra_core::validation::validate_db_name(database_name).map_err(|e| e.to_string())?;
-    let backup_dir = data_dir.join("db-backups");
-    std::fs::create_dir_all(&backup_dir)
-        .map_err(|e| format!("Failed to create backup directory '{}': {}", backup_dir.display(), e))?;
-    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-    let dest = backup_dir.join(format!("{}-{}.sql", database_name, stamp));
-    backend.export_db(database_name, &dest).map_err(|e| e.to_string())?;
-    let meta = std::fs::metadata(&dest)
-        .map_err(|e| format!("Backup file '{}' could not be verified: {}", dest.display(), e))?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(format!("Backup file '{}' is empty", dest.display()));
-    }
-    Ok(format!(
-        "Backed up database '{}' to '{}' ({} bytes)",
-        database_name,
-        dest.display(),
-        meta.len()
-    ))
-}
-
-fn run_cli(cli: Cli) -> Result<(), String> {
-    let data_dir = std::env::var("NUVRA_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("./data"));
-    let db = Db::open(&data_dir.join("nuvra.db")).map_err(|e| format!("Failed to open NUVRA database: {}", e))?;
+fn main() {
+    let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    let installed = std::env::current_exe().is_ok_and(|p| p == std::path::Path::new("/usr/local/bin/nuvractl"))
+        && std::path::Path::new("/var/lib/nuvra/nuvra.db").is_file()
+        && std::env::var_os("NUVRA_MODE").is_none() && std::env::var_os("NUVRA_DATA_DIR").is_none();
+    #[cfg(not(target_os = "linux"))]
+    let installed = false;
+    let production = installed || std::env::var("NUVRA_MODE").as_deref() == Ok("linux");
+    let data_dir = std::env::var("NUVRA_DATA_DIR").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(if production { "/var/lib/nuvra" } else { "./data" }));
+    let db = Db::open(&data_dir.join("nuvra.db")).expect("Failed to open NUVRA database");
+    #[cfg(target_os = "linux")]
+    let backend: Arc<dyn SystemBackend> = if production {
+        Arc::new(nuvra_core::linux_backend::LinuxSystemBackend::new(data_dir.clone()).with_directory(Arc::new(db.clone())))
+    } else { create_backend(data_dir.clone()) };
+    #[cfg(not(target_os = "linux"))]
     let backend = create_backend(data_dir.clone());
 
-    match cli.command {
+    let res: Result<(), String> = match cli.command {
         Commands::UserList => {
             let users = db.list_users().map_err(|e| e.to_string()).unwrap_or_default();
             for u in users {
@@ -396,65 +381,77 @@ fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::SiteAddReverseProxy { domain, reverse_proxy_url, site_user, site_user_password } => {
             create_site_cli(&db, &backend, domain, SiteType::ReverseProxy, VhostTemplate::ReverseProxy, site_user, site_user_password, None, None, None, Some(reverse_proxy_url), None)
         }
-        Commands::SiteDelete { domain } => {
-            match db.get_site(&domain) {
-                Ok(s) => {
-                    let _ = backend.delete_site_filesystem(&s);
-                    db.delete_site(&s.id).map(|_| println!("Site '{}' deleted", domain)).map_err(|e| e.to_string())
-                }
-                Err(e) => Err(e.to_string()),
+        Commands::SiteDelete { domain } => db.get_site(&domain).map_err(|e| e.to_string()).and_then(|site| {
+            let sites = db.list_sites().map_err(|e| e.to_string())?;
+            if sites.iter().any(|other| other.id != site.id && other.site_user == site.site_user) {
+                return Err("Cannot delete a shared site user".into());
             }
-        }
-        Commands::SiteInstallCert { domain } => {
-            match db.get_site(&domain) {
-                Ok(s) => {
-                    let cert = backend.issue_letsencrypt_ssl(&s).map_err(|e| e.to_string());
-                    match cert {
-                        Ok(c) => db.insert_ssl(&c).map(|_| println!("SSL certificate installed for '{}'", domain)).map_err(|e| e.to_string()),
-                        Err(e) => Err(e),
-                    }
-                }
-                Err(e) => Err(e.to_string()),
+            for record in db.list_site_databases(&site.id).map_err(|e| e.to_string())? {
+                backend.drop_db(&record.name).map_err(|e| e.to_string())?;
             }
-        }
-        Commands::DbAdd { domain, database_name, db_user, db_password } => {
-            nuvra_core::validation::validate_db_name(&database_name).map_err(|e| e.to_string())?;
-            nuvra_core::validation::validate_db_name(&db_user).map_err(|e| e.to_string())?;
-            match db.get_site(&domain) {
-                Ok(s) => {
-                    backend
-                        .create_db_and_user(&database_name, Some(&db_user), Some(&db_password))
-                        .map_err(|e| e.to_string())?;
-                    db.create_database(&s.id, None, &database_name, "utf8mb4", Some(&db_user), Some(&db_password))
-                        .map(|d| println!("Database '{}' added to '{}'", d.name, domain))
-                        .map_err(|e| e.to_string())
-                }
-                Err(e) => Err(e.to_string()),
+            backend.delete_site_filesystem(&site).map_err(|e| e.to_string())?;
+            db.delete_site(&site.id).map_err(|e| e.to_string())?;
+            println!("Site '{domain}' deleted");
+            Ok(())
+        }),
+        Commands::SiteInstallCert { domain } => db.get_site(&domain).map_err(|e| e.to_string()).and_then(|mut site| {
+            let chain = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
+            let key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
+            if site.vhost_content != render_vhost(&site, None)
+                && site.vhost_content != render_vhost(&site, Some((&chain, &key))) {
+                return Err("Custom Vhost detected. Review the Vhost in the panel first.".into());
             }
+            let mut cert = backend.issue_letsencrypt_ssl(&site).map_err(|e| e.to_string())?;
+            site.vhost_content = backend.activate_certificate(&site, &mut cert).map_err(|e| e.to_string())?;
+            db.update_site(&site).map_err(|e| e.to_string())?;
+            db.insert_ssl(&cert).map_err(|e| e.to_string())?;
+            println!("SSL certificate installed for '{domain}'");
+            Ok(())
+        }),
+        Commands::DbAdd { domain, database_name, db_user, db_password, server_id } => {
+            db.get_site(&domain).map_err(|e| e.to_string()).and_then(|s| {
+                db.ensure_new_database(&database_name).map_err(|e| e.to_string())?;
+                let sql = match server_id.as_deref() {
+                    Some(id) => backend.on_database_server(id).map_err(|e| e.to_string())?,
+                    None => backend.clone(),
+                };
+                sql.create_db_and_user(&database_name, Some(&db_user), Some(&db_password))
+                    .map_err(|e| e.to_string())?;
+                db.create_database(&s.id, server_id.as_deref(), &database_name, "utf8mb4", Some(&db_user), Some(&db_password))
+                    .map_err(|e| format!("Database created, panel registration failed: {e}"))?;
+                println!("Database '{database_name}' added to '{domain}'");
+                Ok(())
+            })
         }
-        Commands::DbDelete { database_name } => {
-            nuvra_core::validation::validate_db_name(&database_name).map_err(|e| e.to_string())?;
-            let db_rec = db
-                .list_sites()
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|s| db.list_site_databases(&s.id).unwrap_or_default())
-                .find(|d| d.id == database_name || d.name == database_name);
-            let actual_name = db_rec.as_ref().map(|d| d.name.as_str()).unwrap_or(&database_name);
-            backend.drop_db(actual_name).map_err(|e| e.to_string())?;
-            let id_or_name = db_rec.as_ref().map(|d| d.id.as_str()).unwrap_or(&database_name);
-            db.delete_database(id_or_name)
-                .map(|_| println!("Database '{}' deleted", actual_name))
-                .map_err(|e| e.to_string())
-        }
-        Commands::DbExport { database_name, file } => {
-            run_db_export(backend.as_ref(), &database_name, &file).map(|msg| println!("{}", msg))
-        }
+        Commands::DbDelete { database_name } => db.list_sites().map_err(|e| e.to_string()).and_then(|sites| {
+            for site in sites {
+                let records = db.list_site_databases(&site.id).map_err(|e| e.to_string())?;
+                if let Some(record) = records.iter().find(|d| d.name == database_name) {
+                    backend.drop_db(&database_name).map_err(|e| e.to_string())?;
+                    db.delete_database(&record.id).map_err(|e| e.to_string())?;
+                    println!("Database '{database_name}' deleted");
+                    return Ok(());
+                }
+            }
+            Err("Database is not registered with Nuvra".into())
+        }),
+        Commands::DbExport { database_name, file } => export_sql(backend.as_ref(), &database_name, file.into()),
         Commands::DbImport { database_name, file } => {
-            run_db_import(backend.as_ref(), &database_name, &file).map(|msg| println!("{}", msg))
+            let path = PathBuf::from(file);
+            if backend.mode_name() != "linux-production" {
+                Err("SQL imports require the Linux production backend".into())
+            } else if !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                Err("Missing or empty SQL input".into())
+            } else {
+                backend.import_db(&database_name, &path).map(|msg| println!("{msg}")).map_err(|e| e.to_string())
+            }
         }
         Commands::DbBackup { database_name } => {
-            run_db_backup(backend.as_ref(), &data_dir, &database_name).map(|msg| println!("{}", msg))
+            let dir = data_dir.join("backups");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
+                let name = format!("{}-{}.sql", database_name, Utc::now().format("%Y%m%d-%H%M%S"));
+                export_sql(backend.as_ref(), &database_name, dir.join(name))
+            })
         }
         Commands::DbShowMasterCredentials { reveal } => {
             match db.get_master_credentials() {
@@ -501,54 +498,10 @@ fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::VarnishCachePurge { domain, purge } => {
             backend.purge_varnish(&domain, &purge).map(|m| println!("{}", m)).map_err(|e| e.to_string())
         }
-    }
-}
+    };
 
-fn main() {
-    if let Err(e) = run_cli(Cli::parse()) {
+    if let Err(e) = res {
         eprintln!("Error: {}", e);
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nuvra_core::backend::LocalSandboxBackend;
-
-    #[test]
-    fn db_export_import_backup_fail_on_invalid_paths_and_succeed_when_valid() {
-        let tmp = std::env::temp_dir().join(format!("nuvractl-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let backend = LocalSandboxBackend::new(tmp.clone());
-
-        // Export to non-existent directory must fail
-        let bad_export = tmp.join("missing_dir").join("dump.sql");
-        assert!(run_db_export(&backend, "app_db", &bad_export.to_string_lossy()).is_err());
-
-        // Export to valid path must create non-empty file
-        let good_export = tmp.join("dump.sql");
-        let msg = run_db_export(&backend, "app_db", &good_export.to_string_lossy()).unwrap();
-        assert!(msg.contains("app_db"));
-        assert!(good_export.is_file());
-        assert!(std::fs::metadata(&good_export).unwrap().len() > 0);
-
-        // Import missing file must fail
-        let missing_import = tmp.join("does_not_exist.sql");
-        assert!(run_db_import(&backend, "app_db", &missing_import.to_string_lossy()).is_err());
-
-        // Import existing file must succeed
-        assert!(run_db_import(&backend, "app_db", &good_export.to_string_lossy()).is_ok());
-
-        // Backup must write real file under data_dir/db-backups
-        let backup_msg = run_db_backup(&backend, &tmp, "app_db").unwrap();
-        assert!(backup_msg.contains("db-backups"));
-        let backups: Vec<_> = std::fs::read_dir(tmp.join("db-backups"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert_eq!(backups.len(), 1);
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

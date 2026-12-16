@@ -2,7 +2,12 @@ use crate::models::{PhpSettings, Site, SiteType, VarnishConfig, VhostTemplate};
 use tera::{Context, Tera};
 
 pub fn render_vhost(site: &Site, ssl_cert_path: Option<(&str, &str)>) -> String {
-    render_vhost_with_wp_multisite(site, ssl_cert_path, None)
+    let mode = if site.vhost_content.starts_with("# Nuvra multisite: subdomain") {
+        Some("subdomain")
+    } else if site.vhost_content.starts_with("# Nuvra multisite: subdirectory") {
+        Some("subdirectory")
+    } else { None };
+    render_vhost_with_wp_multisite(site, ssl_cert_path, mode)
 }
 
 pub fn render_vhost_with_wp_multisite(
@@ -49,7 +54,6 @@ pub fn render_vhost_with_wp_multisite(
     ctx.insert("app_port", &app_port);
     ctx.insert("proxy_url", &proxy_url);
     ctx.insert("http3", &site.http3_enabled);
-    ctx.insert("pagespeed", &site.pagespeed_enabled);
     ctx.insert("basic_auth", &site.security.basic_auth_enabled);
     ctx.insert("ip_blocklist", &site.security.ip_blocklist);
     ctx.insert("bot_blocklist", &site.security.bot_blocklist);
@@ -301,9 +305,6 @@ pub fn render_vhost_with_wp_multisite(
     return 403;
   }}
 {{% endif %}}
-{{% if pagespeed %}}
-  # PageSpeed module is not bundled in Ubuntu NGINX; use WordPress cache/minify + Gzip
-{{% endif %}}
 
 {security_locations}
 
@@ -318,31 +319,9 @@ pub fn render_vhost_with_wp_multisite(
     );
 
     let rendered = Tera::one_off(&template_str, &ctx, false).unwrap_or_else(|_| template_str);
-    preserve_custom_vhost_block(&site.vhost_content, rendered)
-}
-
-fn extract_custom_vhost_block(vhost: &str) -> Option<String> {
-    const START_MARK: &str = "# BEGIN NUVRA CUSTOM";
-    const END_MARK: &str = "# END NUVRA CUSTOM";
-    let start = vhost.find(START_MARK)?;
-    let rest = &vhost[start..];
-    let end_rel = rest.find(END_MARK)?;
-    let end = start + end_rel + END_MARK.len();
-    Some(vhost[start..end].trim().to_string())
-}
-
-fn preserve_custom_vhost_block(existing_vhost: &str, rendered: String) -> String {
-    let Some(custom_block) = extract_custom_vhost_block(existing_vhost) else {
-        return rendered;
-    };
-    if rendered.contains("# BEGIN NUVRA CUSTOM") {
-        return rendered;
-    }
-    if let Some(pos) = rendered.rfind('}') {
-        let (head, tail) = rendered.split_at(pos);
-        format!("{}\n  {}\n{}", head.trim_end(), custom_block, tail)
-    } else {
-        format!("{}\n{}\n", rendered, custom_block)
+    match wp_multisite {
+        Some(mode @ ("subdirectory" | "subdomain")) => format!("# Nuvra multisite: {mode}\n{rendered}"),
+        _ => rendered,
     }
 }
 
@@ -459,47 +438,52 @@ php_admin_value[realpath_cache_ttl] = 5
 }
 
 pub fn render_varnish_vcl(domain: &str, cfg: &VarnishConfig) -> String {
-    let clean = |s: &str| -> String {
-        s.chars()
-            .filter(|&c| c != '"' && c != '\n' && c != '\r' && c != '\0' && c != ';')
-            .collect::<String>()
-            .trim()
-            .to_string()
-    };
-    let excludes: Vec<String> = cfg.excludes.iter().map(|s| clean(s)).filter(|s| !s.is_empty()).collect();
-    let params: Vec<String> = cfg.excluded_params.iter().map(|s| clean(s)).filter(|s| !s.is_empty()).collect();
-    let ex_pat = if excludes.is_empty() { "/wp-admin".to_string() } else { excludes.join("|") };
-    let pr_pat = if params.is_empty() { "utm_source".to_string() } else { params.join("|") };
-    let clean_dom = clean(domain);
-    format!(
-        r#"# Varnish VCL for {domain}
-sub vcl_recv {{
-    if (req.http.host == "{domain}" || req.http.host == "www.{domain}") {{
-        if (req.url ~ "^({excludes})") {{
-            return (pass);
-        }}
-        set req.url = regsuball(req.url, "([?&])({params})=[^&]*", "\1");
-    }}
+    let excludes = cfg.excludes.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
+    let params = cfg.excluded_params.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
+    let mut rules = format!("# Nuvra site {domain}\nsub vcl_recv {{\n    if (req.http.host == \"{domain}\") {{\n");
+    if !excludes.is_empty() {
+        rules.push_str(&format!("        if (req.url ~ \"^({excludes})\") {{ return (pass); }}\n"));
+    }
+    if !params.is_empty() {
+        rules.push_str(&format!(r#"        set req.url = regsuball(req.url, "([?&])({params})=[^&]*", "\1");
+"#));
+    }
+    rules.push_str(&format!(r#"    }}
 }}
 sub vcl_backend_response {{
-    if (bereq.http.host == "{domain}" || bereq.http.host == "www.{domain}") {{
+    if (bereq.http.host == "{domain}" && beresp.ttl > 0s) {{
         set beresp.ttl = {ttl}s;
     }}
 }}
-"#,
-        domain = clean_dom,
-        excludes = ex_pat,
-        params = pr_pat,
-        ttl = cfg.cache_lifetime,
-    )
+"#, ttl = cfg.cache_lifetime));
+    rules
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::{SiteSecurity, VarnishConfig};
 
-    fn sample_site(site_type: SiteType, vhost_template: VhostTemplate) -> Site {
+    #[test]
+    fn varnish_rules_are_scoped_and_allow_empty_exclusions() {
+        let cfg = VarnishConfig { excludes: vec![], excluded_params: vec![], ..Default::default() };
+        let vcl = render_varnish_vcl("example.org", &cfg);
+        assert!(vcl.contains("req.http.host == \"example.org\""));
+        assert!(vcl.contains("bereq.http.host == \"example.org\""));
+        assert!(!vcl.contains("regsuball"));
+        assert!(!vcl.contains("return (pass)"));
+    }
+
+    #[test]
+    fn multisite_survives_template_regeneration() {
+        let mut site = sample_site(SiteType::WordPress, VhostTemplate::WordPress);
+        for mode in ["subdirectory", "subdomain"] {
+            site.vhost_content = render_vhost_with_wp_multisite(&site, None, Some(mode));
+            assert_eq!(render_vhost(&site, None), site.vhost_content);
+        }
+    }
+
+    pub(crate) fn sample_site(site_type: SiteType, vhost_template: VhostTemplate) -> Site {
         Site {
             id: "1".into(),
             domain: "example.com".into(),
@@ -534,17 +518,6 @@ mod tests {
         let magento = render_vhost(&sample_site(SiteType::Php, VhostTemplate::Magento), None);
         assert_eq!(magento.matches("\n  root ").count(), 1);
         assert!(magento.contains("root /home/exuser/htdocs/pub;"));
-    }
-
-    #[test]
-    fn test_custom_vhost_block_is_preserved_across_rerender() {
-        let mut site = sample_site(SiteType::WordPress, VhostTemplate::WordPress);
-        site.vhost_content = "server {\n  # BEGIN NUVRA CUSTOM\n  add_header X-Custom-Rule \"kept\";\n  # END NUVRA CUSTOM\n}".to_string();
-        let rerendered = render_vhost(&site, None);
-        assert!(rerendered.contains("# BEGIN NUVRA CUSTOM"));
-        assert!(rerendered.contains("add_header X-Custom-Rule \"kept\";"));
-        assert!(rerendered.contains("# END NUVRA CUSTOM"));
-        assert!(!rerendered.contains("pagespeed on;"));
     }
 
     #[test]

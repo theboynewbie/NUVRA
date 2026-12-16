@@ -644,44 +644,37 @@ pub struct BackupSnapshotInfo {
     pub modified_at: String,
 }
 
-fn default_manifest_version() -> u32 {
-    1
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupAccount {
+    pub username: String,
+    pub privilege: DbPrivilege,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BackupDatabaseDumpEntry {
+pub struct BackupDump {
+    #[serde(default)]
+    pub accounts: Vec<BackupAccount>,
+    /// Local snapshots are portable. Remote snapshots retain their registered target.
+    #[serde(default)]
+    pub remote_server: Option<String>,
     pub name: String,
-    #[serde(default)]
-    pub users: Vec<String>,
-    pub dump_path: String,
-    #[serde(default)]
-    pub size_bytes: u64,
-    #[serde(default)]
     pub sha256: String,
-    #[serde(default)]
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSiteManifestEntry {
+    #[serde(default)]
+    pub dumps: Vec<BackupDump>,
     pub site: Site,
     pub db_name: Option<String>,
     pub db_user: Option<String>,
     pub db_pass: Option<String>,
     pub has_db_dump: bool,
     pub has_files: bool,
-    #[serde(default)]
-    pub databases: Vec<BackupDatabaseDumpEntry>,
-    #[serde(default)]
-    pub files_status: String,
-    #[serde(default)]
-    pub files_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
-    #[serde(default = "default_manifest_version")]
-    pub manifest_version: u32,
     pub created_at: String,
     pub nuvra_version: String,
     pub sites: Vec<BackupSiteManifestEntry>,
@@ -696,18 +689,6 @@ pub struct BackupRun {
     pub message: String,
     pub started_at: String,
     pub finished_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingBackupJob {
-    pub job_id: String,
-    pub site_id: String,
-    pub domain: String,
-    pub remote_ids: Vec<String>,
-    pub include_databases: bool,
-    pub retention_count: u32,
-    pub folder: Option<String>,
-    pub queued_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

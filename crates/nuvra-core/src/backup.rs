@@ -1,11 +1,10 @@
 use crate::backend::{BackendError, BackendResult, SystemBackend};
 use crate::models::{
-    BackupConfig, BackupDatabaseDumpEntry, BackupManifest, BackupRemote, BackupRemoteStatus,
-    BackupSiteManifestEntry, BackupSnapshotInfo, Database, Site, SiteType,
+    BackupConfig, BackupDump, BackupManifest, BackupRemote, BackupRemoteStatus, BackupSiteManifestEntry,
+    BackupSnapshotInfo, Database, Site, SiteType,
 };
-use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -681,259 +680,78 @@ fn prune_old_site_backups(
     deleted
 }
 
-fn sha256_bytes_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+fn digest(path: &Path) -> BackendResult<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    if std::io::copy(&mut fs::File::open(path)?, &mut hash)? == 0 {
+        return Err(BackendError::Archive(format!("Empty dump: {}", path.display())));
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{:08x}", word));
-    }
-    out
+    Ok(format!("{:x}", hash.finalize()))
 }
 
-fn sha256_file_hex(path: &Path) -> BackendResult<String> {
-    let data = fs::read(path)?;
-    Ok(sha256_bytes_hex(&data))
+fn dump_path(dir: &Path, index: usize) -> PathBuf {
+    if index == 0 { dir.join("database.sql") } else { dir.join(format!("database-{index}.sql")) }
 }
 
-fn collect_site_databases(site: &Site, db_records: &[Database]) -> Vec<(String, Vec<String>)> {
-    let mut list: Vec<(String, Vec<String>)> = db_records
-        .iter()
-        .filter(|d| d.site_id == site.id)
-        .map(|d| {
-            let users: Vec<String> = d.users.iter().map(|u| u.username.clone()).collect();
-            (d.name.clone(), users)
-        })
-        .collect();
-
-    if list.is_empty() && site.site_type == SiteType::WordPress {
-        let wp_db = format!("wp_{}", site.site_user.replace('-', "_"));
-        let wp_user = site.site_user.replace('-', "_");
-        list.push((wp_db, vec![wp_user]));
+fn prepare_site(backend: &dyn SystemBackend, site: &Site, dir: &Path, records: &[Database], include_db: bool)
+    -> BackendResult<BackupSiteManifestEntry>
+{
+    let mut entry = prepare_with_dump(site, dir, records, include_db, |name, path| backend.dump_database(name, path))?;
+    for dump in &mut entry.dumps {
+        if backend.remote_db_address(&dump.name)?.is_some() {
+            let record = records.iter().find(|r| r.site_id == site.id && r.name == dump.name)
+                .ok_or_else(|| BackendError::Archive("Unregistered external DB".into()))?;
+            dump.remote_server = Some(record.db_server_id.clone());
+        }
     }
-    list
+    Ok(entry)
 }
 
-fn dump_site_databases(
-    site: &Site,
-    site_dir: &Path,
-    db_records: &[Database],
-    include_databases: bool,
-    on_db: &dyn Fn(&str),
-) -> BackendResult<(Option<String>, Option<String>, bool, Vec<BackupDatabaseDumpEntry>)> {
-    let dbs = collect_site_databases(site, db_records);
-    let first_db = dbs.first().map(|(n, _)| n.clone());
-    let first_user = dbs
-        .first()
-        .and_then(|(_, u)| u.first().cloned())
-        .or_else(|| Some(site.site_user.replace('-', "_")));
-
-    if !include_databases {
-        let entries = dbs
-            .into_iter()
-            .map(|(name, users)| BackupDatabaseDumpEntry {
-                dump_path: format!("databases/{}.sql", name),
-                name,
-                users,
-                size_bytes: 0,
-                sha256: String::new(),
-                status: "excluded".to_string(),
-            })
-            .collect();
-        return Ok((first_db, first_user, false, entries));
+fn prepare_with_dump(
+    site: &Site, dir: &Path, records: &[Database], include_db: bool,
+    mut dump: impl FnMut(&str, &Path) -> BackendResult<()>,
+) -> BackendResult<BackupSiteManifestEntry> {
+    if !Path::new(&site.root_dir).is_dir() {
+        return Err(BackendError::Archive(format!("Missing website directory for {}", site.domain)));
     }
-
-    if dbs.is_empty() {
-        return Ok((None, first_user, false, Vec::new()));
+    let mut names: Vec<_> = records.iter().filter(|db| db.site_id == site.id)
+        .map(|db| db.name.clone()).collect();
+    if names.is_empty() && site.site_type == SiteType::WordPress {
+        names.push(format!("wp_{}", site.site_user.replace('-', "_")));
     }
-
-    let db_dir = site_dir.join("databases");
-    fs::create_dir_all(&db_dir)?;
-    let mut entries = Vec::with_capacity(dbs.len());
-    let mut any_dumped = false;
-
-    for (idx, (db_name, users)) in dbs.into_iter().enumerate() {
-        crate::validation::validate_db_name(&db_name)?;
-        on_db(&db_name);
-        let rel_dump = format!("databases/{}.sql", db_name);
-        let dump_path = site_dir.join(&rel_dump);
-        let dump_file = fs::File::create(&dump_path)?;
-        let out = Command::new("mysqldump")
-            .args([
-                "-u",
-                "root",
-                "--single-transaction",
-                "--routines",
-                "--triggers",
-                &db_name,
-            ])
-            .stdout(Stdio::from(dump_file))
-            .stderr(Stdio::piped())
-            .output()?;
-
-        let size_bytes = fs::metadata(&dump_path).map(|m| m.len()).unwrap_or(0);
-        if !out.status.success() || size_bytes == 0 {
-            let _ = fs::remove_file(&dump_path);
-            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(BackendError::CommandFailed(format!(
-                "mysqldump failed for '{}' (site '{}'): {}",
-                db_name,
-                site.domain,
-                if err_txt.is_empty() { "empty dump output".to_string() } else { err_txt }
-            )));
+    let mut dumps = Vec::new();
+    if include_db {
+        for (index, name) in names.into_iter().enumerate() {
+            crate::validation::validate_db_name(&name)?;
+            let path = dump_path(dir, index);
+            dump(&name, &path)?;
+            let accounts = records.iter().find(|r| r.site_id == site.id && r.name == name)
+                .map(|r| r.users.iter().map(|u| crate::models::BackupAccount {
+                    username: u.username.clone(), privilege: u.privilege.clone(),
+                }).collect()).unwrap_or_default();
+            dumps.push(BackupDump { name, sha256: digest(&path)?, accounts, remote_server: None });
         }
-
-        let sha256 = sha256_file_hex(&dump_path)?;
-        if idx == 0 {
-            // Keep legacy database.sql path populated for v1 tools/inspectors
-            let _ = fs::copy(&dump_path, site_dir.join("database.sql"));
-        }
-        any_dumped = true;
-        entries.push(BackupDatabaseDumpEntry {
-            name: db_name,
-            users,
-            dump_path: rel_dump,
-            size_bytes,
-            sha256,
-            status: "dumped".to_string(),
-        });
     }
-
-    Ok((first_db, first_user, any_dumped, entries))
+    Ok(BackupSiteManifestEntry {
+        site: site.clone(),
+        db_name: dumps.first().map(|d| d.name.clone()),
+        db_user: None, db_pass: None,
+        has_db_dump: !dumps.is_empty(), has_files: true, dumps,
+    })
 }
 
-fn verify_archive_matches_manifest(archive_path: &Path, manifest: &BackupManifest) -> BackendResult<()> {
-    let f = fs::File::open(archive_path)?;
-    let gz = flate2::read::GzDecoder::new(BufReader::with_capacity(256 * 1024, f));
-    let mut tar = tar::Archive::new(gz);
-    let mut archived_entries: HashMap<String, u64> = HashMap::new();
-    for entry_res in tar.entries()? {
-        let entry = entry_res?;
-        let path_str = entry
-            .path()?
-            .to_string_lossy()
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_string();
-        archived_entries.insert(path_str, entry.size());
-    }
-
-    if !archived_entries.contains_key("manifest.json") {
-        return Err(BackendError::CommandFailed(
-            "Archive integrity check failed: missing manifest.json".into(),
-        ));
-    }
-    for site_entry in &manifest.sites {
-        for db in &site_entry.databases {
-            if db.status == "dumped" {
-                let expected_path = format!("sites/{}/{}", site_entry.site.domain, db.dump_path);
-                let got_size = archived_entries.get(&expected_path).copied();
-                if got_size != Some(db.size_bytes) || db.size_bytes == 0 {
-                    return Err(BackendError::CommandFailed(format!(
-                        "Archive integrity check failed for DB '{}' ({}): expected {} bytes, got {:?}",
-                        db.name, expected_path, db.size_bytes, got_size
-                    )));
-                }
-            }
-        }
-        if site_entry.has_files && site_entry.files_status == "included" {
-            let prefix = format!("sites/{}/files", site_entry.site.domain);
-            let has_any_file = archived_entries
-                .keys()
-                .any(|k| k == &prefix || k.starts_with(&format!("{}/", prefix)));
-            if !has_any_file {
-                return Err(BackendError::CommandFailed(format!(
-                    "Archive integrity check failed: missing web files under {}",
-                    prefix
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_remote_uploaded_file(
-    rclone_bin: &str,
-    conf_path: &Path,
-    dst_spec: &str,
-    expected_size: u64,
-) -> BackendResult<()> {
-    if expected_size == 0 {
-        return Err(BackendError::CommandFailed(
-            "Refusing to verify empty backup archive".into(),
-        ));
-    }
-    let json_out = run_rclone(rclone_bin, conf_path, &["lsjson", dst_spec])?;
-    let items: Vec<serde_json::Value> = serde_json::from_str(&json_out).map_err(|e| {
-        BackendError::CommandFailed(format!("Failed to verify remote upload '{}': {}", dst_spec, e))
-    })?;
-    let remote_size = items.first().and_then(|v| v["Size"].as_u64());
-    if remote_size != Some(expected_size) {
-        return Err(BackendError::CommandFailed(format!(
-            "Remote verification failed for '{}': expected {} bytes, found {:?}",
-            dst_spec, expected_size, remote_size
-        )));
+fn verify_upload(bin: &str, conf: &Path, dst: &str, size: u64) -> BackendResult<()> {
+    let output = run_rclone(bin, conf, &["lsjson", dst, "--stat"])?;
+    let info: serde_json::Value = serde_json::from_str(&output)
+        .map_err(|e| BackendError::Archive(e.to_string()))?;
+    if size == 0 || info["Size"].as_u64() != Some(size) {
+        return Err(BackendError::Archive("Remote archive size mismatch, retention skipped".into()));
     }
     Ok(())
 }
 
 pub fn run_site_backup_with_progress(
+    backend: &dyn SystemBackend,
     config: &BackupConfig,
     site: &Site,
     db_records: &[Database],
@@ -984,48 +802,17 @@ pub fn run_site_backup_with_progress(
     let _archive_guard = TempFileGuard(archive_path.clone());
 
     let htdocs = Path::new(&site.root_dir);
-    let has_files = htdocs.exists();
-    let (db_name, db_user, has_db_dump, db_entries) = dump_site_databases(
-        site,
-        &site_dir,
-        db_records,
-        include_databases,
-        &|name| {
-            report(18, &format!("[{}] Dumping database '{}'...", site.domain, name));
-        },
-    )?;
-
-    let files_status = if has_files { "included" } else { "missing" }.to_string();
-    let files_count = if has_files {
-        walkdir::WalkDir::new(htdocs)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .count() as u64
-    } else {
-        0
-    };
-
-    let entry = BackupSiteManifestEntry {
-        site: site.clone(),
-        db_name,
-        db_user,
-        db_pass: None,
-        has_db_dump,
-        has_files,
-        databases: db_entries,
-        files_status,
-        files_count,
-    };
+    report(18, "Preparing database dumps...");
+    let entry = prepare_site(backend, site, &site_dir, db_records, include_databases)?;
+    let has_files = entry.has_files;
     let manifest = BackupManifest {
-        manifest_version: 2,
         created_at: chrono::Utc::now().to_rfc3339(),
         nuvra_version: env!("CARGO_PKG_VERSION").to_string(),
         sites: vec![entry],
     };
     fs::write(
         staging.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        serde_json::to_string_pretty(&manifest).map_err(|e| BackendError::Archive(e.to_string()))?,
     )?;
 
     report(32, &format!("[{}] Archiving web files...", site.domain));
@@ -1055,13 +842,8 @@ pub fn run_site_backup_with_progress(
         tar_args.push("-C".into());
         tar_args.push(htdocs.to_string_lossy().to_string());
         tar_args.push(".".into());
-        let files_tar_out = Command::new("tar").args(&tar_args).output()?;
-        if !files_tar_out.status.success() {
-            return Err(BackendError::CommandFailed(format!(
-                "Failed to archive web files for '{}': {}",
-                site.domain,
-                String::from_utf8_lossy(&files_tar_out.stderr).trim()
-            )));
+        if !Command::new("tar").args(&tar_args).status()?.success() {
+            return Err(BackendError::Archive("Failed to append website files".into()));
         }
     }
 
@@ -1073,9 +855,10 @@ pub fn run_site_backup_with_progress(
     if !gzip_status.success() {
         return Err(BackendError::CommandFailed("Failed to compress site backup archive".into()));
     }
-    report(66, &format!("[{}] Verifying archive integrity...", site.domain));
-    verify_archive_matches_manifest(&archive_path, &manifest)?;
-    let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+    let size_bytes = fs::metadata(&archive_path)?.len();
+    if !Command::new("tar").arg("-tzf").arg(&archive_path).stdout(Stdio::null()).status()?.success() {
+        return Err(BackendError::Archive("Archive integrity check failed".into()));
+    }
     let archive_str = archive_path.to_string_lossy().to_string();
 
     let keep_count = retention_count as usize;
@@ -1121,7 +904,7 @@ pub fn run_site_backup_with_progress(
                 );
             },
         )?;
-        verify_remote_uploaded_file(&rclone_bin, &conf.0, &dst, size_bytes)?;
+        verify_upload(&rclone_bin, &conf.0, &dst, size_bytes)?;
         let pruned = prune_old_site_backups(
             &rclone_bin,
             &conf.0,
@@ -1151,14 +934,16 @@ pub fn run_site_backup_with_progress(
 }
 
 pub fn run_full_backup(
+    backend: &dyn SystemBackend,
     config: &BackupConfig,
     sites: &[Site],
     db_records: &[Database],
 ) -> BackendResult<(u64, String)> {
-    run_full_backup_with_progress(config, sites, db_records, None)
+    run_full_backup_with_progress(backend, config, sites, db_records, None)
 }
 
 pub fn run_full_backup_with_progress(
+    backend: &dyn SystemBackend,
     config: &BackupConfig,
     sites: &[Site],
     db_records: &[Database],
@@ -1195,52 +980,17 @@ pub fn run_full_backup_with_progress(
         let site_dir = staging.join("sites").join(&site.domain);
         fs::create_dir_all(&site_dir)?;
 
-        let htdocs = Path::new(&site.root_dir);
-        let has_files = htdocs.exists();
-
-        let (db_name, db_user, has_db_dump, db_entries) = dump_site_databases(
-            site,
-            &site_dir,
-            db_records,
-            config.include_databases,
-            &|name| {
-                report(18, &format!("[{}] Dumping database '{}'...", site.domain, name));
-            },
-        )?;
-
-        let files_status = if has_files { "included" } else { "missing" }.to_string();
-        let files_count = if has_files {
-            walkdir::WalkDir::new(htdocs)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-                .count() as u64
-        } else {
-            0
-        };
-
-        manifest_sites.push(BackupSiteManifestEntry {
-            site: site.clone(),
-            db_name,
-            db_user,
-            db_pass: None,
-            has_db_dump,
-            has_files,
-            databases: db_entries,
-            files_status,
-            files_count,
-        });
+        manifest_sites.push(prepare_site(backend, site, &site_dir, db_records, config.include_databases)?);
     }
 
     let manifest = BackupManifest {
-        manifest_version: 2,
         created_at: chrono::Utc::now().to_rfc3339(),
         nuvra_version: env!("CARGO_PKG_VERSION").to_string(),
         sites: manifest_sites.clone(),
     };
     fs::write(
         staging.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        serde_json::to_string_pretty(&manifest).map_err(|e| BackendError::Archive(e.to_string()))?,
     )?;
 
     // Pack manifest & SQL dumps first, then append each site's webroot directly (avoids 2x staging copies on disk)
@@ -1283,13 +1033,8 @@ pub fn run_full_backup_with_progress(
         tar_args.push("-C".into());
         tar_args.push(htdocs.to_string_lossy().to_string());
         tar_args.push(".".into());
-        let tar_out = Command::new("tar").args(&tar_args).output()?;
-        if !tar_out.status.success() {
-            return Err(BackendError::CommandFailed(format!(
-                "Failed to archive web files for '{}': {}",
-                entry.site.domain,
-                String::from_utf8_lossy(&tar_out.stderr).trim()
-            )));
+        if !Command::new("tar").args(&tar_args).status()?.success() {
+            return Err(BackendError::Archive("Failed to append website files".into()));
         }
     }
 
@@ -1303,9 +1048,10 @@ pub fn run_full_backup_with_progress(
             "Failed to compress backup archive".into(),
         ));
     }
-    report(68, "Verifying backup archive integrity...");
-    verify_archive_matches_manifest(&archive_path, &manifest)?;
-    let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+    let size_bytes = fs::metadata(&archive_path)?.len();
+    if !Command::new("tar").arg("-tzf").arg(&archive_path).stdout(Stdio::null()).status()?.success() {
+        return Err(BackendError::Archive("Archive integrity check failed".into()));
+    }
     let archive_str = archive_path.to_string_lossy().to_string();
 
     let mut uploaded_targets = Vec::new();
@@ -1317,7 +1063,7 @@ pub fn run_full_backup_with_progress(
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec("ftp_remote", &config.ftp_path, Some(&archive_name));
         run_rclone(&rclone_bin, &conf.0, &["copyto", &archive_str, &dst])?;
-        verify_remote_uploaded_file(&rclone_bin, &conf.0, &dst, size_bytes)?;
+        verify_upload(&rclone_bin, &conf.0, &dst, size_bytes)?;
         if config.retention_days > 0 {
             let _ = run_rclone(
                 &rclone_bin,
@@ -1334,7 +1080,7 @@ pub fn run_full_backup_with_progress(
         let _ = run_rclone(&rclone_bin, &conf.0, &["mkdir", &dir_spec]);
         let dst = remote_spec("gdrive_remote", &config.gdrive_path, Some(&archive_name));
         run_rclone(&rclone_bin, &conf.0, &["copyto", &archive_str, &dst])?;
-        verify_remote_uploaded_file(&rclone_bin, &conf.0, &dst, size_bytes)?;
+        verify_upload(&rclone_bin, &conf.0, &dst, size_bytes)?;
         if config.retention_days > 0 {
             let _ = run_rclone(
                 &rclone_bin,
@@ -1360,75 +1106,53 @@ pub fn list_backup_snapshots(config: &BackupConfig) -> BackendResult<Vec<BackupS
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
     let mut results = Vec::new();
-    let mut errors = Vec::new();
-    let mut enabled_count = 0usize;
 
     for remote in effective_remotes(config) {
         if !remote.enabled {
             continue;
         }
-        enabled_count += 1;
         let sec = rclone_section_name(&remote.id);
         let spec = remote_spec(&sec, &remote.base_path, None);
-        match run_rclone(
+        let json_out = run_rclone(
             &rclone_bin,
             &conf.0,
             &["lsjson", &spec, "-R", "--files-only", "--include", "*.tar.gz"],
-        ) {
-            Ok(json_out) => match serde_json::from_str::<Vec<serde_json::Value>>(&json_out) {
-                Ok(items) => {
-                    for item in items {
-                        let name = item["Name"].as_str().unwrap_or("").to_string();
-                        let rel_path = item["Path"].as_str().unwrap_or(&name).to_string();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        // Extract site domain from "BACKUP WEB/<domain>/...", legacy "BACKUP WEB (<domain>)/...", or "<domain>-YYYY-..."
-                        let site_domain = if let Some(start) = rel_path.find("BACKUP WEB/") {
-                            let rest = &rel_path[start + 11..];
-                            rest.split('/').next().unwrap_or("").to_string()
-                        } else if let Some(start) = rel_path.find("BACKUP WEB (") {
-                            let rest = &rel_path[start + 12..];
-                            rest.split(')').next().unwrap_or("").to_string()
-                        } else if let Some((prefix, _)) = name.split_once("-20") {
-                            if prefix == "nuvra-backup" {
-                                "Full Server".to_string()
-                            } else {
-                                prefix.to_string()
-                            }
-                        } else {
-                            String::new()
-                        };
-                        results.push(BackupSnapshotInfo {
-                            name,
-                            source: remote.id.clone(),
-                            remote_name: remote.name.clone(),
-                            remote_kind: remote.kind.clone(),
-                            site_domain,
-                            rel_path,
-                            size_bytes: item["Size"].as_u64().unwrap_or(0),
-                            modified_at: item["ModTime"].as_str().unwrap_or("").to_string(),
-                        });
-                    }
-                }
-                Err(e) => {
-                    errors.push(format!("{}: invalid snapshot list JSON ({})", remote.name, e));
-                }
-            },
-            Err(e) => {
-                errors.push(format!("{}: {}", remote.name, e));
+        )?;
+        let items: Vec<serde_json::Value> = serde_json::from_str(&json_out)
+            .map_err(|e| BackendError::Archive(format!("Invalid listing from {}: {e}", remote.name)))?;
+        for item in items {
+            let name = item["Name"].as_str().unwrap_or("").to_string();
+            let rel_path = item["Path"].as_str().unwrap_or(&name).to_string();
+            if name.is_empty() {
+                continue;
             }
+            // Extract site domain from "BACKUP WEB/<domain>/...", legacy "BACKUP WEB (<domain>)/...", or "<domain>-YYYY-..."
+            let site_domain = if let Some(start) = rel_path.find("BACKUP WEB/") {
+                let rest = &rel_path[start + 11..];
+                rest.split('/').next().unwrap_or("").to_string()
+            } else if let Some(start) = rel_path.find("BACKUP WEB (") {
+                let rest = &rel_path[start + 12..];
+                rest.split(')').next().unwrap_or("").to_string()
+            } else if let Some((prefix, _)) = name.split_once("-20") {
+                if prefix == "nuvra-backup" {
+                    "Full Server".to_string()
+                } else {
+                    prefix.to_string()
+                }
+            } else {
+                String::new()
+            };
+            results.push(BackupSnapshotInfo {
+                name,
+                source: remote.id.clone(),
+                remote_name: remote.name.clone(),
+                remote_kind: remote.kind.clone(),
+                site_domain,
+                rel_path,
+                size_bytes: item["Size"].as_u64().unwrap_or(0),
+                modified_at: item["ModTime"].as_str().unwrap_or("").to_string(),
+            });
         }
-    }
-
-    if enabled_count > 0 && results.is_empty() && !errors.is_empty() {
-        return Err(BackendError::CommandFailed(format!(
-            "Failed to list backup snapshots: {}",
-            errors.join(" | ")
-        )));
-    }
-    if !errors.is_empty() {
-        eprintln!("Warning: partial snapshot listing errors: {}", errors.join(" | "));
     }
 
     results.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
@@ -1483,12 +1207,25 @@ pub fn inspect_backup_snapshot(
         .map_err(|e| BackendError::CommandFailed(format!("Invalid manifest.json: {}", e)))
 }
 
+fn check_dumps(dir: &Path, dumps: &[BackupDump]) -> BackendResult<()> {
+    for (i, db) in dumps.iter().enumerate() {
+        crate::validation::validate_db_name(&db.name)?;
+        let actual = digest(&dump_path(dir, i))?;
+        if actual != db.sha256 {
+            return Err(BackendError::Archive(format!("Invalid dump for {}", db.name)));
+        }
+    }
+    Ok(())
+}
+
 pub fn restore_backup_snapshot(
     backend: &dyn SystemBackend,
     config: &BackupConfig,
     source: &str,
     snapshot_name: &str,
     target_domains: Option<&[String]>,
+    existing: &[Site],
+    databases: &[Database],
 ) -> BackendResult<Vec<BackupSiteManifestEntry>> {
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
@@ -1526,295 +1263,204 @@ pub fn restore_backup_snapshot(
     let manifest: BackupManifest = serde_json::from_str(&manifest_raw)
         .map_err(|e| BackendError::CommandFailed(format!("Invalid manifest.json: {}", e)))?;
 
-    let mut selected_entries: Vec<BackupSiteManifestEntry> = manifest
-        .sites
-        .into_iter()
-        .filter(|entry| match target_domains {
-            Some(filters) if !filters.is_empty() => filters
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(&entry.site.domain)),
-            _ => true,
-        })
-        .collect();
-
-    if selected_entries.is_empty() {
-        return Err(BackendError::CommandFailed(
-            "No matching websites found in backup manifest".into(),
-        ));
+    let mut selected = manifest.sites;
+    if let Some(filters) = target_domains.filter(|list| !list.is_empty()) {
+        if filters.iter().any(|domain| !selected.iter().any(|e| e.site.domain.eq_ignore_ascii_case(domain))) {
+            return Err(BackendError::Archive("Requested site missing from snapshot".into()));
+        }
+        selected.retain(|e| filters.iter().any(|d| e.site.domain.eq_ignore_ascii_case(d)));
     }
-
-    // Pre-flight validation before modifying any site or database
-    let mut validated_dumps: Vec<Vec<(String, Vec<String>, PathBuf)>> = Vec::with_capacity(selected_entries.len());
-    for entry in &mut selected_entries {
+    if selected.is_empty() {
+        return Err(BackendError::Archive("No sites to restore".into()));
+    }
+    // Validate the entire selection before touching any live site.
+    let mut seen_users = std::collections::HashSet::new();
+    let mut seen_dbs = std::collections::HashSet::new();
+    for entry in &mut selected {
+        if let Some(current) = existing.iter().find(|s| s.domain.eq_ignore_ascii_case(&entry.site.domain)) {
+            // A data restore must not replace the live vhost or runtime settings.
+            entry.site = current.clone();
+        } else if existing.iter().any(|s| s.site_user == entry.site.site_user || s.id == entry.site.id) {
+            return Err(BackendError::Archive(format!("Site identity conflict for {}", entry.site.domain)));
+        }
+        if !seen_users.insert(entry.site.site_user.clone()) {
+            return Err(BackendError::Archive("Multiple sites share a destination".into()));
+        }
         crate::validation::validate_domain(&entry.site.domain)?;
         crate::validation::validate_username(&entry.site.site_user)?;
-        entry.site.root_dir = backend
-            .site_root(&entry.site.site_user, &entry.site.domain)
-            .to_string_lossy()
-            .to_string();
-
-        let site_dir = crate::validation::safe_join_path(&extract_dir.join("sites"), &entry.site.domain)?;
-        if entry.has_files && entry.files_status == "included" {
-            let files_dir = site_dir.join("files");
-            let files_tar = site_dir.join("files.tar.gz");
-            if !files_dir.exists() && !files_tar.exists() {
-                return Err(BackendError::CommandFailed(format!(
-                    "Snapshot missing promised web files for '{}'",
-                    entry.site.domain
-                )));
+        let dir = crate::validation::safe_join_path(&extract_dir.join("sites"), &entry.site.domain)?;
+        if entry.has_files && !dir.join("files").is_dir() && !dir.join("files.tar.gz").is_file() {
+            return Err(BackendError::Archive(format!("Missing files for {}", entry.site.domain)));
+        }
+        if !entry.has_db_dump && !entry.dumps.is_empty() {
+            return Err(BackendError::Archive("Inconsistent database manifest".into()));
+        }
+        if !entry.has_files && !entry.has_db_dump {
+            return Err(BackendError::Archive(format!("Empty snapshot for {}", entry.site.domain)));
+        }
+        if entry.has_db_dump && entry.dumps.is_empty() {
+            let name = entry.db_name.clone().ok_or_else(|| BackendError::Archive("Missing legacy DB name".into()))?;
+            entry.dumps.push(BackupDump { name, sha256: digest(&dump_path(&dir, 0))?, accounts: vec![], remote_server: None });
+        }
+        for dump in &entry.dumps {
+            for account in &dump.accounts {
+                crate::validation::validate_db_name(&account.username)?;
+            }
+            let current = databases.iter().find(|d| d.name == dump.name);
+            if let Some(id) = &dump.remote_server {
+                if current.is_some_and(|d| d.db_server_id != *id)
+                    || backend.on_database_server(id)?.remote_db_address(&dump.name)?.is_none() {
+                    return Err(BackendError::Archive(format!("External destination mismatch for {}", dump.name)));
+                }
+            } else if backend.remote_db_address(&dump.name)?.is_some() {
+                return Err(BackendError::Archive(format!("Expected local DB for {}", dump.name)));
+            }
+            if !seen_dbs.insert(dump.name.clone()) || databases.iter().any(|db|
+                db.name == dump.name && db.site_id != entry.site.id) {
+                return Err(BackendError::Archive(format!("Database conflict for {}", dump.name)));
             }
         }
-
-        let mut site_dumps = Vec::new();
-        if !entry.databases.is_empty() {
-            for db in &entry.databases {
-                if db.status != "dumped" {
-                    continue;
-                }
-                crate::validation::validate_db_name(&db.name)?;
-                for u in &db.users {
-                    if !u.is_empty() {
-                        crate::validation::validate_db_name(u)?;
-                    }
-                }
-                let sql_path = crate::validation::safe_join_path(&site_dir, &db.dump_path)?;
-                let meta = fs::metadata(&sql_path).map_err(|_| {
-                    BackendError::CommandFailed(format!(
-                        "Snapshot missing promised SQL dump '{}' for '{}'",
-                        db.dump_path, db.name
-                    ))
-                })?;
-                if meta.len() == 0 {
-                    return Err(BackendError::CommandFailed(format!(
-                        "Snapshot SQL dump '{}' is empty",
-                        db.name
-                    )));
-                }
-                if !db.sha256.is_empty() {
-                    let got = sha256_file_hex(&sql_path)?;
-                    if got != db.sha256 {
-                        return Err(BackendError::CommandFailed(format!(
-                            "SQL checksum mismatch for '{}': expected {}, got {}",
-                            db.name, db.sha256, got
-                        )));
-                    }
-                }
-                site_dumps.push((db.name.clone(), db.users.clone(), sql_path));
-            }
-        } else if entry.has_db_dump {
-            let sql_path = site_dir.join("database.sql");
-            let db_name = entry.db_name.clone().ok_or_else(|| {
-                BackendError::CommandFailed(format!(
-                    "Snapshot promises DB dump for '{}' without db_name",
-                    entry.site.domain
-                ))
-            })?;
-            crate::validation::validate_db_name(&db_name)?;
-            if let Some(ref u) = entry.db_user {
-                if !u.is_empty() {
-                    crate::validation::validate_db_name(u)?;
-                }
-            }
-            if !sql_path.is_file() || fs::metadata(&sql_path).map(|m| m.len() == 0).unwrap_or(true) {
-                return Err(BackendError::CommandFailed(format!(
-                    "Snapshot missing promised database.sql for '{}'",
-                    db_name
-                )));
-            }
-            let users = entry.db_user.clone().into_iter().filter(|u| !u.is_empty()).collect();
-            site_dumps.push((db_name, users, sql_path));
-        }
-        validated_dumps.push(site_dumps);
+        check_dumps(&dir, &entry.dumps)?;
     }
-
-    let mut restored = Vec::new();
-    for (mut entry, site_dumps) in selected_entries.into_iter().zip(validated_dumps.into_iter()) {
-        backend.init_site_filesystem(&entry.site)?;
-
-        let site_dir = crate::validation::safe_join_path(&extract_dir.join("sites"), &entry.site.domain)?;
-        let files_dir = site_dir.join("files");
-        let files_tar = site_dir.join("files.tar.gz");
-        let root_path = PathBuf::from(&entry.site.root_dir);
-        let mut prev_backup_path: Option<PathBuf> = None;
-
-        if files_dir.exists() || files_tar.exists() {
-            let stage_root = PathBuf::from(format!("{}.staging-{}", entry.site.root_dir, uuid::Uuid::new_v4().simple()));
-            fs::create_dir_all(&stage_root)?;
-            let unpack_res: BackendResult<()> = if files_dir.exists() {
-                let st = Command::new("cp")
-                    .args([
-                        "-a",
-                        &format!("{}/.", files_dir.to_string_lossy()),
-                        &stage_root.to_string_lossy(),
-                    ])
-                    .status()?;
-                if !st.success() {
-                    Err(BackendError::CommandFailed(format!(
-                        "Failed to copy restored web files for '{}'",
-                        entry.site.domain
-                    )))
+    let mut undo: Vec<Box<dyn FnOnce() -> BackendResult<()> + '_>> = Vec::new();
+    let mut old_roots = Vec::new();
+    let mut users = Vec::new();
+    let result = (|| -> BackendResult<()> {
+        for entry in &mut selected {
+            let known = existing.iter().any(|s| s.id == entry.site.id);
+            let root = backend.site_root(&entry.site.site_user, &entry.site.domain);
+            entry.site.root_dir = root.to_string_lossy().into_owned();
+            if !known {
+                // Certificates are machine-specific. Start a new installation with the plain template.
+                entry.site.vhost_content = crate::templates::render_vhost(&entry.site, None);
+                backend.init_restore_site(&entry.site)?;
+                let created = entry.site.clone();
+                undo.push(Box::new(move || backend.delete_site_filesystem(&created)));
+            }
+            let dir = extract_dir.join("sites").join(&entry.site.domain);
+            let staging = root.with_file_name(format!(".restore-{}", uuid::Uuid::new_v4()));
+            let _cleanup = TempDirGuard(staging.clone());
+            if entry.has_files {
+                stage_files(&dir, &root, &staging, known)?;
+            }
+            for (index, db) in entry.dumps.iter().enumerate() {
+                let scoped = db.remote_server.as_ref().map(|s| backend.on_database_server(s)).transpose()?;
+                let sql = scoped.as_deref().unwrap_or(backend);
+                let name = db.name.clone();
+                if databases.iter().any(|d| d.name == name) {
+                    let path = extract_dir.join(format!("before-{}.sql", uuid::Uuid::new_v4()));
+                    sql.dump_database(&name, &path)?;
+                    digest(&path)?;
+                    undo.push(Box::new(move || backend.load_dump(&name, &path)));
                 } else {
-                    Ok(())
+                    sql.create_restore_database(&name)?;
+                    let target = scoped.clone();
+                    undo.push(Box::new(move || target.as_deref().unwrap_or(backend).drop_db(&name).map(|_| ())));
                 }
-            } else {
-                let st = Command::new("tar")
-                    .args([
-                        "-xzf",
-                        &files_tar.to_string_lossy(),
-                        "-C",
-                        &stage_root.to_string_lossy(),
-                    ])
-                    .status()?;
-                if !st.success() {
-                    Err(BackendError::CommandFailed(format!(
-                        "Failed to extract files.tar.gz for '{}'",
-                        entry.site.domain
-                    )))
-                } else {
-                    Ok(())
-                }
-            };
-            if let Err(e) = unpack_res {
-                let _ = fs::remove_dir_all(&stage_root);
-                return Err(e);
-            }
-
-            if root_path.exists() {
-                let old_bak = PathBuf::from(format!("{}.pre-restore-{}", entry.site.root_dir, uuid::Uuid::new_v4().simple()));
-                fs::rename(&root_path, &old_bak)?;
-                prev_backup_path = Some(old_bak);
-            }
-            if let Err(e) = fs::rename(&stage_root, &root_path) {
-                if let Some(ref old_bak) = prev_backup_path {
-                    let _ = fs::rename(old_bak, &root_path);
-                }
-                let _ = fs::remove_dir_all(&stage_root);
-                return Err(BackendError::Io(e));
-            }
-            let chown_st = Command::new("chown")
-                .args([
-                    "-R",
-                    &format!("{}:{}", entry.site.site_user, entry.site.site_user),
-                    &entry.site.root_dir,
-                ])
-                .status()?;
-            if !chown_st.success() {
-                rollback_restored_root(&root_path, prev_backup_path.as_deref());
-                return Err(BackendError::CommandFailed(format!(
-                    "Failed to set ownership on '{}'",
-                    entry.site.root_dir
-                )));
-            }
-        }
-
-        let db_pass = entry
-            .db_pass
-            .clone()
-            .unwrap_or_else(|| format!("Nvr!{}", uuid::Uuid::new_v4().simple()));
-        if !site_dumps.is_empty() {
-            entry.db_pass = Some(db_pass.clone());
-        }
-
-        for (idx, (db_name, users, sql_file)) in site_dumps.iter().enumerate() {
-            let primary_user = users
-                .first()
-                .map(|s| s.as_str())
-                .or(entry.db_user.as_deref());
-            if let Err(e) = backend.create_db_and_user(db_name, primary_user, Some(&db_pass)) {
-                rollback_restored_root(&root_path, prev_backup_path.as_deref());
-                return Err(e);
-            }
-            for extra_u in users.iter().skip(1) {
-                if !extra_u.is_empty() {
-                    if let Err(e) = backend.create_db_user(db_name, extra_u, &db_pass, false) {
-                        rollback_restored_root(&root_path, prev_backup_path.as_deref());
-                        return Err(e);
+                sql.load_dump(&db.name, &dump_path(&dir, index))?;
+                if !databases.iter().any(|d| d.name == db.name) {
+                    for account in &db.accounts {
+                        let user = crate::backend::RestoredUser {
+                            database: db.name.clone(), account: account.clone(),
+                            password: uuid::Uuid::new_v4().simple().to_string(),
+                        };
+                        sql.create_restore_user(&user)?;
+                        let target = scoped.clone();
+                        let name = db.name.clone();
+                        let username = account.username.clone();
+                        undo.push(Box::new(move || target.as_deref().unwrap_or(backend)
+                            .drop_database_user(&name, &username).map(|_| ())));
+                        users.push(user);
                     }
                 }
             }
-            let in_file = fs::File::open(sql_file)?;
-            let out = Command::new("mysql")
-                .args(["-u", "root", db_name])
-                .stdin(Stdio::from(in_file))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()?;
-            if !out.status.success() {
-                rollback_restored_root(&root_path, prev_backup_path.as_deref());
-                return Err(BackendError::CommandFailed(format!(
-                    "Database import failed for {}: {}",
-                    db_name,
-                    String::from_utf8_lossy(&out.stderr)
-                )));
-            }
-            let check = Command::new("mysql")
-                .args(["-u", "root", "-Nse", "SELECT 1;", db_name])
-                .output()?;
-            if !check.status.success() {
-                rollback_restored_root(&root_path, prev_backup_path.as_deref());
-                return Err(BackendError::CommandFailed(format!(
-                    "Post-restore DB verification failed for '{}'",
-                    db_name
-                )));
-            }
-            if idx == 0 {
-                if let Some(u) = primary_user {
-                    if !u.is_empty() {
-                        sync_wp_config_db(&root_path, db_name, u, &db_pass, &entry.site.site_user);
-                    }
+            if entry.has_files {
+                configure_restored_app(backend, entry, &users, &staging, &root)?;
+                if !Command::new("chown").arg("-R")
+                    .arg(format!("{}:{}", entry.site.site_user, entry.site.site_user))
+                    .arg(&staging).status()?.success() {
+                    return Err(BackendError::Archive(format!("Ownership failed for {}", entry.site.domain)));
+                }
+                let previous = root.with_file_name(format!(".previous-{}", uuid::Uuid::new_v4()));
+                if root.try_exists()? {
+                    fs::rename(&root, &previous)?;
+                    old_roots.push(previous.clone());
+                }
+                let site = entry.site.clone();
+                let dest = root.clone();
+                undo.push(Box::new(move || {
+                    let failed = dest.with_file_name(format!(".failed-{}", uuid::Uuid::new_v4()));
+                    if dest.try_exists()? { fs::rename(&dest, &failed)?; }
+                    if previous.try_exists()? { fs::rename(&previous, &dest)?; }
+                    if failed.try_exists()? { fs::remove_dir_all(failed)?; }
+                    if known { backend.configure_app(&site)?; }
+                    Ok(())
+                }));
+                fs::rename(&staging, &root)?;
+                if matches!(entry.site.site_type, SiteType::NodeJs | SiteType::Python) {
+                    backend.configure_app(&entry.site)?;
                 }
             }
         }
-
-        if let Some(ref old_bak) = prev_backup_path {
-            let _ = fs::remove_dir_all(old_bak);
+        backend.commit_restore(&selected, &users)
+    })();
+    if let Err(error) = result {
+        let failures: Vec<_> = undo.into_iter().rev().filter_map(|action| action().err())
+            .map(|e| e.to_string()).collect();
+        if !failures.is_empty() {
+            std::mem::forget(_dir_guard);
+            return Err(BackendError::Archive(format!("{error}. Recovery failed: {}. Check {}",
+                failures.join(", "), extract_dir.display())));
         }
-
-        restored.push(entry);
+        return Err(error);
     }
-
-    Ok(restored)
+    for old in old_roots {
+        if let Err(e) = fs::remove_dir_all(&old) {
+            eprintln!("Restore committed. Cleanup needed at {}: {e}", old.display());
+        }
+    }
+    Ok(selected)
 }
 
-fn rollback_restored_root(root_path: &Path, prev_backup_path: Option<&Path>) {
-    if let Some(old_bak) = prev_backup_path {
-        if root_path.exists() {
-            let _ = fs::remove_dir_all(root_path);
-        }
-        let _ = fs::rename(old_bak, root_path);
+fn stage_files(dir: &Path, root: &Path, staging: &Path, merge: bool) -> BackendResult<()> {
+    fs::create_dir(staging)?;
+    if merge && root.is_dir() && !Command::new("cp").arg("-a").arg(root.join(".")).arg(staging).status()?.success() {
+        return Err(BackendError::Archive("Cannot stage current website".into()));
     }
-}
-
-fn sync_wp_config_db(root_path: &Path, db_name: &str, db_user: &str, db_pass: &str, site_user: &str) {
-    let wp_cfg = root_path.join("wp-config.php");
-    if !wp_cfg.is_file() {
-        return;
-    }
-    let Ok(content) = fs::read_to_string(&wp_cfg) else {
-        return;
+    let files = dir.join("files");
+    let copy = if files.is_dir() {
+        Command::new("cp").arg("-a").arg(files.join(".")).arg(staging).status()?
+    } else {
+        Command::new("tar").arg("-xzf").arg(dir.join("files.tar.gz")).arg("-C").arg(staging).status()?
     };
-    let mut out_lines = Vec::new();
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "\\'");
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("define(") && trimmed.contains("'DB_NAME'") {
-            out_lines.push(format!("define( 'DB_NAME', '{}' );", esc(db_name)));
-        } else if trimmed.starts_with("define(") && trimmed.contains("'DB_USER'") {
-            out_lines.push(format!("define( 'DB_USER', '{}' );", esc(db_user)));
-        } else if trimmed.starts_with("define(") && trimmed.contains("'DB_PASSWORD'") {
-            out_lines.push(format!("define( 'DB_PASSWORD', '{}' );", esc(db_pass)));
+    if !copy.success() { return Err(BackendError::Archive("Cannot stage snapshot".into())); }
+    Ok(())
+}
+
+fn configure_restored_app(backend: &dyn SystemBackend, entry: &BackupSiteManifestEntry,
+    users: &[crate::backend::RestoredUser], staging: &Path, root: &Path) -> BackendResult<()> {
+    if entry.site.site_type != SiteType::WordPress { return Ok(()); }
+    let path = staging.join("wp-config.php");
+    if !path.is_file() || path.is_symlink() { return Ok(()); }
+    let mut config = fs::read_to_string(&path)?;
+    if !config.contains("WordPress configuration generated by NUVRA Control Panel.") { return Ok(()); }
+    for dump in &entry.dumps {
+        if !config.contains(&format!("define( 'DB_NAME', '{}' );", dump.name)) { continue; }
+        let account = users.iter().find(|u| u.database == dump.name &&
+            config.contains(&format!("define( 'DB_USER', '{}' );", u.account.username)));
+        if let Some(account) = account {
+            let destination = dump.remote_server.as_ref().map(|s| backend.on_database_server(s)).transpose()?;
+            let host = destination.as_deref().unwrap_or(backend).remote_db_address(&dump.name)?
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            config = crate::wordpress::update_db_config(&config, &account.password, &host)?;
+            fs::write(&path, config)?;
         } else {
-            out_lines.push(line.to_string());
+            let live = root.join("wp-config.php");
+            if live.is_file() && !live.is_symlink() { fs::copy(live, &path)?; }
         }
+        break;
     }
-    let updated = format!("{}\n", out_lines.join("\n"));
-    if fs::write(&wp_cfg, updated).is_ok() {
-        let owner = format!("{}:{}", site_user, site_user);
-        let cfg_str = wp_cfg.to_string_lossy().to_string();
-        let _ = Command::new("chown")
-            .args([owner.as_str(), cfg_str.as_str()])
-            .status();
-    }
+    Ok(())
 }
 
 fn percent_encode_component(s: &str) -> String {
@@ -1886,231 +1532,62 @@ pub fn gdrive_oauth_exchange_code(
 }
 
 #[cfg(test)]
-mod tests {
+mod backup_tests {
     use super::*;
-    use crate::models::{DbPrivilege, DbUser, SiteSecurity, VarnishConfig, VhostTemplate};
-
-    fn sample_site(id: &str, domain: &str, site_type: SiteType) -> Site {
-        Site {
-            id: id.to_string(),
-            domain: domain.to_string(),
-            aliases: Vec::new(),
-            site_type,
-            vhost_template: VhostTemplate::WordPress,
-            site_user: "sample".to_string(),
-            root_dir: "/home/sample/htdocs".to_string(),
-            app_port: None,
-            proxy_url: None,
-            runtime_version: None,
-            enabled: true,
-            pagespeed_enabled: false,
-            http3_enabled: false,
-            php_settings: None,
-            security: SiteSecurity::default(),
-            varnish: VarnishConfig::default(),
-            vhost_content: String::new(),
-            wp_title: None,
-            wp_admin_user: None,
-            created_at: "2026-12-16T00:00:00Z".to_string(),
-            updated_at: "2026-12-16T00:00:00Z".to_string(),
-        }
-    }
 
     #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_bytes_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_bytes_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn collect_site_databases_handles_multi_db_and_empty_site() {
-        let wp_site = sample_site("s1", "wp.example.com", SiteType::WordPress);
-        let php_site = sample_site("s2", "php.example.com", SiteType::Php);
-        let dbs = vec![
-            Database {
-                id: "d1".into(),
-                site_id: "s1".into(),
-                db_server_id: "local".into(),
-                name: "wp_main".into(),
-                charset: "utf8mb4".into(),
-                created_at: String::new(),
-                users: vec![DbUser {
-                    id: "u1".into(),
-                    database_id: "d1".into(),
-                    username: "wp_user".into(),
-                    privilege: DbPrivilege::ReadWrite,
-                    created_at: String::new(),
-                }],
-            },
-            Database {
-                id: "d2".into(),
-                site_id: "s1".into(),
-                db_server_id: "local".into(),
-                name: "wp_analytics".into(),
-                charset: "utf8mb4".into(),
-                created_at: String::new(),
-                users: Vec::new(),
-            },
-        ];
-
-        let multi = collect_site_databases(&wp_site, &dbs);
-        assert_eq!(multi.len(), 2);
-        assert_eq!(multi[0].0, "wp_main");
-        assert_eq!(multi[1].0, "wp_analytics");
-
-        let none = collect_site_databases(&php_site, &dbs);
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn sync_wp_config_updates_db_credentials_only() {
-        let tmp = std::env::temp_dir().join(format!("nuvra-wp-cfg-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&tmp).unwrap();
-        let cfg_path = tmp.join("wp-config.php");
-        fs::write(
-            &cfg_path,
-            "<?php\ndefine( 'DB_NAME', 'old_db' );\ndefine( 'DB_USER', 'old_user' );\ndefine( 'DB_PASSWORD', 'old_pass' );\ndefine( 'DB_HOST', 'localhost' );\n",
-        )
-        .unwrap();
-
-        sync_wp_config_db(&tmp, "new_db", "new_user", "Nvr!Pass'1", "sample");
-        let updated = fs::read_to_string(&cfg_path).unwrap();
-        assert!(updated.contains("define( 'DB_NAME', 'new_db' );"));
-        assert!(updated.contains("define( 'DB_USER', 'new_user' );"));
-        assert!(updated.contains("define( 'DB_PASSWORD', 'Nvr!Pass\\'1' );"));
-        assert!(updated.contains("define( 'DB_HOST', 'localhost' );"));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn verify_archive_detects_missing_promised_sql_dump() {
-        let tmp = std::env::temp_dir().join(format!("nuvra-arch-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&tmp).unwrap();
-        let archive_path = tmp.join("test.tar.gz");
-
-        let site = sample_site("s1", "example.com", SiteType::WordPress);
-        let manifest = BackupManifest {
-            manifest_version: 2,
-            created_at: "2026-12-16T00:00:00Z".into(),
-            nuvra_version: "1.0.31".into(),
-            sites: vec![BackupSiteManifestEntry {
-                site,
-                db_name: Some("wp_example".into()),
-                db_user: Some("example".into()),
-                db_pass: None,
-                has_db_dump: true,
-                has_files: false,
-                databases: vec![BackupDatabaseDumpEntry {
-                    name: "wp_example".into(),
-                    users: vec!["example".into()],
-                    dump_path: "databases/wp_example.sql".into(),
-                    size_bytes: 25,
-                    sha256: "abc".into(),
-                    status: "dumped".into(),
-                }],
-                files_status: "missing".into(),
-                files_count: 0,
-            }],
+    fn backup_includes_all_site_databases_and_propagates_dump_failure() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let mut site = crate::templates::tests::sample_site(SiteType::Php, crate::models::VhostTemplate::GenericPhp);
+        site.root_dir = dir.to_string_lossy().into_owned();
+        let make_db = |name: &str, id: &str| Database {
+            id: name.into(), site_id: id.into(), db_server_id: "local".into(),
+            name: name.into(), charset: "utf8mb4".into(), created_at: String::new(), users: vec![],
         };
-
-        // Write archive with only manifest.json (missing databases/wp_example.sql)
-        {
-            let f = fs::File::create(&archive_path).unwrap();
-            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
-            let mut tar = tar::Builder::new(gz);
-            let bytes = serde_json::to_vec(&manifest).unwrap();
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, "manifest.json", bytes.as_slice()).unwrap();
-            tar.into_inner().unwrap().finish().unwrap();
-        }
-
-        assert!(verify_archive_matches_manifest(&archive_path, &manifest).is_err());
-
-        // Now write archive containing both manifest.json and databases/wp_example.sql
-        {
-            let f = fs::File::create(&archive_path).unwrap();
-            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
-            let mut tar = tar::Builder::new(gz);
-            let bytes = serde_json::to_vec(&manifest).unwrap();
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, "manifest.json", bytes.as_slice()).unwrap();
-
-            let sql = b"CREATE TABLE t (id INT);\n";
-            let mut sql_hdr = tar::Header::new_gnu();
-            sql_hdr.set_size(sql.len() as u64);
-            sql_hdr.set_mode(0o644);
-            sql_hdr.set_cksum();
-            tar.append_data(&mut sql_hdr, "sites/example.com/databases/wp_example.sql", &sql[..]).unwrap();
-            tar.into_inner().unwrap().finish().unwrap();
-        }
-
-        assert!(verify_archive_matches_manifest(&archive_path, &manifest).is_ok());
-        let _ = fs::remove_dir_all(&tmp);
+        let records = [make_db("blog", &site.id), make_db("other", "2"), make_db("store", &site.id)];
+        let entry = prepare_with_dump(&site, &dir, &records, true, |name, path| Ok(fs::write(path, name)?)).unwrap();
+        assert_eq!(entry.dumps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["blog", "store"]);
+        check_dumps(&dir, &entry.dumps).unwrap();
+        let failed = prepare_with_dump(&site, &dir, &records, true, |name, path| {
+            if name == "store" { return Err(BackendError::Archive("simulated failure".into())); }
+            Ok(fs::write(path, name)?)
+        });
+        assert!(failed.is_err());
+        let files = prepare_with_dump(&site, &dir, &records, false, |_, _| panic!()).unwrap();
+        assert!(files.dumps.is_empty() && !files.has_db_dump);
+        let mut legacy = serde_json::to_value(entry).unwrap();
+        legacy.as_object_mut().unwrap().remove("dumps");
+        let parsed: BackupSiteManifestEntry = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.db_name.as_deref(), Some("blog"));
     }
 
     #[test]
-    fn v1_manifest_deserializes_cleanly_with_defaults() {
-        let v1_json = r#"{
-            "created_at": "2026-12-01T00:00:00Z",
-            "nuvra_version": "1.0.20",
-            "sites": [{
-                "site": {
-                    "id": "s1",
-                    "domain": "legacy.example.com",
-                    "aliases": [],
-                    "site_type": "wordpress",
-                    "vhost_template": "wordpress",
-                    "site_user": "legacy",
-                    "root_dir": "/home/legacy/htdocs",
-                    "app_port": null,
-                    "proxy_url": null,
-                    "runtime_version": null,
-                    "pagespeed_enabled": false,
-                    "http3_enabled": false,
-                    "php_settings": null,
-                    "security": {
-                        "basic_auth_enabled": false,
-                        "basic_auth_user": null,
-                        "basic_auth_password_hash": null,
-                        "ip_blocklist": [],
-                        "bot_blocklist": []
-                    },
-                    "varnish": {
-                        "enabled": false,
-                        "cache_lifetime": 3600,
-                        "excluded_params": [],
-                        "excludes": []
-                    },
-                    "vhost_content": "",
-                    "wp_title": null,
-                    "wp_admin_user": null,
-                    "created_at": "2026-12-01T00:00:00Z",
-                    "updated_at": "2026-12-01T00:00:00Z"
-                },
-                "db_name": "wp_legacy",
-                "db_user": "legacy",
-                "db_pass": null,
-                "has_db_dump": true,
-                "has_files": true
-            }]
-        }"#;
-        let parsed: BackupManifest = serde_json::from_str(v1_json).unwrap();
-        assert_eq!(parsed.manifest_version, 1);
-        assert_eq!(parsed.sites.len(), 1);
-        assert!(parsed.sites[0].databases.is_empty());
-        assert_eq!(parsed.sites[0].db_name.as_deref(), Some("wp_legacy"));
+    fn restore_requires_every_dump_to_match() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let mut dumps = Vec::new();
+        for (index, name) in ["blog", "shop"].iter().enumerate() {
+            let path = dump_path(&dir, index);
+            fs::write(&path, name).unwrap();
+            dumps.push(BackupDump { name: name.to_string(), sha256: digest(&path).unwrap(), accounts: vec![], remote_server: None });
+        }
+        check_dumps(&dir, &dumps).unwrap();
+        let second = dump_path(&dir, 1);
+        fs::write(&second, "changed").unwrap();
+        assert!(check_dumps(&dir, &dumps).is_err());
+        fs::write(&second, "").unwrap();
+        assert!(check_dumps(&dir, &dumps).is_err());
+        fs::remove_file(second).unwrap();
+        assert!(check_dumps(&dir, &dumps).is_err());
+    }
+
+    #[test]
+    fn legacy_snapshots_keep_the_original_dump_name() {
+        let dir = Path::new("example");
+        assert_eq!(dump_path(dir, 0), dir.join("database.sql"));
+        assert_ne!(dump_path(dir, 0), dump_path(dir, 1));
     }
 }

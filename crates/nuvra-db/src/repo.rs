@@ -15,7 +15,41 @@ fn hash_session_token(token: &str) -> String {
     format!("sha256:{}", HEXLOWER_PERMISSIVE.encode(&hasher.finalize()))
 }
 
+impl nuvra_core::backend::SqlDirectory for Db {
+    fn commit_restore(&self, entries: &[BackupSiteManifestEntry], users: &[nuvra_core::backend::RestoredUser])
+        -> nuvra_core::backend::BackendResult<()> {
+        self.register_restore(entries, users)
+            .map_err(|e| nuvra_core::backend::BackendError::CommandFailed(format!("Restore registration failed: {e}")))
+    }
+
+    fn resolve(&self, name: &str, server: Option<&str>)
+        -> nuvra_core::backend::BackendResult<Option<nuvra_core::backend::SqlEndpoint>>
+    {
+        use nuvra_core::backend::{BackendError, SqlEndpoint};
+        let fail = |e: DbError| BackendError::CommandFailed(e.to_string());
+        let id = match server {
+            Some(id) => id.to_string(),
+            None => {
+                let conn = self.conn.lock().unwrap();
+                let found = conn.query_row("SELECT db_server_id FROM databases WHERE name=?1", [name],
+                    |row| row.get::<_, String>(0)).optional().map_err(|e| fail(e.into()))?;
+                match found { Some(id) => id, None => return Ok(None) }
+            }
+        };
+        let (_, host, port, username, password, local) = self.get_db_server_credentials(&id).map_err(fail)?;
+        if local { return Ok(None); }
+        Ok(Some(SqlEndpoint { host, port, username, password }))
+    }
+}
+
 impl Db {
+    pub fn ensure_new_database(&self, name: &str) -> DbResult<()> {
+        let exists: bool = self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM databases WHERE name=?1)", [name], |row| row.get(0))?;
+        if exists { return Err(DbError::AlreadyExists(name.into())); }
+        Ok(())
+    }
+
     // --- KV Store for Config Objects ---
     pub fn get_kv<T: DeserializeOwned + Default>(&self, key: &str) -> DbResult<T> {
         let conn = self.conn.lock().unwrap();
@@ -40,6 +74,25 @@ impl Db {
     }
 
     // --- Metrics ---
+    pub fn enqueue_backup(&self, key: &str, payload: &str) -> DbResult<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO scheduled_backups(job_key,payload,queued_at) VALUES (?1,?2,?3)
+             ON CONFLICT(job_key) DO NOTHING", params![key, payload, Utc::now().timestamp()])?;
+        Ok(())
+    }
+
+    pub fn next_backup(&self) -> DbResult<Option<(String, String)>> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT job_key,payload FROM scheduled_backups WHERE finished_at IS NULL ORDER BY rowid LIMIT 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+    }
+
+    pub fn finish_backup(&self, key: &str) -> DbResult<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE scheduled_backups SET finished_at=?1 WHERE job_key=?2", params![Utc::now().timestamp(), key])?;
+        Ok(())
+    }
+
     pub fn insert_metric(&self, m: &MetricPoint) -> DbResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -235,16 +288,11 @@ impl Db {
         new_password: Option<&str>,
     ) -> DbResult<PanelUser> {
         let assigned_json = serde_json::to_string(assigned_sites)?;
-        let new_hash = match new_password {
-            Some(pw) if !pw.is_empty() => Some(hash_password(pw)?),
-            _ => None,
-        };
         let conn = self.conn.lock().unwrap();
-        let tx = conn.unchecked_transaction()?;
         if let Some(u) = username {
-            tx.execute("UPDATE users SET username=?1 WHERE id=?2", params![u, id])?;
+            conn.execute("UPDATE users SET username=?1 WHERE id=?2", params![u, id])?;
         }
-        tx.execute(
+        conn.execute(
             "UPDATE users SET email=?1, first_name=?2, last_name=?3, role=?4, assigned_sites_json=?5, timezone=?6, active=?7 WHERE id=?8",
             params![
                 email,
@@ -257,10 +305,12 @@ impl Db {
                 id
             ],
         )?;
-        if let Some(hash) = new_hash {
-            tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
+        if let Some(pw) = new_password {
+            if !pw.is_empty() {
+                let hash = hash_password(pw)?;
+                conn.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
+            }
         }
-        tx.commit()?;
         drop(conn);
         Ok(self.get_user_by_id(id)?.0)
     }
@@ -275,23 +325,20 @@ impl Db {
         timezone: &str,
         new_password: Option<&str>,
     ) -> DbResult<PanelUser> {
-        let new_hash = match new_password {
-            Some(pw) if !pw.is_empty() => Some(hash_password(pw)?),
-            _ => None,
-        };
         let conn = self.conn.lock().unwrap();
-        let tx = conn.unchecked_transaction()?;
-        let n = tx.execute(
+        let n = conn.execute(
             "UPDATE users SET username=?1, email=?2, first_name=?3, last_name=?4, timezone=?5 WHERE id=?6",
             params![username, email, first_name, last_name, timezone, id],
         )?;
         if n == 0 {
             return Err(DbError::NotFound(format!("User '{}' not found", id)));
         }
-        if let Some(hash) = new_hash {
-            tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
+        if let Some(pw) = new_password {
+            if !pw.is_empty() {
+                let hash = hash_password(pw)?;
+                conn.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![hash, id])?;
+            }
         }
-        tx.commit()?;
         drop(conn);
         Ok(self.get_user_by_id(id)?.0)
     }
@@ -396,6 +443,7 @@ impl Db {
         let metrics_cutoff = Utc::now().timestamp() - (metrics_days * 86_400);
         let audit_cutoff = (Utc::now() - chrono::Duration::days(audit_days)).to_rfc3339();
         conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [&now_rfc])?;
+        conn.execute("DELETE FROM scheduled_backups WHERE finished_at < ?1", [metrics_cutoff])?;
         conn.execute("DELETE FROM metrics_history WHERE timestamp < ?1", [metrics_cutoff])?;
         conn.execute("DELETE FROM audit_events WHERE created_at < ?1", [&audit_cutoff])?;
         Ok(())
@@ -436,8 +484,50 @@ impl Db {
         })
     }
 
+    fn register_restore(&self, entries: &[BackupSiteManifestEntry], users: &[nuvra_core::backend::RestoredUser]) -> DbResult<()> {
+        let hashes = users.iter().map(|user| hash_password(&user.password)).collect::<DbResult<Vec<_>>>()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let local: String = tx.query_row("SELECT id FROM db_servers WHERE is_local=1 LIMIT 1", [], |r| r.get(0))?;
+        for entry in entries {
+            let found: Option<String> = tx.query_row("SELECT domain FROM sites WHERE id=?1",
+                [&entry.site.id], |r| r.get(0)).optional()?;
+            match found {
+                None => Self::insert_site_row(&tx, &entry.site)?,
+                Some(domain) if domain != entry.site.domain => return Err(DbError::AlreadyExists(domain)),
+                _ => {}
+            }
+            for dump in &entry.dumps {
+                let server = dump.remote_server.as_ref().unwrap_or(&local);
+                let current: Option<(String, String)> = tx.query_row(
+                    "SELECT site_id,db_server_id FROM databases WHERE name=?1", [&dump.name],
+                    |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if let Some((owner, destination)) = current {
+                    if owner != entry.site.id || &destination != server {
+                        return Err(DbError::AlreadyExists(dump.name.clone()));
+                    }
+                    continue;
+                }
+                let id = Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO databases(id,site_id,db_server_id,name,charset,created_at)
+                    VALUES (?1,?2,?3,?4,'utf8mb4',?5)", params![id, entry.site.id, server, dump.name, now])?;
+                for (user, hash) in users.iter().zip(&hashes).filter(|(u, _)| u.database == dump.name) {
+                    let privilege = if user.account.privilege == DbPrivilege::ReadOnly { "read_only" } else { "read_write" };
+                    tx.execute("INSERT INTO db_users(id,database_id,username,password_hash,privilege,created_at)
+                        VALUES (?1,?2,?3,?4,?5,?6)", params![Uuid::new_v4().to_string(), id, user.account.username, hash, privilege, now])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn insert_site(&self, site: &Site) -> DbResult<()> {
-        let conn = self.conn.lock().unwrap();
+        Self::insert_site_row(&self.conn.lock().unwrap(), site)
+    }
+
+    fn insert_site_row(conn: &rusqlite::Connection, site: &Site) -> DbResult<()> {
         conn.execute(
             "INSERT INTO sites (id, domain, aliases_json, site_type, vhost_template, site_user, root_dir, app_port, proxy_url, runtime_version, pagespeed_enabled, http3_enabled, php_settings_json, security_json, varnish_json, vhost_content, wp_title, wp_admin_user, created_at, updated_at, enabled)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
@@ -587,7 +677,10 @@ impl Db {
 
     pub fn delete_db_server(&self, id: &str) -> DbResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM db_servers WHERE id=?1 AND is_local=0", [id])?;
+        if conn.execute("DELETE FROM db_servers WHERE id=?1 AND is_local=0
+            AND NOT EXISTS (SELECT 1 FROM databases WHERE db_server_id=?1)", [id])? == 0 {
+            return Err(DbError::Internal("Database server is in use, local, or missing".into()));
+        }
         Ok(())
     }
 
@@ -672,38 +765,40 @@ impl Db {
     ) -> DbResult<Database> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let prepared_user = match (username, password) {
-            (Some(u), Some(p)) if !u.is_empty() => Some((u.to_string(), hash_password(p)?)),
-            _ => None,
-        };
-        let conn = self.conn.lock().unwrap();
         let srv_id = match db_server_id {
             Some(s) if !s.is_empty() => s.to_string(),
-            _ => conn
-                .query_row("SELECT id FROM db_servers LIMIT 1", [], |r| r.get::<_, String>(0))
-                .unwrap_or_else(|_| "local".to_string()),
+            _ => {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row("SELECT id FROM db_servers WHERE is_local=1 LIMIT 1", [], |r| r.get::<_, String>(0))
+                    .unwrap_or_else(|_| "local".to_string())
+            }
         };
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
+        let credentials = match (username, password) {
+            (Some(u), Some(p)) if !u.is_empty() => Some((u, hash_password(p)?)),
+            _ => None,
+        };
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction()?;
+        conn.execute(
             "INSERT INTO databases (id, site_id, db_server_id, name, charset, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, site_id, srv_id, name, charset, now],
         )?;
         let mut users = Vec::new();
-        if let Some((u, hash)) = prepared_user {
+        if let Some((u, hash)) = credentials {
             let uid = Uuid::new_v4().to_string();
-            tx.execute(
+            conn.execute(
                 "INSERT INTO db_users (id, database_id, username, password_hash, privilege, created_at) VALUES (?1, ?2, ?3, ?4, 'read_write', ?5)",
                 params![uid, id, u, hash, now],
             )?;
             users.push(DbUser {
                 id: uid,
                 database_id: id.clone(),
-                username: u,
+                username: u.to_string(),
                 privilege: DbPrivilege::ReadWrite,
                 created_at: now.clone(),
             });
         }
-        tx.commit()?;
+        conn.commit()?;
         Ok(Database {
             id,
             site_id: site_id.to_string(),
@@ -1186,31 +1281,80 @@ impl Db {
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
+}
 
-    pub fn list_pending_backups(&self) -> DbResult<Vec<PendingBackupJob>> {
-        self.get_kv::<Vec<PendingBackupJob>>("pending_backup_jobs")
-            .or_else(|e| match e {
-                DbError::NotFound(_) => Ok(Vec::new()),
-                other => Err(other),
-            })
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn sql_directory_resolves_only_registered_destinations() {
+        use nuvra_core::backend::SqlDirectory;
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        {
+            let db = Db::open(&dir.join("panel.db")).unwrap();
+            let remote = db.add_db_server("test", "MariaDB", "db.test", 3308, "fixture", "test").unwrap();
+            assert!(db.resolve("local", None).unwrap().is_none());
+            assert!(db.resolve("test", Some("missing")).is_err());
+            let target = db.resolve("test", Some(&remote.id)).unwrap().unwrap();
+            assert_eq!(target.host, "db.test");
+            assert_eq!(target.port, 3308);
+            assert_eq!(target.username, "fixture");
+            assert!(db.delete_db_server("missing").is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    pub fn enqueue_pending_backup(&self, job: &PendingBackupJob) -> DbResult<()> {
-        let mut queue = self.list_pending_backups()?;
-        if !queue.iter().any(|j| j.site_id == job.site_id) {
-            queue.push(job.clone());
-            self.set_kv("pending_backup_jobs", &queue)?;
+    #[test]
+    fn registration_rolls_back_the_entire_selection() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        {
+            let db = Db::open(&dir.join("test.db")).unwrap();
+            let site = Site {
+                id: "fixture".into(), domain: "example.test".into(), site_user: "fixture".into(),
+                root_dir: "htdocs".into(), aliases: vec![], site_type: SiteType::StaticHtml,
+                vhost_template: VhostTemplate::StaticHtml, enabled: true, app_port: None,
+                runtime_version: None, proxy_url: None, php_settings: None, security: Default::default(),
+                varnish: Default::default(), vhost_content: String::new(), pagespeed_enabled: false,
+                http3_enabled: false, wp_title: None, wp_admin_user: None,
+                created_at: String::new(), updated_at: String::new(),
+            };
+            let entry = BackupSiteManifestEntry {
+                site, dumps: vec![BackupDump { name: "blog".into(), sha256: String::new(),
+                    accounts: vec![], remote_server: None }],
+                db_name: None, db_user: None, db_pass: None, has_db_dump: true, has_files: true,
+            };
+            let mut conflict = entry.clone();
+            conflict.site.domain = "another.test".into();
+            assert!(db.register_restore(&[entry.clone(), conflict], &[]).is_err());
+            assert!(db.list_sites().unwrap().is_empty());
+            assert!(db.ensure_new_database("blog").is_ok());
+            db.register_restore(&[entry], &[]).unwrap();
+            assert_eq!(db.list_site_databases("fixture").unwrap().len(), 1);
         }
-        Ok(())
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    pub fn remove_pending_backup(&self, job_id: &str) -> DbResult<()> {
-        let mut queue = self.list_pending_backups()?;
-        let before = queue.len();
-        queue.retain(|j| j.job_id != job_id);
-        if queue.len() != before {
-            self.set_kv("pending_backup_jobs", &queue)?;
+    #[test]
+    fn scheduled_jobs_survive_restart_and_deduplicate() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = dir.join("test.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.enqueue_backup("first", "one").unwrap();
+            db.enqueue_backup("second", "two").unwrap();
+            db.enqueue_backup("first", "duplicate").unwrap();
+            assert_eq!(db.next_backup().unwrap().unwrap().1, "one");
         }
-        Ok(())
+        {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.next_backup().unwrap().unwrap().0, "first");
+            db.finish_backup("first").unwrap();
+            db.enqueue_backup("first", "duplicate").unwrap();
+            assert_eq!(db.next_backup().unwrap().unwrap().0, "second");
+            db.finish_backup("second").unwrap();
+            assert!(db.next_backup().unwrap().is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

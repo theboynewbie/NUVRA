@@ -231,6 +231,28 @@ fn escape_php_single(val: &str) -> String {
 }
 
 /// Generates a complete `wp-config.php` with 8 random 64-char security salts.
+pub(crate) fn update_db_config(config: &str, password: &str, host: &str)
+    -> crate::backend::BackendResult<String> {
+    let mut output = String::new();
+    let mut keys = (0, 0);
+    for line in config.lines() {
+        if line.starts_with("define( 'DB_PASSWORD', ") {
+            keys.0 += 1;
+            output.push_str(&format!("define( 'DB_PASSWORD', '{}' );", escape_php_single(password)));
+        } else if line.starts_with("define( 'DB_HOST', ") {
+            keys.1 += 1;
+            output.push_str(&format!("define( 'DB_HOST', '{}' );", escape_php_single(host)));
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    if keys != (1, 1) {
+        return Err(crate::backend::BackendError::Archive("Unexpected WordPress configuration format".into()));
+    }
+    Ok(output)
+}
+
 pub fn generate_wp_config(db_name: &str, db_user: &str, db_pass: &str, db_host: &str) -> String {
     format!(
         r#"<?php
@@ -283,4 +305,17 @@ require_once ABSPATH . 'wp-settings.php';
         random_salt(64),
         random_salt(64),
     )
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn updates_only_connection_values() {
+        let config = generate_wp_config("store", "storeapp", "fixture-old", "localhost");
+        let updated = update_db_config(&config, "fixture-new", "db.test:3306").unwrap();
+        assert_eq!(updated, config.replace("fixture-old", "fixture-new").replace("localhost", "db.test:3306"));
+        assert!(update_db_config("custom", "fixture", "db.test").is_err());
+    }
 }

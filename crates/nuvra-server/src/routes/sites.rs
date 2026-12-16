@@ -16,6 +16,16 @@ use crate::auth::{can_access_site, AuthUser};
 use crate::routes::{err, ApiError, ApiResult};
 use crate::state::AppState;
 
+fn operation_error(e: impl std::fmt::Display) -> ApiError {
+    err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+async fn apply_operation<T: Send + 'static>(
+    work: impl FnOnce() -> nuvra_core::backend::BackendResult<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work).await.map_err(operation_error)?.map_err(operation_error)
+}
+
 fn load_site_checked(state: &AppState, auth: &AuthUser, id: &str) -> Result<Site, ApiError> {
     let site = state
         .db
@@ -119,11 +129,15 @@ pub async fn create_site(
                 .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
         }
     }
-    if state
-        .db
-        .list_sites()
-        .map(|list| list.into_iter().any(|s| s.domain.eq_ignore_ascii_case(&req.domain)))
-        .unwrap_or(false)
+    if req.site_type == SiteType::WordPress {
+        let db_name = format!("wp_{}", req.site_user.replace('-', "_"));
+        state.db.ensure_new_database(&db_name).map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    }
+    let current_sites = state.db.list_sites().map_err(operation_error)?;
+    if current_sites.iter().any(|s| s.site_user == req.site_user) {
+        return Err(err(StatusCode::CONFLICT, "Site user already assigned to another website"));
+    }
+    if current_sites.iter().any(|s| s.domain.eq_ignore_ascii_case(&req.domain))
     {
         return Err(err(StatusCode::CONFLICT, format!("Site '{}' already exists", req.domain)));
     }
@@ -259,14 +273,14 @@ pub async fn create_site(
             let _ = state.backend.delete_site_filesystem(&site);
             return Err(err(StatusCode::CONFLICT, e.to_string()));
         }
-        let _ = state.db.create_database(
+        state.db.create_database(
             &site.id,
             None,
             &db_name,
             "utf8mb4",
             Some(&db_user),
             Some(&ssh_pw),
-        );
+        ).map_err(operation_error)?;
     } else {
         set_job_progress(job_id.as_deref(), 80, "Saving site configuration...");
         if let Err(e) = state.db.insert_site(&site) {
@@ -307,24 +321,19 @@ pub async fn delete_site(
         return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
     }
     let site = load_site_checked(&state, &auth, &id)?;
-    let dbs = state
-        .db
-        .list_site_databases(&site.id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if state.db.list_sites().map_err(operation_error)?.iter()
+        .any(|other| other.id != site.id && other.site_user == site.site_user) {
+        return Err(err(StatusCode::CONFLICT, "Cannot delete a shared site user"));
+    }
+    let dbs = state.db.list_site_databases(&site.id).map_err(operation_error)?;
     let backend = state.backend.clone();
     let site_bg = site.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    apply_operation(move || {
         for db in dbs {
-            backend.drop_db(&db.name).map_err(|e| format!("Failed to drop DB '{}': {}", db.name, e))?;
+            backend.drop_db(&db.name)?;
         }
-        backend
-            .delete_site_filesystem(&site_bg)
-            .map_err(|e| format!("Failed to remove site files/config: {}", e))?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        backend.delete_site_filesystem(&site_bg)
+    }).await?;
     state
         .db
         .delete_site(&site.id)
@@ -355,32 +364,26 @@ pub async fn toggle_site_status(
         return Err(err(StatusCode::FORBIDDEN, "Insufficient permissions"));
     }
     let mut site = load_site_checked(&state, &auth, &id)?;
+    require_generated_vhost(&site)?;
+    let previous = site.clone();
     site.enabled = req.enabled;
-    let cert_p = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
-    let key_p = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
-    let ssl_ref = if std::path::Path::new(&cert_p).exists() && std::path::Path::new(&key_p).exists() {
-        Some((cert_p.as_str(), key_p.as_str()))
-    } else {
-        None
-    };
-    site.vhost_content = render_vhost(&site, ssl_ref);
+    site.vhost_content = default_vhost(&site);
     site.updated_at = Utc::now().to_rfc3339();
     let backend = state.backend.clone();
-    let site_for_bg = site.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        backend
-            .write_vhost_and_reload(&site_for_bg.domain, &site_for_bg.vhost_content)
-            .map_err(|e| e.to_string())?;
-        let _ = backend.set_site_app_running(&site_for_bg, site_for_bg.enabled);
+    let db = state.db.clone();
+    let next = site.clone();
+    apply_operation(move || {
+        backend.write_vhost_and_reload(&next.domain, &next.vhost_content)?;
+        let result = backend.set_site_app_running(&next, next.enabled).and_then(|_| {
+            db.update_site(&next).map_err(|e| nuvra_core::backend::BackendError::CommandFailed(e.to_string()))
+        });
+        if let Err(error) = result {
+            backend.write_vhost_and_reload(&previous.domain, &previous.vhost_content)?;
+            backend.set_site_app_running(&previous, previous.enabled)?;
+            return Err(error);
+        }
         Ok(())
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    state
-        .db
-        .update_site(&site)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }).await?;
     let action = if site.enabled { "site.enable" } else { "site.disable" };
     let detail = if site.enabled { "Enabled website" } else { "Disabled website (503)" };
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, action, &site.domain, detail, &auth.ip);
@@ -390,8 +393,27 @@ pub async fn toggle_site_status(
 // 1. Vhost
 #[derive(Deserialize)]
 pub struct UpdateVhostReq {
+    #[serde(default)]
+    pub reset_template: bool,
     pub vhost_content: String,
     pub http3_enabled: Option<bool>,
+}
+
+fn default_vhost(site: &Site) -> String {
+    let chain = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
+    let key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
+    let ssl = (std::path::Path::new(&chain).is_file() && std::path::Path::new(&key).is_file())
+        .then_some((chain.as_str(), key.as_str()));
+    render_vhost(site, ssl)
+}
+
+fn require_generated_vhost(site: &Site) -> Result<(), ApiError> {
+    if !site.vhost_content.trim().is_empty() && site.vhost_content != default_vhost(site)
+        && site.vhost_content != render_vhost(site, None) {
+        return Err(err(StatusCode::CONFLICT,
+            "This action would overwrite custom NGINX settings. Save a copy and reset the Vhost template first."));
+    }
+    Ok(())
 }
 
 pub async fn get_vhost(
@@ -413,15 +435,16 @@ pub async fn update_vhost(
     let mut site = load_site_checked(&state, &auth, &id)?;
     let backend = state.backend.clone();
     let domain = site.domain.clone();
-    let vhost_content = req.vhost_content.clone();
+    let regenerate = req.reset_template || (req.vhost_content == site.vhost_content
+        && req.http3_enabled.is_some_and(|enabled| enabled != site.http3_enabled));
+    if regenerate && !req.reset_template { require_generated_vhost(&site)?; }
+    if let Some(h3) = req.http3_enabled { site.http3_enabled = h3; }
+    site.vhost_content = if regenerate { default_vhost(&site) } else { req.vhost_content };
+    let vhost_content = site.vhost_content.clone();
     let msg = tokio::task::spawn_blocking(move || backend.write_vhost_and_reload(&domain, &vhost_content))
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    site.vhost_content = req.vhost_content;
-    if let Some(h3) = req.http3_enabled {
-        site.http3_enabled = h3;
-    }
     state
         .db
         .update_site(&site)
@@ -449,6 +472,8 @@ pub async fn update_settings(
     Json(req): Json<UpdateSettingsReq>,
 ) -> ApiResult<Site> {
     let mut site = load_site_checked(&state, &auth, &id)?;
+    require_generated_vhost(&site)?;
+    let previous = site.clone();
     if let Some(a) = req.aliases {
         for alias in &a {
             validate_domain(alias.trim()).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -468,45 +493,40 @@ pub async fn update_settings(
     if req.runtime_version.is_some() {
         site.runtime_version = req.runtime_version;
     }
-    if let Some(ps) = req.pagespeed_enabled {
-        site.pagespeed_enabled = ps;
-    }
+    let _ = req.pagespeed_enabled;
+    site.pagespeed_enabled = false;
     if let Some(h3) = req.http3_enabled {
         site.http3_enabled = h3;
     }
     let req_php = req.php_settings;
-    let site_bg_clone = site.clone();
     let backend = state.backend.clone();
-    let mut site_bg = site_bg_clone;
-    site = tokio::task::spawn_blocking(move || -> Result<Site, String> {
+    let db = state.db.clone();
+    site = apply_operation(move || {
+        let change_app = matches!(site.site_type, SiteType::NodeJs | SiteType::Python)
+            && (site.app_port != previous.app_port || site.runtime_version != previous.runtime_version);
+        let change_php = req_php.is_some();
+        let change_cache = site.varnish.enabled && site.aliases != previous.aliases;
         if let Some(mut php) = req_php {
             php.version = backend.resolve_php_version(&php.version);
-            site_bg.php_settings = Some(php);
-            backend.write_php_pool(&site_bg).map_err(|e| e.to_string())?;
+            site.php_settings = Some(php);
         }
-        if matches!(site_bg.site_type, SiteType::NodeJs | SiteType::Python) {
-            backend.write_app_service(&site_bg).map_err(|e| e.to_string())?;
+        site.vhost_content = default_vhost(&site);
+        let result = (|| -> nuvra_core::backend::BackendResult<()> {
+            if change_cache { backend.write_varnish_config(&site)?; }
+            if change_php { backend.write_php_pool(&site)?; }
+            if change_app { backend.configure_app(&site)?; }
+            backend.write_vhost_and_reload(&site.domain, &site.vhost_content)?;
+            db.update_site(&site).map_err(|e| nuvra_core::backend::BackendError::CommandFailed(e.to_string()))
+        })();
+        if let Err(error) = result {
+            if change_cache { backend.write_varnish_config(&previous)?; }
+            if change_php { backend.write_php_pool(&previous)?; }
+            if change_app { backend.configure_app(&previous)?; }
+            backend.write_vhost_and_reload(&previous.domain, &previous.vhost_content)?;
+            return Err(error);
         }
-        let cert_p = format!("/etc/nginx/ssl/{}/fullchain.pem", site_bg.domain);
-        let key_p = format!("/etc/nginx/ssl/{}/privkey.pem", site_bg.domain);
-        let ssl_ref = if std::path::Path::new(&cert_p).exists() && std::path::Path::new(&key_p).exists() {
-            Some((cert_p.as_str(), key_p.as_str()))
-        } else {
-            None
-        };
-        site_bg.vhost_content = render_vhost(&site_bg, ssl_ref);
-        backend
-            .write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content)
-            .map_err(|e| e.to_string())?;
-        Ok(site_bg)
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    state
-        .db
-        .update_site(&site)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(site)
+    }).await?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "site.settings.update", &site.domain, "Updated site settings", &auth.ip);
     Ok(Json(site))
 }
@@ -542,41 +562,26 @@ pub async fn create_database(
 ) -> ApiResult<Database> {
     let site = load_site_checked(&state, &auth, &id)?;
     validate_db_name(&req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let was_empty = state.db.list_site_databases(&site.id).map(|d| d.is_empty()).unwrap_or(false);
-    let charset = req.charset.as_deref().unwrap_or("utf8mb4").to_string();
-    let ext_conn = if let Some(ref sid) = req.db_server_id {
-        if !sid.trim().is_empty() {
-            let (_srv_name, host, port, mu, mp, is_local) = state
-                .db
-                .get_db_server_credentials(sid)
-                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-            if is_local {
-                None
-            } else {
-                Some((host, port, mu, mp))
-            }
-        } else {
-            None
+    if req.charset.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case("utf8mb4")) {
+        return Err(err(StatusCode::BAD_REQUEST, "Only utf8mb4 is supported"));
+    }
+    state.db.ensure_new_database(&req.name).map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    let backend = if let Some(id) = req.db_server_id.as_deref().filter(|id| !id.is_empty()) {
+        crate::auth::require_admin(&auth)?;
+        let server = state.db.list_db_servers().map_err(operation_error)?.into_iter()
+            .find(|s| s.id == id).ok_or_else(|| err(StatusCode::BAD_REQUEST, "Unknown database server"))?;
+        if server.is_local { state.backend.clone() } else {
+            state.backend.on_database_server(id).map_err(operation_error)?
         }
     } else {
-        None
+        state.backend.clone()
     };
-    let backend = state.backend.clone();
+    let was_empty = state.db.list_site_databases(&site.id).map_err(operation_error)?.is_empty();
     let db_name_bg = req.name.clone();
-    let charset_bg = charset.clone();
     let db_user_bg = req.username.clone();
     let db_pass_bg = req.password.clone();
     tokio::task::spawn_blocking(move || {
-        let conn_ref = ext_conn
-            .as_ref()
-            .map(|(h, p, u, pw)| (h.as_str(), *p, u.as_str(), pw.as_str()));
-        backend.create_db_with_options(
-            &db_name_bg,
-            &charset_bg,
-            conn_ref,
-            db_user_bg.as_deref(),
-            db_pass_bg.as_deref(),
-        )
+        backend.create_db_and_user(&db_name_bg, db_user_bg.as_deref(), db_pass_bg.as_deref())
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -598,10 +603,7 @@ pub async fn create_database(
                 let bg_backend = state.backend.clone();
                 let bg_site = site.clone();
                 let bg_db = req.name.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = bg_backend.reinit_wordpress_db(&bg_site, &bg_db, &u, &p);
-                })
-                .await;
+                apply_operation(move || bg_backend.reinit_wordpress_db(&bg_site, &bg_db, &u, &p)).await?;
             }
         }
     }
@@ -624,10 +626,7 @@ pub async fn delete_database(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found in this site"))?;
     let backend = state.backend.clone();
     let target_name = target.name.clone();
-    tokio::task::spawn_blocking(move || backend.drop_db(&target_name))
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    apply_operation(move || backend.drop_db(&target_name)).await?;
     state.db.delete_database(&target.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.delete", &target.name, &site.domain, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -684,18 +683,13 @@ pub async fn delete_db_user(
         .db
         .list_site_databases(&site.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let target_user = dbs
-        .into_iter()
-        .filter(|d| d.id == db_id || d.name == db_id)
-        .flat_map(|d| d.users.into_iter())
-        .find(|u| u.id == user_id)
+    let target = dbs.into_iter().find(|d| d.id == db_id || d.name == db_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
+    let target_user = target.users.into_iter().find(|u| u.id == user_id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Database user not found in this site"))?;
     let backend = state.backend.clone();
     let target_uname = target_user.username.clone();
-    tokio::task::spawn_blocking(move || backend.drop_db_user(&target_uname))
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    apply_operation(move || backend.drop_database_user(&target.name, &target_uname)).await?;
     state.db.delete_db_user(&target_user.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "db.user.delete", &target_user.username, &format!("Site: {}", site.domain), &auth.ip);
     Ok(Json(json!({ "deleted": true })))
@@ -710,10 +704,9 @@ pub async fn export_database(
     let db_name = state
         .db
         .list_site_databases(&site.id)
-        .ok()
-        .and_then(|dbs| dbs.into_iter().find(|d| d.id == db_id || d.name == db_id))
-        .map(|d| d.name)
-        .unwrap_or(db_id);
+        .map_err(operation_error)?
+        .into_iter().find(|d| d.id == db_id || d.name == db_id)
+        .map(|d| d.name).ok_or_else(|| err(StatusCode::NOT_FOUND, "Database not found"))?;
     let filename = format!("backup-{}-{}.sql", db_name, Utc::now().format("%Y%m%d%H%M%S"));
     let dest = std::path::PathBuf::from(&site.root_dir).join(&filename);
     let backend = state.backend.clone();
@@ -949,7 +942,14 @@ pub async fn list_ssl(
     Path(id): Path<String>,
 ) -> ApiResult<Vec<SslCertificate>> {
     let site = load_site_checked(&state, &auth, &id)?;
-    let certs = state.db.list_site_ssl(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut certs = state.db.list_site_ssl(&site.id).map_err(operation_error)?;
+    if !certs.is_empty() {
+        let backend = state.backend.clone();
+        certs = apply_operation(move || {
+            backend.refresh_certificate_dates(&site, &mut certs[0])?;
+            Ok(certs)
+        }).await?;
+    }
     Ok(Json(certs))
 }
 
@@ -959,33 +959,16 @@ pub async fn issue_letsencrypt(
     Path(id): Path<String>,
 ) -> ApiResult<SslCertificate> {
     let mut site = load_site_checked(&state, &auth, &id)?;
+    require_generated_vhost(&site)?;
     let backend = state.backend.clone();
     let site_bg = site.clone();
-    let (cert, updated_vhost) = tokio::task::spawn_blocking(move || -> Result<(SslCertificate, Option<String>), String> {
-        let cert = backend
-            .issue_letsencrypt_ssl(&site_bg)
-            .map_err(|e| e.to_string())?;
-        let (cert_path, key_path) = backend
-            .write_ssl_files(
-                &site_bg.domain,
-                &cert.cert_pem,
-                &cert.key_pem,
-                cert.chain_pem.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
-        let vhost = render_vhost(&site_bg, Some((&cert_path, &key_path)));
-        backend
-            .write_vhost_and_reload(&site_bg.domain, &vhost)
-            .map_err(|e| e.to_string())?;
-        Ok((cert, Some(vhost)))
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if let Some(vhost) = updated_vhost {
-        site.vhost_content = vhost;
-        let _ = state.db.update_site(&site);
-    }
+    let (cert, updated_vhost) = apply_operation(move || {
+        let mut cert = backend.issue_letsencrypt_ssl(&site_bg)?;
+        let vhost = backend.activate_certificate(&site_bg, &mut cert)?;
+        Ok((cert, vhost))
+    }).await?;
+    site.vhost_content = updated_vhost;
+    state.db.update_site(&site).map_err(operation_error)?;
     state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssl.letsencrypt", &site.domain, "Issued Let's Encrypt certificate", &auth.ip);
     Ok(Json(cert))
@@ -1005,6 +988,7 @@ pub async fn import_ssl(
     Json(req): Json<ImportSslReq>,
 ) -> ApiResult<SslCertificate> {
     let mut site = load_site_checked(&state, &auth, &id)?;
+    require_generated_vhost(&site)?;
     let now = Utc::now();
     let cert = SslCertificate {
         id: Uuid::new_v4().to_string(),
@@ -1021,29 +1005,13 @@ pub async fn import_ssl(
     };
     let backend = state.backend.clone();
     let site_bg = site.clone();
-    let cert_pem = cert.cert_pem.clone();
-    let key_pem = cert.key_pem.clone();
-    let chain_pem = cert.chain_pem.clone();
-    let updated_vhost = tokio::task::spawn_blocking(move || {
-        if let Ok((cert_path, key_path)) = backend.write_ssl_files(
-            &site_bg.domain,
-            &cert_pem,
-            &key_pem,
-            chain_pem.as_deref(),
-        ) {
-            let vhost = render_vhost(&site_bg, Some((&cert_path, &key_path)));
-            let _ = backend.write_vhost_and_reload(&site_bg.domain, &vhost);
-            Some(vhost)
-        } else {
-            None
-        }
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some(vhost) = updated_vhost {
-        site.vhost_content = vhost;
-        let _ = state.db.update_site(&site);
-    }
+    let (cert, vhost) = apply_operation(move || {
+        let mut pending = cert;
+        let vhost = backend.activate_certificate(&site_bg, &mut pending)?;
+        Ok((pending, vhost))
+    }).await?;
+    site.vhost_content = vhost;
+    state.db.update_site(&site).map_err(operation_error)?;
     state.db.insert_ssl(&cert).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "ssl.import", &site.domain, "Imported custom SSL certificate", &auth.ip);
     Ok(Json(cert))
@@ -1080,6 +1048,7 @@ pub async fn update_site_security(
         }
     }
     let mut site = load_site_checked(&state, &auth, &id)?;
+    require_generated_vhost(&site)?;
     site.security.basic_auth_enabled = req.basic_auth_enabled;
     if let Some(u) = req.basic_auth_user {
         site.security.basic_auth_user = Some(u);
@@ -1101,15 +1070,8 @@ pub async fn update_site_security(
         }
     }
     site.security.bot_blocklist = req.bot_blocklist.into_iter().map(|s| s.trim().to_string()).collect();
-    let ssl_cert = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
-    let ssl_key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
-    let ssl_pair = if std::path::Path::new(&ssl_cert).exists() && std::path::Path::new(&ssl_key).exists() {
-        Some((ssl_cert.as_str(), ssl_key.as_str()))
-    } else {
-        None
-    };
-    site.vhost_content = render_vhost(&site, ssl_pair);
-    let _ = state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content);
+    site.vhost_content = default_vhost(&site);
+    state.backend.write_vhost_and_reload(&site.domain, &site.vhost_content).map_err(operation_error)?;
     state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "site.security.update", &site.domain, "Updated Basic Auth / IP / Bot security", &auth.ip);
     Ok(Json(site.security))
@@ -1918,6 +1880,14 @@ pub struct CronReq {
     pub enabled: Option<bool>,
 }
 
+static CRON_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn apply_crons(state: &AppState, site: &Site, jobs: Vec<CronJob>) -> Result<(), ApiError> {
+    let backend = state.backend.clone();
+    let site = site.clone();
+    apply_operation(move || backend.sync_crons(&site, &jobs)).await
+}
+
 pub async fn create_cron(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1929,19 +1899,22 @@ pub async fn create_cron(
     if req.command.trim().is_empty() || req.command.contains('\n') || req.command.contains('\r') || req.command.contains('\0') {
         return Err(err(StatusCode::BAD_REQUEST, "Cron command must be a non-empty single line"));
     }
-    let c = state.db.create_cron(&site.id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true))
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let all = state.db.list_crons(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let backend = state.backend.clone();
-    let site_bg = site.clone();
-    if let Err(sync_err) = tokio::task::spawn_blocking(move || backend.sync_crons(&site_bg, &all))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()))
-    {
-        let _ = state.db.delete_cron(&c.id);
-        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, sync_err));
-    }
+    let _guard = CRON_LOCK.lock().await;
+    let previous = state.db.list_crons(&site.id).map_err(operation_error)?;
+    let mut next = previous.clone();
+    let enabled = req.enabled.unwrap_or(true);
+    next.push(CronJob {
+        id: String::new(), site_id: site.id.clone(), schedule: req.schedule.clone(),
+        command: req.command.trim().into(), enabled, created_at: String::new(),
+    });
+    apply_crons(&state, &site, next).await?;
+    let c = match state.db.create_cron(&site.id, &req.schedule, req.command.trim(), enabled) {
+        Ok(c) => c,
+        Err(e) => {
+            apply_crons(&state, &site, previous).await?;
+            return Err(operation_error(e));
+        }
+    };
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.create", &site.domain, &format!("{} {}", c.schedule, c.command), &auth.ip);
     Ok(Json(c))
 }
@@ -1957,25 +1930,18 @@ pub async fn update_cron(
     if req.command.trim().is_empty() || req.command.contains('\n') || req.command.contains('\r') || req.command.contains('\0') {
         return Err(err(StatusCode::BAD_REQUEST, "Cron command must be a non-empty single line"));
     }
-    let prev = state
-        .db
-        .list_crons(&site.id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .into_iter()
-        .find(|c| c.id == cron_id)
+    let _guard = CRON_LOCK.lock().await;
+    let previous = state.db.list_crons(&site.id).map_err(operation_error)?;
+    let mut next = previous.clone();
+    let index = next.iter().position(|job| job.id == cron_id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Cron job not found in this site"))?;
-    state.db.update_cron(&cron_id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true))
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let all = state.db.list_crons(&site.id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let backend = state.backend.clone();
-    let site_bg = site.clone();
-    if let Err(sync_err) = tokio::task::spawn_blocking(move || backend.sync_crons(&site_bg, &all))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()))
-    {
-        let _ = state.db.update_cron(&cron_id, &prev.schedule, &prev.command, prev.enabled);
-        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, sync_err));
+    next[index].schedule = req.schedule.clone();
+    next[index].command = req.command.trim().into();
+    next[index].enabled = req.enabled.unwrap_or(true);
+    apply_crons(&state, &site, next).await?;
+    if let Err(e) = state.db.update_cron(&cron_id, &req.schedule, req.command.trim(), req.enabled.unwrap_or(true)) {
+        apply_crons(&state, &site, previous).await?;
+        return Err(operation_error(e));
     }
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.update", &site.domain, &cron_id, &auth.ip);
     Ok(Json(json!({ "updated": true })))
@@ -1987,21 +1953,17 @@ pub async fn delete_cron(
     Path((id, cron_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
     let site = load_site_checked(&state, &auth, &id)?;
-    let all = state
-        .db
-        .list_crons(&site.id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if !all.iter().any(|c| c.id == cron_id) {
-        return Err(err(StatusCode::NOT_FOUND, "Cron job not found in this site"));
+    let _guard = CRON_LOCK.lock().await;
+    let previous = state.db.list_crons(&site.id).map_err(operation_error)?;
+    let mut next = previous.clone();
+    let index = next.iter().position(|job| job.id == cron_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Cron job not found in this site"))?;
+    next.remove(index);
+    apply_crons(&state, &site, next).await?;
+    if let Err(e) = state.db.delete_cron(&cron_id) {
+        apply_crons(&state, &site, previous).await?;
+        return Err(operation_error(e));
     }
-    let remaining: Vec<CronJob> = all.into_iter().filter(|c| c.id != cron_id).collect();
-    let backend = state.backend.clone();
-    let site_bg = site.clone();
-    tokio::task::spawn_blocking(move || backend.sync_crons(&site_bg, &remaining))
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    state.db.delete_cron(&cron_id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "cron.delete", &site.domain, &cron_id, &auth.ip);
     Ok(Json(json!({ "deleted": true })))
 }
@@ -2019,30 +1981,25 @@ pub async fn update_varnish(
     Json(cfg): Json<VarnishConfig>,
 ) -> ApiResult<VarnishConfig> {
     let mut site = load_site_checked(&state, &auth, &id)?;
+    require_generated_vhost(&site)?;
+    let previous = site.clone();
+    let db = state.db.clone();
     site.varnish = cfg.clone();
-    let ssl_cert = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
-    let ssl_key = format!("/etc/nginx/ssl/{}/privkey.pem", site.domain);
-    let ssl_pair = if std::path::Path::new(&ssl_cert).exists() && std::path::Path::new(&ssl_key).exists() {
-        Some((ssl_cert.as_str(), ssl_key.as_str()))
-    } else {
-        None
-    };
-    site.vhost_content = render_vhost(&site, ssl_pair);
+    site.vhost_content = default_vhost(&site);
     let backend = state.backend.clone();
-    let site_bg = site.clone();
-    let site = tokio::task::spawn_blocking(move || -> Result<Site, String> {
-        backend
-            .write_varnish_config(&site_bg)
-            .map_err(|e| e.to_string())?;
-        backend
-            .write_vhost_and_reload(&site_bg.domain, &site_bg.vhost_content)
-            .map_err(|e| e.to_string())?;
-        Ok(site_bg)
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state.db.update_site(&site).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let next = site.clone();
+    apply_operation(move || {
+        backend.write_varnish_config(&next)?;
+        let result = backend.write_vhost_and_reload(&next.domain, &next.vhost_content).and_then(|_| {
+            db.update_site(&next).map_err(|e| nuvra_core::backend::BackendError::CommandFailed(e.to_string()))
+        });
+        if let Err(e) = result {
+            backend.write_varnish_config(&previous)?;
+            backend.write_vhost_and_reload(&previous.domain, &previous.vhost_content)?;
+            return Err(e);
+        }
+        Ok(())
+    }).await?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "varnish.update", &site.domain, &format!("enabled={}", site.varnish.enabled), &auth.ip);
     Ok(Json(site.varnish))
 }

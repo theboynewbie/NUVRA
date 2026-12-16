@@ -1,9 +1,11 @@
 ﻿<script lang="ts">
+  import { untrack, tick } from 'svelte';
   import { api, apiUploadChunked, getToken } from '../api';
   import PasswordInput from './PasswordInput.svelte';
 
   interface Props {
     site: any;
+    isAdmin?: boolean;
     tab?: string;
     onTabChange?: (tab: string) => void;
     onBack: () => void;
@@ -11,7 +13,7 @@
     onSiteUpdated: (site: any) => void;
   }
 
-  let { site, tab = 'vhost', onTabChange, onBack, onNotify, onSiteUpdated }: Props = $props();
+  let { site, isAdmin = false, tab = 'vhost', onTabChange, onBack, onNotify, onSiteUpdated }: Props = $props();
 
   const tabs = [
     { id: 'vhost', label: 'Vhost' },
@@ -35,19 +37,20 @@
   }
   let busy = $state(false);
 
+  // App keys the component by site ID. Keep drafts stable during background refreshes.
+  const initialSite = untrack(() => site);
   // 1. Vhost
-  let vhostContent = $state(site.vhost_content || '');
-  let http3Enabled = $state(Boolean(site.http3_enabled));
+  let vhostContent = $state(initialSite.vhost_content || '');
+  let http3Enabled = $state(Boolean(initialSite.http3_enabled));
 
   // 2. Settings
-  let aliasesText = $state((site.aliases || []).join(', '));
-  let appPort = $state(site.app_port || 3000);
-  let proxyUrl = $state(site.proxy_url || '');
-  let runtimeVersion = $state(site.runtime_version || '22');
-  let pagespeedEnabled = $state(Boolean(site.pagespeed_enabled));
+  let aliasesText = $state((initialSite.aliases || []).join(', '));
+  let appPort = $state(initialSite.app_port || 3000);
+  let proxyUrl = $state(initialSite.proxy_url || '');
+  let runtimeVersion = $state(initialSite.runtime_version || (initialSite.site_type === 'python' ? '3.14' : '22'));
   let phpSettings = $state(
-    site.php_settings
-      ? { ...site.php_settings }
+    initialSite.php_settings
+      ? { ...initialSite.php_settings }
       : {
           version: '8.4',
           memory_limit: '256M',
@@ -66,6 +69,8 @@
   let showAddDbModal = $state(false);
   let showAddDbUserModal = $state(false);
   let newDbName = $state('');
+  let dbServers = $state<{ id: string; name: string; is_local: boolean }[]>([]);
+  let dbServerId = $state('');
   let newDbUser = $state('');
   let newDbPass = $state('');
   let addDbUserTarget = $state('');
@@ -98,11 +103,11 @@
   let importChain = $state('');
 
   // 5. Security
-  let secBasicEnabled = $state(Boolean(site.security?.basic_auth_enabled));
-  let secBasicUser = $state(site.security?.basic_auth_user || '');
+  let secBasicEnabled = $state(Boolean(initialSite.security?.basic_auth_enabled));
+  let secBasicUser = $state(initialSite.security?.basic_auth_user || '');
   let secBasicPass = $state('');
-  let ipBlockText = $state((site.security?.ip_blocklist || []).join('\n'));
-  let botBlockText = $state((site.security?.bot_blocklist || []).join('\n'));
+  let ipBlockText = $state((initialSite.security?.ip_blocklist || []).join('\n'));
+  let botBlockText = $state((initialSite.security?.bot_blocklist || []).join('\n'));
 
   // 6. SSH / FTP
   let sshUsers = $state<any[]>([]);
@@ -188,12 +193,13 @@
 
   // 9. Varnish
   let varnishCfg = $state(
-    site.varnish
-      ? { ...site.varnish }
+    initialSite.varnish
+      ? { ...initialSite.varnish }
       : { enabled: false, cache_lifetime: 3600, excluded_params: ['utm_source'], excludes: ['/wp-admin'] }
   );
-  let varnishExParamsText = $state((varnishCfg.excluded_params || []).join(', '));
-  let varnishExcludesText = $state((varnishCfg.excludes || []).join('\n'));
+  const initialCache = untrack(() => varnishCfg);
+  let varnishExParamsText = $state((initialCache.excluded_params || []).join(', '));
+  let varnishExcludesText = $state((initialCache.excludes || []).join('\n'));
   let purgeTarget = $state('all');
 
   // 10. Logs
@@ -209,6 +215,7 @@
     try {
       if (tab === 'databases') {
         databases = await api(`/sites/${site.id}/databases`);
+        if (isAdmin) dbServers = await api('/admin/db-servers');
       } else if (tab === 'ssl') {
         certs = await api(`/sites/${site.id}/ssl`);
       } else if (tab === 'ssh') {
@@ -227,14 +234,22 @@
     }
   }
 
-  async function saveVhost() {
+  async function refreshGeneratedVhost() {
+    const latest = await api(`/sites/${site.id}/vhost`);
+    if (vhostContent === site.vhost_content) vhostContent = latest.vhost_content;
+    onSiteUpdated({ ...site, ...latest });
+  }
+
+  async function saveVhost(reset = false) {
+    if (reset && !confirm('Replace the current Vhost with the default template? Copy your custom settings first.')) return;
     busy = true;
     try {
       const res = await api(`/sites/${site.id}/vhost`, {
         method: 'PUT',
-        body: JSON.stringify({ vhost_content: vhostContent, http3_enabled: http3Enabled }),
+        body: JSON.stringify({ reset_template: reset, vhost_content: vhostContent, http3_enabled: http3Enabled }),
       });
       onSiteUpdated(res.site);
+      vhostContent = res.site.vhost_content;
       onNotify(res.message || 'Vhost saved and NGINX reloaded');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -248,7 +263,6 @@
     try {
       const payload: any = {
         aliases: aliasesText.split(',').map((s: string) => s.trim()).filter(Boolean),
-        pagespeed_enabled: pagespeedEnabled,
         http3_enabled: http3Enabled,
         app_port: Number(appPort) || null,
         proxy_url: proxyUrl || null,
@@ -281,9 +295,10 @@
     try {
       await api(`/sites/${site.id}/databases`, {
         method: 'POST',
-        body: JSON.stringify({ name: newDbName, username: newDbUser, password: newDbPass }),
+        body: JSON.stringify({ db_server_id: dbServerId || null, name: newDbName, username: newDbUser, password: newDbPass }),
       });
       newDbName = '';
+      dbServerId = '';
       newDbUser = '';
       newDbPass = '';
       showAddDbModal = false;
@@ -479,6 +494,7 @@
     try {
       await api(`/sites/${site.id}/ssl/letsencrypt`, { method: 'POST' });
       await loadTabData('ssl');
+      await refreshGeneratedVhost();
       onNotify("Let's Encrypt certificate issued");
     } catch (e: any) {
       onNotify(e.message, true);
@@ -497,6 +513,7 @@
       importKey = '';
       importChain = '';
       await loadTabData('ssl');
+      await refreshGeneratedVhost();
       onNotify('Custom SSL certificate imported');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -516,6 +533,7 @@
         }),
       });
       secBasicPass = '';
+      await refreshGeneratedVhost();
       onNotify('Site security rules updated');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -1024,6 +1042,12 @@
       return;
     }
     const selected = fileEntries.find((f) => f.path === selectedFilePath);
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      e.preventDefault();
+      contextMenu = { x: 16, y: 80, item: selected || null };
+      void tick().then(() => document.querySelector<HTMLButtonElement>('[data-file-menu] button')?.focus());
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && (selectedPaths.length > 0 || selected)) {
       e.preventDefault();
       if (selectedPaths.length > 0) copySelected();
@@ -1084,6 +1108,7 @@
         body: JSON.stringify(payload),
       });
       varnishCfg = updated;
+      await refreshGeneratedVhost();
       onNotify('Varnish configuration saved');
     } catch (e: any) {
       onNotify(e.message, true);
@@ -1103,7 +1128,7 @@
   }
 </script>
 
-<svelte:window onkeydown={handleFileKeydown} onclick={() => { contextMenu = null; }} />
+<svelte:window onkeydown={handleFileKeydown} onclick={(e) => { if (!(e.target as Element)?.closest?.('[data-file-menu]')) contextMenu = null; }} />
 
 <div class="space-y-6">
   <!-- Site Hero Banner -->
@@ -1162,10 +1187,14 @@
       <button
         type="button"
         disabled={busy}
-        onclick={saveVhost}
+        onclick={() => saveVhost()}
         class="rounded-xl bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50"
       >
         {busy ? 'Validating & Reloading...' : 'Save & Reload NGINX'}
+      </button>
+      <button type="button" disabled={busy} onclick={() => saveVhost(true)}
+        class="ml-2 rounded-xl border border-slate-300 px-4 py-2 text-sm disabled:opacity-50">
+        Reset to default template
       </button>
     </div>
 
@@ -1179,9 +1208,6 @@
           <input id="aliases" type="text" bind:value={aliasesText} class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
         </div>
         <div class="flex items-end gap-4">
-          <label class="flex items-center gap-2 text-sm">
-            <input type="checkbox" bind:checked={pagespeedEnabled} /> Enable PageSpeed
-          </label>
           <label class="flex items-center gap-2 text-sm">
             <input type="checkbox" bind:checked={http3Enabled} /> Enable HTTP/3
           </label>
@@ -1298,6 +1324,7 @@
               <thead>
                 <tr class="border-b border-slate-200/80 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800">
                   <th class="px-6 py-3.5">Database</th>
+                  {#if isAdmin}<th class="px-6 py-3.5">Server</th>{/if}
                   <th class="px-6 py-3.5">Charset</th>
                   <th class="px-6 py-3.5 text-right">Action</th>
                 </tr>
@@ -1306,6 +1333,9 @@
                 {#each databases as db}
                   <tr class="border-b border-slate-100 last:border-b-0 hover:bg-slate-50/70 dark:border-slate-800/60 dark:hover:bg-slate-800/30">
                     <td class="px-6 py-4 font-semibold text-slate-900 dark:text-white">{db.name}</td>
+                    {#if isAdmin}
+                      <td class="px-6 py-4 text-sm">{dbServers.find(s => s.id === db.db_server_id)?.name ?? 'Unknown'}</td>
+                    {/if}
                     <td class="px-6 py-4 font-mono text-xs text-slate-500 dark:text-slate-400">{db.charset}</td>
                     <td class="px-6 py-4 text-right space-x-4">
                       <button type="button" onclick={() => openImportDbModal({ id: db.id, name: db.name })} class="text-sm font-medium text-emerald-700 hover:underline dark:text-emerald-400">Import SQL</button>
@@ -1390,6 +1420,16 @@
             <div>
               <label for="newdbname" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Database Name</label>
               <input id="newdbname" type="text" required bind:value={newDbName} placeholder="my_database" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm dark:border-slate-700 dark:bg-slate-900" />
+              {#if isAdmin && dbServers.some(s => !s.is_local)}
+                <label for="db-server" class="mt-4 block text-sm font-medium">Database server</label>
+                <select id="db-server" bind:value={dbServerId} class="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2 dark:bg-slate-900">
+                  <option value="">Local MariaDB</option>
+                  {#each dbServers.filter(s => !s.is_local) as server}
+                    <option value={server.id}>{server.name}</option>
+                  {/each}
+                </select>
+                {#if dbServerId}<p class="mt-2 text-xs text-slate-500">phpMyAdmin is available for local databases only.</p>{/if}
+              {/if}
             </div>
             <div>
               <label for="newdbuser" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Database User Name</label>
@@ -1800,6 +1840,7 @@
         <!-- Right Main Pane -->
         <div
           class="flex min-w-0 flex-1 flex-col"
+          role="region" aria-label="Site files"
           oncontextmenu={(e) => openContextMenu(e, null)}
         >
           <!-- Top Breadcrumb & Toolbar -->
@@ -2037,7 +2078,7 @@
     <!-- Floating Right-Click Context Menu -->
     {#if contextMenu}
       <div
-        onclick={(e) => e.stopPropagation()}
+        data-file-menu
         oncontextmenu={(e) => e.preventDefault()}
         role="menu"
         tabindex="-1"
@@ -2212,7 +2253,7 @@
             </div>
             <div>
               <label for="chmodoctal" class="block text-sm font-medium text-slate-700 dark:text-slate-300">Octal Mode</label>
-              <input id="chmodoctal" type="text" required pattern={"[0-7]{3,4}"} bind:value={chmodModal.mode} placeholder="0755" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900" />
+              <input id="chmodoctal" type="text" required pattern={'[0-7]{3,4}'} bind:value={chmodModal.mode} placeholder="0755" class="mt-1.5 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-900" />
             </div>
             {#if chmodModal.item.is_dir}
               <label class="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">

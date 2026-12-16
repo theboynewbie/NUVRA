@@ -10,7 +10,6 @@ pub struct AppState {
     pub db: Db,
     pub backend: Arc<dyn SystemBackend>,
     pub metrics_tx: broadcast::Sender<MetricPoint>,
-    pub data_dir: std::path::PathBuf,
     pub server_settings: Arc<RwLock<ServerSettings>>,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub download_tickets: Arc<DownloadTicketStore>,

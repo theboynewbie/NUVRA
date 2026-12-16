@@ -95,6 +95,8 @@
   let backupScopeMode = $state<'all' | 'selected'>('all');
   let backupExcludesText = $state('*/cache/*\n*/node_modules/*');
   let backupRuns = $state<any[]>([]);
+  let snapshotSources = $state<{ id: string; name: string; last_success: string; error: string | null }[]>([]);
+  let snapshotScanError = $state('');
   let backupSnapshots = $state<any[]>([]);
   let remoteStatuses = $state<any[]>([]);
   let loadingRemoteStatus = $state(false);
@@ -678,11 +680,17 @@
   }
 
   async function refreshSnapshots() {
+    if (loadingSnapshots) return;
     loadingSnapshots = true;
+    snapshotScanError = '';
     try {
-      backupSnapshots = await api('/admin/backups/snapshots');
+      const report = await api('/admin/backups/snapshots?detailed=true');
+      backupSnapshots = report.snapshots;
+      snapshotSources = report.sources;
     } catch (e: any) {
-      onNotify(e.message, true);
+      backupSnapshots = [];
+      snapshotSources = [];
+      snapshotScanError = e.message || 'Daftar snapshot tidak dapat dimuat.';
     } finally {
       loadingSnapshots = false;
     }
@@ -775,7 +783,7 @@
       targetDomains && targetDomains.length > 0
         ? `${targetDomains.length} selected website(s): ${targetDomains.join(', ')}`
         : snap.site_domain || 'ALL websites & databases';
-    if (!confirm(`Restore ${label} from "${snap.name}" (${snap.remote_name || snap.source})? Existing files/databases with matching names will be overwritten.`)) {
+    if (!confirm(`Restore ${label} from "${snap.name}" (${snap.remote_name || snap.source})? Files will be merged. Matching files and database tables can be overwritten. New databases restore recorded users with new passwords. Verify application connection settings after restore.`)) {
       return;
     }
     restoreModalSnap = null;
@@ -1722,8 +1730,21 @@
             </button>
           </div>
         </div>
+        <div class="mt-3 space-y-1 text-xs" aria-live="polite">
+          {#each snapshotSources as source}
+            <p class={source.error ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500 dark:text-slate-400'}>
+              <strong>{source.name || source.id}</strong> · {source.error ? 'Gagal diperiksa' : 'Berhasil diperiksa'}
+              · Terakhir berhasil {source.last_success ? new Date(source.last_success).toLocaleString() : 'belum tercatat'}
+            </p>
+          {/each}
+          {#if snapshotScanError}<p role="alert" class="text-red-600 dark:text-red-400">{snapshotScanError}</p>{/if}
+        </div>
         {#if filteredSnapshots.length === 0}
-          <p class="mt-3 text-xs text-slate-500">Belum ada file snapshot backup yang terdeteksi.</p>
+          {#if !snapshotScanError && !loadingSnapshots}
+            <p class="mt-3 text-xs text-slate-500">
+              {snapshotSources.some(s => s.error) ? 'Daftar belum lengkap. Periksa koneksi tujuan yang gagal lalu coba lagi.' : 'Tidak ada snapshot yang sesuai dengan filter.'}
+            </p>
+          {/if}
         {:else}
           <div class="mt-3 divide-y divide-slate-100 dark:divide-slate-800">
             {#each filteredSnapshots as snap}
@@ -1967,7 +1988,7 @@
                           <span class="font-medium">{entry.site.domain}</span>
                           <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] uppercase dark:bg-slate-800">{entry.site.site_type}</span>
                         </span>
-                        <span class="text-[11px] text-slate-500">{entry.has_db_dump ? 'Files + DB' : 'Files only'}</span>
+                        <span class="text-[11px] text-slate-500">{entry.has_db_dump ? (entry.has_files ? 'Files + ' : '') + (entry.dumps?.length || 1) + ' DB' : 'Files only'}</span>
                       </label>
                     {/each}
                   </div>

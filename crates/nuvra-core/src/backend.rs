@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
@@ -29,7 +29,53 @@ pub enum BackendError {
 
 pub type BackendResult<T> = Result<T, BackendError>;
 
+/// A destination is resolved by the panel per operation, never serialized in a snapshot.
+pub struct SqlEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+pub struct RestoredUser {
+    pub database: String,
+    pub account: crate::models::BackupAccount,
+    pub password: String,
+}
+
+pub trait SqlDirectory: Send + Sync {
+    fn commit_restore(&self, entries: &[crate::models::BackupSiteManifestEntry],
+        users: &[RestoredUser]) -> BackendResult<()>;
+    fn resolve(&self, name: &str, server: Option<&str>) -> BackendResult<Option<SqlEndpoint>>;
+}
+
 pub trait SystemBackend: Send + Sync {
+    fn remote_db_address(&self, _name: &str) -> BackendResult<Option<String>> { Ok(None) }
+    fn init_restore_site(&self, site: &Site) -> BackendResult<()> {
+        self.init_site_filesystem(site)
+    }
+    fn create_restore_database(&self, _name: &str) -> BackendResult<()> {
+        Err(BackendError::CommandFailed("Database restore requires Linux".into()))
+    }
+    fn create_restore_user(&self, _user: &RestoredUser) -> BackendResult<()> {
+        Err(BackendError::CommandFailed("User restore requires Linux".into()))
+    }
+    fn commit_restore(&self, _entries: &[crate::models::BackupSiteManifestEntry],
+        _users: &[RestoredUser]) -> BackendResult<()> {
+        Err(BackendError::CommandFailed("Missing restore repository".into()))
+    }
+    fn on_database_server(&self, _id: &str) -> BackendResult<std::sync::Arc<dyn SystemBackend>> {
+        Err(BackendError::CommandFailed("Remote databases require Linux production mode".into()))
+    }
+    fn dump_database(&self, name: &str, path: &Path) -> BackendResult<()> {
+        self.export_db(name, path).map(|_| ())
+    }
+    fn load_dump(&self, name: &str, path: &Path) -> BackendResult<()> {
+        self.import_db(name, path).map(|_| ())
+    }
+    fn drop_database_user(&self, _name: &str, username: &str) -> BackendResult<String> {
+        self.drop_db_user(username)
+    }
     fn mode_name(&self) -> &'static str;
     fn resolve_php_version(&self, preferred: &str) -> String {
         preferred.to_string()
@@ -37,10 +83,8 @@ pub trait SystemBackend: Send + Sync {
     fn site_root(&self, site_user: &str, domain: &str) -> PathBuf;
     fn init_site_filesystem(&self, site: &Site) -> BackendResult<()>;
     fn delete_site_filesystem(&self, site: &Site) -> BackendResult<()>;
+    fn configure_app(&self, _site: &Site) -> BackendResult<()> { Ok(()) }
     fn set_site_app_running(&self, _site: &Site, _enabled: bool) -> BackendResult<()> {
-        Ok(())
-    }
-    fn write_app_service(&self, _site: &Site) -> BackendResult<()> {
         Ok(())
     }
     fn write_vhost_and_reload(&self, domain: &str, content: &str) -> BackendResult<String>;
@@ -48,6 +92,15 @@ pub trait SystemBackend: Send + Sync {
     fn write_varnish_config(&self, site: &Site) -> BackendResult<()>;
     fn purge_varnish(&self, domain: &str, target: &str) -> BackendResult<String>;
     fn issue_letsencrypt_ssl(&self, site: &Site) -> BackendResult<SslCertificate>;
+    fn refresh_certificate_dates(&self, _site: &Site, _cert: &mut SslCertificate) -> BackendResult<()> {
+        Ok(())
+    }
+    fn activate_certificate(&self, site: &Site, cert: &mut SslCertificate) -> BackendResult<String> {
+        let (chain, key) = self.write_ssl_files(&site.domain, &cert.cert_pem, &cert.key_pem, cert.chain_pem.as_deref())?;
+        let vhost = crate::templates::render_vhost(site, Some((&chain, &key)));
+        self.write_vhost_and_reload(&site.domain, &vhost)?;
+        Ok(vhost)
+    }
     fn sync_firewall(&self, rules: &[FirewallRule]) -> BackendResult<String>;
     fn get_services_status(&self) -> Vec<ServiceStatus>;
     fn restart_service(&self, service_name: &str) -> BackendResult<String>;
@@ -131,6 +184,8 @@ pub trait SystemBackend: Send + Sync {
         source: &str,
         snapshot_name: &str,
         _target_domains: Option<&[String]>,
+        _existing: &[Site],
+        _databases: &[crate::models::Database],
     ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
         Err(BackendError::CommandFailed(format!(
             "Restore from {} ({}) is only available on Linux production servers",
@@ -182,16 +237,6 @@ pub trait SystemBackend: Send + Sync {
         Ok(())
     }
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String>;
-    fn create_db_with_options(
-        &self,
-        db_name: &str,
-        _charset: &str,
-        _target_conn: Option<(&str, u16, &str, &str)>,
-        db_user: Option<&str>,
-        db_pass: Option<&str>,
-    ) -> BackendResult<String> {
-        self.create_db_and_user(db_name, db_user, db_pass)
-    }
     fn drop_db(&self, db_name: &str) -> BackendResult<String>;
     fn create_db_user(&self, db_name: &str, db_user: &str, db_pass: &str, read_only: bool) -> BackendResult<String>;
     fn drop_db_user(&self, db_user: &str) -> BackendResult<String>;
@@ -290,7 +335,7 @@ pub fn write_starter_files(site: &Site, htdocs: &Path) -> BackendResult<()> {
             }
         }
         SiteType::Python => {
-            let port = site.app_port.unwrap_or(8000);
+            let port = site.app_port.unwrap_or(3000);
             let req = htdocs.join("requirements.txt");
             if !req.exists() {
                 fs::write(req, "# Add Python dependencies here\n")?;
@@ -300,8 +345,8 @@ pub fn write_starter_files(site: &Site, htdocs: &Path) -> BackendResult<()> {
                 fs::write(
                     app,
                     format!(
-                        "from http.server import BaseHTTPRequestHandler, HTTPServer\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'Python app for {} running on port {}\\n')\n\nif __name__ == '__main__':\n    HTTPServer(('127.0.0.1', {}), Handler).serve_forever()\n",
-                        site.domain, port, port
+                        "import os\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(f'Python app for {} running on port {{self.server.server_port}}\\n'.encode())\n\nif __name__ == '__main__':\n    HTTPServer(('127.0.0.1', int(os.environ.get('PORT', '{}'))), Handler).serve_forever()\n",
+                        site.domain, port
                     ),
                 )?;
             }
@@ -928,22 +973,13 @@ impl SystemBackend for LocalSandboxBackend {
     }
 
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
-        crate::validation::validate_db_name(db_name)?;
         let dump = format!("-- NUVRA SQL Dump for {}\n-- Generated at {}\n", db_name, Utc::now().to_rfc3339());
         fs::write(dest_path, &dump)?;
         Ok(dump)
     }
 
-    fn import_db(&self, db_name: &str, src_path: &Path) -> BackendResult<String> {
-        crate::validation::validate_db_name(db_name)?;
-        let meta = fs::metadata(src_path)?;
-        if !meta.is_file() {
-            return Err(BackendError::CommandFailed(format!(
-                "Import source '{}' is not a file",
-                src_path.display()
-            )));
-        }
-        Ok(format!("Imported {} ({} bytes) into '{}' (sandbox mode)", src_path.display(), meta.len(), db_name))
+    fn import_db(&self, db_name: &str, _src_path: &Path) -> BackendResult<String> {
+        Ok(format!("Imported SQL into '{}' (sandbox mode)", db_name))
     }
 
     fn write_ssl_files(
@@ -1050,5 +1086,9 @@ impl SystemBackend for LocalSandboxBackend {
 }
 
 pub fn create_backend(data_dir: PathBuf) -> std::sync::Arc<dyn SystemBackend> {
+    #[cfg(target_os = "linux")]
+    if std::env::var("NUVRA_MODE").as_deref() == Ok("linux") {
+        return std::sync::Arc::new(crate::linux_backend::LinuxSystemBackend::new(data_dir));
+    }
     std::sync::Arc::new(LocalSandboxBackend::new(data_dir.join("sandbox")))
 }

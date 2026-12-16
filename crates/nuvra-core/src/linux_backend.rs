@@ -3,7 +3,7 @@ use crate::backend::{
     fetch_cloudflare_ips_live, fs_chmod_path, fs_compress_paths, fs_copy_path, fs_delete_path,
     fs_extract_archive, fs_list_files, fs_mkdir, fs_read_file, fs_read_file_bytes, fs_read_log,
     fs_rename_path, fs_write_file, write_starter_files, BackendError, BackendResult,
-    LocalSandboxBackend, SystemBackend,
+    SystemBackend,
 };
 #[cfg(unix)]
 use crate::models::{
@@ -28,18 +28,60 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[cfg(unix)]
+#[derive(Clone)]
 pub struct LinuxSystemBackend {
+    directory: Option<std::sync::Arc<dyn crate::backend::SqlDirectory>>,
+    destination: Option<String>,
     data_dir: PathBuf,
-    fs_helper: LocalSandboxBackend,
 }
 
 #[cfg(unix)]
 impl LinuxSystemBackend {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            fs_helper: LocalSandboxBackend::new(data_dir.clone()),
+            directory: None,
+            destination: None,
             data_dir,
         }
+    }
+
+    pub fn with_directory(mut self, directory: std::sync::Arc<dyn crate::backend::SqlDirectory>) -> Self {
+        self.directory = Some(directory);
+        self
+    }
+
+    fn sql_endpoint(&self, name: &str) -> BackendResult<Option<crate::backend::SqlEndpoint>> {
+        match &self.directory {
+            Some(directory) => directory.resolve(name, self.destination.as_deref()),
+            None if self.destination.is_some() => Err(BackendError::CommandFailed("Missing SQL directory".into())),
+            None => Ok(None),
+        }
+    }
+
+    fn client(&self, bin: &str, name: &str) -> BackendResult<Command> {
+        let mut cmd = Command::new(Self::resolve_trusted_bin(bin));
+        if let Some(endpoint) = self.sql_endpoint(name)? {
+            // MariaDB mysqldump rejects the interactive client timeout option.
+            if bin == "mysql" { cmd.arg("--connect-timeout=10"); }
+            cmd.args(["--protocol=TCP", "-h", &endpoint.host,
+                "-P", &endpoint.port.to_string(), "-u", &endpoint.username]);
+            cmd.env("MYSQL_PWD", endpoint.password);
+        } else {
+            cmd.args(["-u", "root"]);
+        }
+        Ok(cmd)
+    }
+
+    fn account_hosts(&self, name: &str) -> BackendResult<Vec<String>> {
+        if self.sql_endpoint(name)?.is_none() {
+            return Ok(vec!["localhost".into(), "127.0.0.1".into()]);
+        }
+        let value = self.run_mysql_sql(name, "SELECT SUBSTRING_INDEX(USER(),'@',-1);")?;
+        let host = value.trim();
+        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-".contains(&b)) {
+            return Err(BackendError::CommandFailed("Cannot determine the application host".into()));
+        }
+        Ok(vec![host.to_owned()])
     }
 
     fn resolve_trusted_bin(bin: &str) -> String {
@@ -76,10 +118,9 @@ impl LinuxSystemBackend {
         Ok(val.replace('\\', "\\\\").replace('\'', "\\'"))
     }
 
-    fn run_mysql_sql(sql: &str) -> BackendResult<String> {
-        let mysql_bin = Self::resolve_trusted_bin("mysql");
-        let mut child = Command::new(&mysql_bin)
-            .args(["-u", "root"])
+    fn run_mysql_sql(&self, name: &str, sql: &str) -> BackendResult<String> {
+        let mut child = self.client("mysql", name)?
+            .args(["-N", "-B"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -253,6 +294,81 @@ impl LinuxSystemBackend {
 
 #[cfg(unix)]
 impl SystemBackend for LinuxSystemBackend {
+    fn commit_restore(&self, entries: &[crate::models::BackupSiteManifestEntry],
+        users: &[crate::backend::RestoredUser]) -> BackendResult<()> {
+        self.directory.as_ref().ok_or_else(|| BackendError::CommandFailed("Missing SQL directory".into()))?
+            .commit_restore(entries, users)
+    }
+
+    fn remote_db_address(&self, name: &str) -> BackendResult<Option<String>> {
+        Ok(self.sql_endpoint(name)?.map(|e| format!("{}:{}", e.host, e.port)))
+    }
+
+    fn init_restore_site(&self, site: &Site) -> BackendResult<()> {
+        let home = PathBuf::from(format!("/home/{}", site.site_user));
+        if home.try_exists()? {
+            return Err(BackendError::CommandFailed(format!("Existing home for {}", site.site_user)));
+        }
+        Self::run_cmd("useradd", &["-m", "-U", "-s", "/bin/bash", &site.site_user])?;
+        if let Err(error) = self.init_site_filesystem(site) {
+            self.delete_site_filesystem(site)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn create_restore_database(&self, name: &str) -> BackendResult<()> {
+        validate_db_name(name)?;
+        self.run_mysql_sql(name, &format!("CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"))?;
+        Ok(())
+    }
+
+    fn create_restore_user(&self, user: &crate::backend::RestoredUser) -> BackendResult<()> {
+        let name = &user.database;
+        let username = &user.account.username;
+        validate_db_name(name)?;
+        validate_db_name(username)?;
+        let password = Self::escape_mysql_literal(&user.password)?;
+        let hosts = self.account_hosts(name)?;
+        let specs = hosts.iter().map(|host| format!("'{username}'@'{host}' IDENTIFIED BY '{password}'"))
+            .collect::<Vec<_>>().join(", ");
+        self.run_mysql_sql(name, &format!("CREATE USER {specs};"))?;
+        let ro = user.account.privilege == crate::models::DbPrivilege::ReadOnly;
+        if let Err(e) = self.create_db_user(name, username, &user.password, ro) {
+            self.drop_database_user(name, username)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn on_database_server(&self, id: &str) -> BackendResult<std::sync::Arc<dyn SystemBackend>> {
+        let mut scoped = self.clone();
+        scoped.destination = Some(id.to_string());
+        scoped.sql_endpoint("")?;
+        Ok(std::sync::Arc::new(scoped))
+    }
+
+    fn dump_database(&self, name: &str, path: &Path) -> BackendResult<()> {
+        validate_db_name(name)?;
+        let status = self.client("mysqldump", name)?
+            .args(["--single-transaction", "--routines", "--triggers", name])
+            .stdout(Stdio::from(fs::File::create(path)?)).status()?;
+        if !status.success() {
+            return Err(BackendError::CommandFailed(format!("Dump failed for {name}: {status}")));
+        }
+        Ok(())
+    }
+
+    fn load_dump(&self, name: &str, path: &Path) -> BackendResult<()> {
+        validate_db_name(name)?;
+        let status = self.client("mysql", name)?.arg(name)
+            .stdin(Stdio::from(fs::File::open(path)?)).status()?;
+        if !status.success() {
+            return Err(BackendError::CommandFailed(format!("Import failed for {name}: {status}")));
+        }
+        Ok(())
+    }
+
     fn mode_name(&self) -> &'static str {
         "linux-production"
     }
@@ -280,11 +396,7 @@ impl SystemBackend for LinuxSystemBackend {
         let _ = Self::run_cmd("chmod", &["751", &format!("/home/{}", site.site_user)]);
         let _ = Self::run_cmd("chmod", &["755", &htdocs.to_string_lossy()]);
 
-        // For Node.js / Python sites, register & start a systemd service
-        if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
-            self.write_app_service(site)?;
-        }
-
+        self.configure_app(site)?;
         self.write_vhost_and_reload(&site.domain, &site.vhost_content)?;
         if site.php_settings.is_some() {
             self.write_php_pool(site)?;
@@ -295,31 +407,123 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(())
     }
 
+    fn configure_app(&self, site: &Site) -> BackendResult<()> {
+        let htdocs = Self::site_htdocs(site);
+        // For Node.js / Python sites, register & start a systemd service
+        if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
+            let port = site.app_port.unwrap_or(3000);
+            let (exec_cmd, extra_path) = if site.site_type == SiteType::NodeJs {
+                let raw_ver = site.runtime_version.as_deref().unwrap_or("22").trim();
+                let major = raw_ver.trim_start_matches('v').split('.').next().unwrap_or("22");
+                let versioned_bin = format!("/usr/local/bin/node-{}", major);
+                let node_dir = format!("/usr/local/nuvra-node/{}/bin", major);
+                if !Path::new(&versioned_bin).exists() && matches!(major, "20" | "22" | "24") {
+                    let cmd = format!(
+                        "arch=$(uname -m); na=linux-x64; [ \"$arch\" = aarch64 ] || [ \"$arch\" = arm64 ] && na=linux-arm64; \
+                        td=$(mktemp -d); curl -fsSL -o \"$td/SHASUMS256.txt\" https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt && \
+                        nt=$(awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\" \"$td/SHASUMS256.txt\"); \
+                        if [ -n \"$nt\" ]; then curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
+                        (cd \"$td\" && grep \" $nt$\" SHASUMS256.txt | sha256sum -c - >/dev/null 2>&1) && \
+                        mkdir -p /usr/local/nuvra-node/{m} && tar -xJf \"$td/$nt\" -C /usr/local/nuvra-node/{m} --strip-components=1 && \
+                        ln -sf /usr/local/nuvra-node/{m}/bin/node /usr/local/bin/node-{m} && \
+                        ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; fi; rm -rf \"$td\"",
+                        m = major
+                    );
+                    let _ = Command::new("bash").args(["-c", &cmd]).status();
+                }
+                let bin = if Path::new(&versioned_bin).exists() {
+                    versioned_bin
+                } else {
+                    "/usr/bin/node".to_string()
+                };
+                (
+                    format!("{} server.js", bin),
+                    if Path::new(&node_dir).exists() {
+                        format!("Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n", node_dir)
+                    } else {
+                        String::new()
+                    },
+                )
+            } else {
+                let raw_ver = site.runtime_version.as_deref().unwrap_or("3.14").trim();
+                let ver_bin = format!("/usr/bin/python{}", raw_ver);
+                let py_bin = if Path::new(&ver_bin).exists() {
+                    ver_bin
+                } else {
+                    "/usr/bin/python3".to_string()
+                };
+                (format!("{} app.py", py_bin), String::new())
+            };
+            let mem_max = std::env::var("NUVRA_APP_MEMORY_MAX").unwrap_or_else(|_| "512M".to_string());
+            let unit = format!(
+                "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\nMemoryMax={mem_max}\nCPUQuota=100%\nTasksMax=128\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths={htdocs}\n\n[Install]\nWantedBy=multi-user.target\n",
+                domain = site.domain,
+                user = site.site_user,
+                htdocs = htdocs.display(),
+                extra_path = extra_path,
+                port = port,
+                exec_cmd = exec_cmd,
+                mem_max = mem_max
+            );
+            let svc_name = format!("nuvra-app-{}", site.site_user);
+            fs::write(format!("/etc/systemd/system/{}.service", svc_name), unit)?;
+            Self::run_cmd("systemctl", &["daemon-reload"])?;
+            if site.enabled {
+                Self::run_cmd("systemctl", &["enable", &svc_name])?;
+                Self::run_cmd("systemctl", &["restart", &svc_name])?;
+                let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                let wait = std::time::Duration::from_millis(100);
+                for _ in 0..50 {
+                    if std::net::TcpStream::connect_timeout(&address, wait).is_ok() {
+                        Self::run_cmd("systemctl", &["is-active", &svc_name])?;
+                        return Ok(());
+                    }
+                    std::thread::sleep(wait);
+                }
+                return Err(BackendError::CommandFailed(format!("App did not start on port {port}")));
+            } else {
+                Self::run_cmd("systemctl", &["disable", "--now", &svc_name])?;
+            }
+        }
+
+        Ok(())
+    }
+
     fn delete_site_filesystem(&self, site: &Site) -> BackendResult<()> {
+        if site.varnish.enabled {
+            let mut disabled = site.clone();
+            disabled.varnish.enabled = false;
+            self.write_varnish_config(&disabled)?;
+        }
         let svc_name = format!("nuvra-app-{}", site.site_user);
         let svc_path = format!("/etc/systemd/system/{}.service", svc_name);
         if Path::new(&svc_path).exists() {
-            let _ = Self::run_cmd("systemctl", &["disable", "--now", &svc_name]);
-            let _ = fs::remove_file(&svc_path);
-            let _ = Self::run_cmd("systemctl", &["daemon-reload"]);
+            Self::run_cmd("systemctl", &["disable", "--now", &svc_name])?;
+            fs::remove_file(&svc_path)?;
+            Self::run_cmd("systemctl", &["daemon-reload"])?;
         }
         let vhost = format!("/etc/nginx/sites-enabled/{}.conf", site.domain);
-        let _ = fs::remove_file(vhost);
+        if Path::new(&vhost).try_exists()? { fs::remove_file(vhost)?; }
         for ver in ["8.6", "8.5", "8.4", "8.3", "8.2", "8.1", "8.0", "7.4"] {
             let pool_file = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
             if Path::new(&pool_file).exists() {
-                let _ = fs::remove_file(&pool_file);
-                let _ = Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)]);
+                fs::remove_file(&pool_file)?;
+                Self::run_cmd("systemctl", &["reload", &format!("php{}-fpm", ver)])?;
             }
         }
-        let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
+        Self::run_cmd("systemctl", &["reload", "nginx"])?;
         let _ = Self::run_cmd("gpasswd", &["-d", "www-data", &site.site_user]);
         let userdel_bin = if Path::new("/usr/sbin/userdel").exists() {
             "/usr/sbin/userdel"
         } else {
             "userdel"
         };
-        let _ = Self::run_cmd(userdel_bin, &["-r", "-f", &site.site_user]);
+        if Self::run_cmd("id", &["-u", &site.site_user]).is_ok() {
+            Self::run_cmd(userdel_bin, &["-r", "-f", &site.site_user])?;
+        }
+        if Path::new(&site.root_dir).try_exists()? {
+            return Err(BackendError::CommandFailed("Site files still exist after deletion".into()));
+        }
         let groupdel_bin = if Path::new("/usr/sbin/groupdel").exists() {
             "/usr/sbin/groupdel"
         } else {
@@ -333,134 +537,36 @@ impl SystemBackend for LinuxSystemBackend {
         if matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
             let svc_name = format!("nuvra-app-{}", site.site_user);
             let svc_path = format!("/etc/systemd/system/{}.service", svc_name);
-            if Path::new(&svc_path).exists() {
-                if enabled {
-                    let _ = Self::run_cmd("systemctl", &["enable", "--now", &svc_name]);
-                } else {
-                    let _ = Self::run_cmd("systemctl", &["disable", "--now", &svc_name]);
-                }
+            if !Path::new(&svc_path).try_exists()? {
+                return Err(BackendError::CommandFailed(format!("Missing service {svc_name}")));
             }
-        }
-        Ok(())
-    }
-
-    fn write_app_service(&self, site: &Site) -> BackendResult<()> {
-        if !matches!(site.site_type, SiteType::NodeJs | SiteType::Python) {
-            return Ok(());
-        }
-        Self::ensure_linux_user(&site.site_user)?;
-        let htdocs = Self::site_htdocs(site);
-        let port = site.app_port.unwrap_or(3000);
-        let (exec_cmd, extra_path) = if site.site_type == SiteType::NodeJs {
-            let raw_ver = site.runtime_version.as_deref().unwrap_or("22").trim();
-            let major = raw_ver.trim_start_matches('v').split('.').next().unwrap_or("22");
-            let versioned_bin = format!("/usr/local/bin/node-{}", major);
-            let node_dir = format!("/usr/local/nuvra-node/{}/bin", major);
-            if !Path::new(&versioned_bin).exists() && matches!(major, "20" | "22" | "24") {
-                let cmd = format!(
-                    "arch=$(uname -m); na=linux-x64; [ \"$arch\" = aarch64 ] || [ \"$arch\" = arm64 ] && na=linux-arm64; \
-                    td=$(mktemp -d); curl -fsSL -o \"$td/SHASUMS256.txt\" https://nodejs.org/dist/latest-v{m}.x/SHASUMS256.txt && \
-                    nt=$(awk \"/${{na}}\\.tar\\.xz$/ {{print \\$2; exit}}\" \"$td/SHASUMS256.txt\"); \
-                    if [ -n \"$nt\" ]; then curl -fsSL -o \"$td/$nt\" \"https://nodejs.org/dist/latest-v{m}.x/$nt\" && \
-                    (cd \"$td\" && grep \" $nt$\" SHASUMS256.txt | sha256sum -c - >/dev/null 2>&1) && \
-                    mkdir -p /usr/local/nuvra-node/{m} && tar -xJf \"$td/$nt\" -C /usr/local/nuvra-node/{m} --strip-components=1 && \
-                    ln -sf /usr/local/nuvra-node/{m}/bin/node /usr/local/bin/node-{m} && \
-                    ln -sf /usr/local/nuvra-node/{m}/bin/npm /usr/local/bin/npm-{m}; fi; rm -rf \"$td\"",
-                    m = major
-                );
-                let _ = Command::new("bash").args(["-c", &cmd]).status();
-            }
-            let bin = if Path::new(&versioned_bin).exists() {
-                versioned_bin
-            } else if Path::new("/usr/bin/node").exists() {
-                "/usr/bin/node".to_string()
-            } else {
-                return Err(BackendError::CommandFailed(format!(
-                    "Node.js runtime v{} is not installed and fallback /usr/bin/node was not found",
-                    major
-                )));
-            };
-            (
-                format!("{} server.js", bin),
-                if Path::new(&node_dir).exists() {
-                    format!("Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n", node_dir)
-                } else {
-                    String::new()
-                },
-            )
-        } else {
-            let raw_ver = site.runtime_version.as_deref().unwrap_or("3.14").trim();
-            let ver_bin = format!("/usr/bin/python{}", raw_ver);
-            let py_bin = if Path::new(&ver_bin).exists() {
-                ver_bin
-            } else if Path::new("/usr/bin/python3").exists() {
-                "/usr/bin/python3".to_string()
-            } else {
-                return Err(BackendError::CommandFailed(format!(
-                    "Python runtime {} is not installed",
-                    raw_ver
-                )));
-            };
-            (format!("{} app.py", py_bin), String::new())
-        };
-        let mem_max = std::env::var("NUVRA_APP_MEMORY_MAX").unwrap_or_else(|_| "512M".to_string());
-        let unit = format!(
-            "[Unit]\nDescription=NUVRA App ({domain})\nAfter=network.target\n\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={htdocs}\n{extra_path}Environment=PORT={port}\nExecStart={exec_cmd}\nRestart=always\nMemoryMax={mem_max}\nCPUQuota=100%\nTasksMax=128\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths={htdocs}\n\n[Install]\nWantedBy=multi-user.target\n",
-            domain = site.domain,
-            user = site.site_user,
-            htdocs = htdocs.display(),
-            extra_path = extra_path,
-            port = port,
-            exec_cmd = exec_cmd,
-            mem_max = mem_max
-        );
-        let svc_name = format!("nuvra-app-{}", site.site_user);
-        let unit_path = format!("/etc/systemd/system/{}.service", svc_name);
-        let prev_unit = fs::read_to_string(&unit_path).ok();
-        fs::write(&unit_path, unit)?;
-        if let Err(e) = Self::run_cmd("systemctl", &["daemon-reload"])
-            .and_then(|_| Self::run_cmd("systemctl", &["enable", &svc_name]))
-            .and_then(|_| Self::run_cmd("systemctl", &["restart", &svc_name]))
-        {
-            if let Some(prev) = prev_unit {
-                let _ = fs::write(&unit_path, prev);
-                let _ = Self::run_cmd("systemctl", &["daemon-reload"]);
-                let _ = Self::run_cmd("systemctl", &["restart", &svc_name]);
-            }
-            return Err(e);
+            let action = if enabled { "enable" } else { "disable" };
+            Self::run_cmd("systemctl", &[action, "--now", &svc_name])?;
         }
         Ok(())
     }
 
     fn write_vhost_and_reload(&self, domain: &str, content: &str) -> BackendResult<String> {
         let target = PathBuf::from(format!("/etc/nginx/sites-enabled/{}.conf", domain));
-        let backup = fs::read_to_string(&target).ok();
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backup = if target.try_exists()? { Some(fs::read(&target)?) } else { None };
         let tmp = target.with_extension("conf.tmp");
         fs::write(&tmp, content)?;
         fs::rename(&tmp, &target)?;
-
-        match Self::run_cmd("nginx", &["-t"]) {
-            Ok(_) => match Self::run_cmd("systemctl", &["reload", "nginx"]) {
-                Ok(_) => Ok("NGINX config validated and reloaded".to_string()),
-                Err(e) => {
-                    if let Some(prev) = backup {
-                        let _ = fs::write(&target, prev);
-                    } else {
-                        let _ = fs::remove_file(&target);
-                    }
-                    let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
-                    Err(e)
-                }
-            },
-            Err(e) => {
-                if let Some(prev) = backup {
-                    let _ = fs::write(&target, prev);
-                } else {
-                    let _ = fs::remove_file(&target);
-                }
-                Err(e)
+        if let Err(e) = Self::run_cmd("nginx", &["-t"])
+            .and_then(|_| Self::run_cmd("systemctl", &["reload", "nginx"])) {
+            if let Some(prev) = backup {
+                fs::write(&tmp, prev)?;
+                fs::rename(&tmp, &target)?;
+            } else {
+                fs::remove_file(&target)?;
             }
+            Self::run_cmd("systemctl", &["reload", "nginx"])
+                .map_err(|rollback| BackendError::CommandFailed(format!("{e}. Rollback failed: {rollback}")))?;
+            return Err(e);
         }
+        Ok("NGINX config validated and reloaded".into())
     }
 
     fn write_php_pool(&self, site: &Site) -> BackendResult<()> {
@@ -471,8 +577,12 @@ impl SystemBackend for LinuxSystemBackend {
             adjusted.version = ver.clone();
             let pool = render_php_fpm_pool(&site.site_user, &adjusted);
             let path = format!("/etc/php/{}/fpm/pool.d/{}.conf", ver, site.site_user);
-            let backup = fs::read_to_string(&path).ok();
+            let old_pool = if Path::new(&path).try_exists()? { Some(fs::read(&path)?) } else { None };
             fs::write(&path, pool)?;
+            if let Err(error) = Self::run_cmd(&format!("php-fpm{ver}"), &["-t"]) {
+                if let Some(old) = old_pool { fs::write(&path, old)?; } else { fs::remove_file(&path)?; }
+                return Err(error);
+            }
             let svc = format!("php{}-fpm", ver);
             let sock = format!("/run/php/php{}-fpm-{}.sock", ver, site.site_user);
             let reload_ok = Self::run_cmd("systemctl", &["reload", &svc]).is_ok();
@@ -485,14 +595,9 @@ impl SystemBackend for LinuxSystemBackend {
                 }
             }
             if !reload_ok || !Path::new(&sock).exists() {
-                if let Err(e) = Self::run_cmd("systemctl", &["restart", &svc]) {
-                    if let Some(prev) = backup {
-                        let _ = fs::write(&path, prev);
-                    } else {
-                        let _ = fs::remove_file(&path);
-                    }
-                    let _ = Self::run_cmd("systemctl", &["restart", &svc]);
-                    return Err(e);
+                Self::run_cmd("systemctl", &["restart", &svc])?;
+                if !Path::new(&sock).exists() {
+                    return Err(BackendError::CommandFailed(format!("Missing PHP-FPM socket: {sock}")));
                 }
             }
         }
@@ -500,51 +605,44 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn write_varnish_config(&self, site: &Site) -> BackendResult<()> {
-        let sites_dir = Path::new("/etc/varnish/sites");
-        fs::create_dir_all(sites_dir)?;
-        let site_vcl_path = sites_dir.join(format!("{}.vcl", site.domain));
-        let prev_site_vcl = fs::read_to_string(&site_vcl_path).ok();
-        let prev_default_vcl = fs::read_to_string("/etc/varnish/default.vcl").ok();
-
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Path::new("/etc/varnish/sites");
+        fs::create_dir_all(dir)?;
+        let target = dir.join(format!("{}.vcl", site.domain));
+        let default = Path::new("/etc/varnish/default.vcl");
+        let old = if default.try_exists()? { Some(fs::read(default)?) } else { None };
+        let mut config = String::from("vcl 4.1;\nbackend default { .host = \"127.0.0.1\"; .port = \"8080\"; }\n");
+        let mut paths = fs::read_dir(dir)?.map(|e| e.map(|f| f.path())).collect::<Result<Vec<_>, _>>()?;
+        paths.sort();
+        for path in paths {
+            if path != target && path.extension().is_some_and(|s| s == "vcl") {
+                let content = fs::read_to_string(path)?;
+                if content.starts_with("# Nuvra site ") { config.push_str(&content); }
+            }
+        }
+        let mut rules = String::new();
         if site.varnish.enabled {
-            let vcl = render_varnish_vcl(&site.domain, &site.varnish);
-            fs::write(&site_vcl_path, vcl)?;
-        } else if site_vcl_path.exists() {
-            fs::remove_file(&site_vcl_path)?;
-        }
-
-        let mut includes = String::new();
-        if let Ok(entries) = fs::read_dir(sites_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("vcl"))
-                .collect();
-            paths.sort();
-            for p in paths {
-                includes.push_str(&format!("include \"{}\";\n", p.display()));
+            for host in std::iter::once(&site.domain).chain(site.aliases.iter()) {
+                rules.push_str(&render_varnish_vcl(host, &site.varnish));
             }
         }
-        let default_vcl = format!(
-            "vcl 4.1;\n\nbackend default {{\n    .host = \"127.0.0.1\";\n    .port = \"8080\";\n}}\n\n{}",
-            includes
-        );
-        fs::write("/etc/varnish/default.vcl", default_vcl)?;
-
-        if Path::new("/usr/sbin/varnishd").exists() {
-            if let Err(e) = Self::run_cmd("/usr/sbin/varnishd", &["-C", "-f", "/etc/varnish/default.vcl"]) {
-                if let Some(prev) = prev_site_vcl {
-                    let _ = fs::write(&site_vcl_path, prev);
-                } else {
-                    let _ = fs::remove_file(&site_vcl_path);
-                }
-                if let Some(prev_def) = prev_default_vcl {
-                    let _ = fs::write("/etc/varnish/default.vcl", prev_def);
-                }
-                return Err(e);
+        config.push_str(&rules);
+        let tmp = default.with_extension("vcl.tmp");
+        fs::write(&tmp, config)?;
+        Self::run_cmd("varnishd", &["-C", "-f", "/etc/varnish/default.vcl.tmp"])?;
+        fs::rename(&tmp, default)?;
+        let result = Self::run_cmd("systemctl", &["reload", "varnish"])
+            .and_then(|_| Ok(fs::write(&target, rules)?));
+        if let Err(e) = result {
+            if let Some(content) = old {
+                fs::write(default, content)?;
+                Self::run_cmd("systemctl", &["reload", "varnish"])?;
+            } else {
+                fs::remove_file(default)?;
             }
+            return Err(e);
         }
-        Self::run_cmd("systemctl", &["reload", "varnish"])?;
         Ok(())
     }
 
@@ -558,6 +656,70 @@ impl SystemBackend for LinuxSystemBackend {
         Ok(format!("Purged Varnish for {}", domain))
     }
 
+    fn refresh_certificate_dates(&self, site: &Site, cert: &mut SslCertificate) -> BackendResult<()> {
+        let path = format!("/etc/nginx/ssl/{}/fullchain.pem", site.domain);
+        let text = Self::run_cmd("openssl", &["x509", "-in", &path, "-noout", "-dates"])?;
+        let parse = |prefix: &str| -> BackendResult<String> {
+            let value = text.lines().find_map(|s| s.strip_prefix(prefix))
+                .ok_or_else(|| BackendError::CommandFailed("Missing certificate date".into()))?;
+            let date = chrono::NaiveDateTime::parse_from_str(value, "%b %e %H:%M:%S %Y GMT")
+                .map_err(|e| BackendError::CommandFailed(e.to_string()))?;
+            Ok(date.and_utc().to_rfc3339())
+        };
+        cert.valid_from = parse("notBefore=")?;
+        cert.valid_until = parse("notAfter=")?;
+        Ok(())
+    }
+
+    fn activate_certificate(&self, site: &Site, cert: &mut SslCertificate) -> BackendResult<String> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(format!("/etc/nginx/ssl/{}", site.domain));
+        fs::create_dir_all(&dir)?;
+        let names = ["fullchain.pem", "privkey.pem"];
+        let backup = dir.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&backup)?;
+        for name in names {
+            let path = dir.join(name);
+            if path.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&path)?, backup.join(name))?;
+            } else if path.try_exists()? {
+                fs::hard_link(&path, backup.join(name))?;
+            }
+        }
+        let result = (|| {
+            if cert.is_letsencrypt {
+                let live = PathBuf::from(format!("/etc/letsencrypt/live/{}", site.domain));
+                for name in names {
+                    let tmp = backup.join("next");
+                    std::os::unix::fs::symlink(live.join(name), &tmp)?;
+                    fs::rename(tmp, dir.join(name))?;
+                }
+            } else {
+                self.write_ssl_files(&site.domain, &cert.cert_pem, &cert.key_pem, cert.chain_pem.as_deref())?;
+            }
+            self.refresh_certificate_dates(site, cert)?;
+            let chain = dir.join(names[0]);
+            let key = dir.join(names[1]);
+            let vhost = crate::templates::render_vhost(site, Some((&chain.to_string_lossy(), &key.to_string_lossy())));
+            self.write_vhost_and_reload(&site.domain, &vhost)?;
+            Ok(vhost)
+        })();
+        if result.is_err() {
+            for name in names {
+                let prev = backup.join(name);
+                if prev.is_symlink() || prev.try_exists()? {
+                    fs::rename(prev, dir.join(name))?;
+                } else if dir.join(name).is_symlink() || dir.join(name).try_exists()? {
+                    fs::remove_file(dir.join(name))?;
+                }
+            }
+            Self::run_cmd("systemctl", &["reload", "nginx"])?;
+        }
+        fs::remove_dir_all(backup)?;
+        result
+    }
+
     fn issue_letsencrypt_ssl(&self, site: &Site) -> BackendResult<SslCertificate> {
         Self::run_cmd(
             "certbot",
@@ -567,39 +729,22 @@ impl SystemBackend for LinuxSystemBackend {
                 "--non-interactive",
                 "--agree-tos",
                 "--register-unsafely-without-email",
+                "--cert-name", &site.domain,
+                "--deploy-hook", "nginx -t && systemctl reload nginx",
                 "-d",
                 &site.domain,
             ],
         )?;
         let le_dir = PathBuf::from(format!("/etc/letsencrypt/live/{}", site.domain));
-        let fullchain_path = le_dir.join("fullchain.pem");
-        let cert_pem = fs::read_to_string(&fullchain_path)?;
+        let cert_pem = fs::read_to_string(le_dir.join("fullchain.pem"))?;
         let key_pem = fs::read_to_string(le_dir.join("privkey.pem"))?;
         let now = chrono::Utc::now();
-        let valid_until = Command::new("openssl")
-            .args(["x509", "-enddate", "-noout", "-in", &fullchain_path.to_string_lossy()])
-            .output()
-            .ok()
-            .and_then(|out| {
-                if !out.status.success() {
-                    return None;
-                }
-                let s = String::from_utf8_lossy(&out.stdout);
-                let raw = s.trim().strip_prefix("notAfter=")?.trim();
-                // OpenSSL outputs e.g. "Mar 16 02:30:00 2027 GMT"
-                let norm = raw.trim_end_matches("GMT").trim();
-                chrono::NaiveDateTime::parse_from_str(norm, "%b %e %H:%M:%S %Y")
-                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(norm, "%b %d %H:%M:%S %Y"))
-                    .ok()
-                    .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc).to_rfc3339())
-            })
-            .unwrap_or_else(|| (now + chrono::Duration::days(90)).to_rfc3339());
         Ok(SslCertificate {
             id: uuid::Uuid::new_v4().to_string(),
             site_id: site.id.clone(),
             issuer: "Let's Encrypt".to_string(),
             valid_from: now.to_rfc3339(),
-            valid_until,
+            valid_until: (now + chrono::Duration::days(90)).to_rfc3339(),
             sans: vec![site.domain.clone()],
             is_letsencrypt: true,
             cert_pem,
@@ -709,7 +854,7 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn run_backup(&self, config: &BackupConfig) -> BackendResult<(u64, String)> {
-        crate::backup::run_full_backup(config, &[], &[])
+        crate::backup::run_full_backup(self, config, &[], &[])
     }
 
     fn test_backup_destination(&self, config: &BackupConfig, target: &str) -> BackendResult<String> {
@@ -722,7 +867,7 @@ impl SystemBackend for LinuxSystemBackend {
         sites: &[Site],
         db_records: &[crate::models::Database],
     ) -> BackendResult<(u64, String)> {
-        crate::backup::run_full_backup(config, sites, db_records)
+        crate::backup::run_full_backup(self, config, sites, db_records)
     }
 
     fn run_full_backup_with_progress(
@@ -732,7 +877,7 @@ impl SystemBackend for LinuxSystemBackend {
         db_records: &[crate::models::Database],
         on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
     ) -> BackendResult<(u64, String)> {
-        crate::backup::run_full_backup_with_progress(config, sites, db_records, on_progress)
+        crate::backup::run_full_backup_with_progress(self, config, sites, db_records, on_progress)
     }
 
     fn run_site_backup_with_progress(
@@ -747,7 +892,7 @@ impl SystemBackend for LinuxSystemBackend {
         on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
     ) -> BackendResult<(u64, String, String)> {
         crate::backup::run_site_backup_with_progress(
-            config,
+            self, config,
             site,
             db_records,
             remote_ids,
@@ -787,8 +932,10 @@ impl SystemBackend for LinuxSystemBackend {
         source: &str,
         snapshot_name: &str,
         target_domains: Option<&[String]>,
+        existing: &[Site],
+        databases: &[crate::models::Database],
     ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
-        crate::backup::restore_backup_snapshot(self, config, source, snapshot_name, target_domains)
+        crate::backup::restore_backup_snapshot(self, config, source, snapshot_name, target_domains, existing, databases)
     }
 
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {
@@ -1038,7 +1185,8 @@ impl SystemBackend for LinuxSystemBackend {
         }
         let _ = fs::remove_file(htdocs.join(".maintenance"));
         let _ = fs::remove_file(htdocs.join("wp-content/object-cache.php"));
-        let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass, "127.0.0.1");
+        let wp_config = wordpress::generate_wp_config(db_name, db_user, db_pass,
+            &self.sql_endpoint(db_name)?.map(|e| format!("{}:{}", e.host, e.port)).unwrap_or_else(|| "127.0.0.1".into()));
         fs::write(htdocs.join("wp-config.php"), wp_config)?;
         let htdocs_str = htdocs.to_string_lossy().to_string();
         if Path::new("/usr/local/bin/wp").exists() || Path::new("/usr/bin/wp").exists() {
@@ -1069,80 +1217,27 @@ impl SystemBackend for LinuxSystemBackend {
     }
 
     fn create_db_and_user(&self, db_name: &str, db_user: Option<&str>, db_pass: Option<&str>) -> BackendResult<String> {
-        self.create_db_with_options(db_name, "utf8mb4", None, db_user, db_pass)
-    }
-
-    fn create_db_with_options(
-        &self,
-        db_name: &str,
-        charset: &str,
-        target_conn: Option<(&str, u16, &str, &str)>,
-        db_user: Option<&str>,
-        db_pass: Option<&str>,
-    ) -> BackendResult<String> {
         validate_db_name(db_name)?;
-        let (cs, coll) = match charset.trim().to_ascii_lowercase().as_str() {
-            "utf8" | "utf8mb3" => ("utf8mb3", "utf8mb3_unicode_ci"),
-            "latin1" => ("latin1", "latin1_swedish_ci"),
-            _ => ("utf8mb4", "utf8mb4_unicode_ci"),
-        };
-        let mut sql = format!(
-            "CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET {} COLLATE {};\n",
-            db_name, cs, coll
-        );
+        let mut sql = format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n", db_name);
         if let (Some(u), Some(p)) = (db_user, db_pass) {
             if !u.is_empty() {
                 validate_db_name(u)?;
                 let escaped_p = Self::escape_mysql_literal(p)?;
-                let host_grant = if target_conn.is_some() { "%" } else { "localhost" };
-                sql.push_str(&format!(
-                    "CREATE USER IF NOT EXISTS '{u}'@'{hg}' IDENTIFIED BY '{p}';\n\
-                     CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
-                     ALTER USER IF EXISTS '{u}'@'{hg}' IDENTIFIED BY '{p}';\n\
-                     ALTER USER IF EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
-                     GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'{hg}';\n\
-                     GRANT ALL PRIVILEGES ON `{db}`.* TO '{u}'@'127.0.0.1';\n\
-                     FLUSH PRIVILEGES;\n",
-                    u = u,
-                    p = escaped_p,
-                    db = db_name,
-                    hg = host_grant
-                ));
+                for host in self.account_hosts(db_name)? {
+                    sql.push_str(&format!(
+                        "CREATE USER IF NOT EXISTS '{u}'@'{host}' IDENTIFIED BY '{escaped_p}';\n\
+                         GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{u}'@'{host}';\n"));
+                }
             }
         }
-        if let Some((host, port, master_user, master_pass)) = target_conn {
-            let mysql_bin = Self::resolve_trusted_bin("mysql");
-            let port_str = port.to_string();
-            let mut child = Command::new(&mysql_bin)
-                .env("MYSQL_PWD", master_pass)
-                .args(["-h", host, "-P", port_str.as_str(), "-u", master_user])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(sql.as_bytes())?;
-            }
-            let out = child.wait_with_output()?;
-            if !out.status.success() {
-                return Err(BackendError::CommandFailed(format!(
-                    "Remote MariaDB/MySQL ({}:{}) error: {}",
-                    host,
-                    port,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
-            Ok(format!("Created database '{}' ({}) on {}:{}", db_name, cs, host, port))
-        } else {
-            Self::run_mysql_sql(&sql)?;
-            Ok(format!("Created MariaDB/MySQL database '{}' ({})", db_name, cs))
-        }
+        self.run_mysql_sql(db_name, &sql)?;
+        Ok(format!("Created MariaDB/MySQL database '{}'", db_name))
     }
 
     fn drop_db(&self, db_name: &str) -> BackendResult<String> {
         validate_db_name(db_name)?;
         let sql = format!("DROP DATABASE IF EXISTS `{}`;\n", db_name);
-        Self::run_mysql_sql(&sql)?;
+        self.run_mysql_sql(db_name, &sql)?;
         Ok(format!("Dropped database '{}'", db_name))
     }
 
@@ -1151,27 +1246,33 @@ impl SystemBackend for LinuxSystemBackend {
         validate_db_name(db_user)?;
         let privs = if read_only { "SELECT" } else { "ALL PRIVILEGES" };
         let escaped_p = Self::escape_mysql_literal(db_pass)?;
-        let sql = format!(
-            "CREATE USER IF NOT EXISTS '{u}'@'localhost' IDENTIFIED BY '{p}';\n\
-             CREATE USER IF NOT EXISTS '{u}'@'127.0.0.1' IDENTIFIED BY '{p}';\n\
-             GRANT {privs} ON `{db}`.* TO '{u}'@'localhost';\n\
-             GRANT {privs} ON `{db}`.* TO '{u}'@'127.0.0.1';\n\
-             FLUSH PRIVILEGES;\n",
-            u = db_user, p = escaped_p, privs = privs, db = db_name
-        );
-        Self::run_mysql_sql(&sql)?;
+        let mut sql = String::new();
+        for host in self.account_hosts(db_name)? {
+            sql.push_str(&format!(
+                "CREATE USER IF NOT EXISTS '{db_user}'@'{host}' IDENTIFIED BY '{escaped_p}';\n\
+                 GRANT {privs} ON `{db_name}`.* TO '{db_user}'@'{host}';\n"));
+        }
+        self.run_mysql_sql(db_name, &sql)?;
         Ok(format!("Granted {} to '{}' on '{}'", privs, db_user, db_name))
     }
 
     fn drop_db_user(&self, db_user: &str) -> BackendResult<String> {
+        self.drop_database_user("", db_user)
+    }
+
+    fn drop_database_user(&self, db_name: &str, db_user: &str) -> BackendResult<String> {
         validate_db_name(db_user)?;
-        let sql = format!("DROP USER IF EXISTS '{}'@'localhost';\nDROP USER IF EXISTS '{}'@'127.0.0.1';\nFLUSH PRIVILEGES;\n", db_user, db_user);
-        Self::run_mysql_sql(&sql)?;
-        Ok(format!("Dropped DB user '{}'", db_user))
+        for host in self.account_hosts(db_name)? {
+            self.run_mysql_sql(db_name, &format!("DROP USER IF EXISTS '{db_user}'@'{host}';"))?;
+        }
+        Ok(format!("Dropped DB user '{db_user}'"))
     }
 
     fn create_pma_sso_session(&self, db_name: &str, read_only: bool) -> BackendResult<Option<(String, String)>> {
         validate_db_name(db_name)?;
+        if self.sql_endpoint(db_name)?.is_some() {
+            return Err(BackendError::CommandFailed("phpMyAdmin on this panel supports local databases only".into()));
+        }
         // Prune expired SSO users older than 30 minutes
         static PMA_SSO_USERS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, std::time::Instant)>>> =
             std::sync::OnceLock::new();
@@ -1207,7 +1308,7 @@ impl SystemBackend for LinuxSystemBackend {
             privs = privs,
             db = db_name
         );
-        Self::run_mysql_sql(&sql)?;
+        self.run_mysql_sql(db_name, &sql)?;
         if let Ok(mut guard) = store.lock() {
             guard.push((sso_user.clone(), std::time::Instant::now()));
         }
@@ -1217,9 +1318,8 @@ impl SystemBackend for LinuxSystemBackend {
     fn export_db(&self, db_name: &str, dest_path: &Path) -> BackendResult<String> {
         validate_db_name(db_name)?;
         let out_file = fs::File::create(dest_path)?;
-        let dump_bin = Self::resolve_trusted_bin("mysqldump");
-        let out = Command::new(&dump_bin)
-            .args(["-u", "root", "--single-transaction", db_name])
+        let out = self.client("mysqldump", db_name)?
+            .args(["--single-transaction", db_name])
             .stdout(Stdio::from(out_file))
             .stderr(Stdio::piped())
             .output()?;
@@ -1264,14 +1364,8 @@ impl SystemBackend for LinuxSystemBackend {
         if let Some(cb) = on_progress {
             cb(1, "Preparing MariaDB session for large import...");
         }
-        // Best-effort raise server max_allowed_packet to >= 256MB for large WordPress serialized rows
-        let _ = Self::run_mysql_sql("SET GLOBAL max_allowed_packet = GREATEST(@@GLOBAL.max_allowed_packet, 268435456);");
-
-        let mysql_bin = Self::resolve_trusted_bin("mysql");
-        let mut child = Command::new(&mysql_bin)
+        let mut child = self.client("mysql", db_name)?
             .args([
-                "-u",
-                "root",
                 "--max_allowed_packet=512M",
                 "--default-character-set=utf8mb4",
                 "--init-command=SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO'; SET SESSION foreign_key_checks=0; SET SESSION unique_checks=0;",
@@ -1421,9 +1515,13 @@ impl SystemBackend for LinuxSystemBackend {
             Some(c) if !c.trim().is_empty() => format!("{}\n{}\n", cert_pem.trim(), c.trim()),
             _ => format!("{}\n", cert_pem.trim()),
         };
-        fs::write(&cert_path, full)?;
-        fs::write(&key_path, key_pem)?;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        for (path, data) in [(&cert_path, full.as_bytes()), (&key_path, key_pem.as_bytes())] {
+            let tmp = dir.join(uuid::Uuid::new_v4().to_string());
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(data)?;
+            fs::rename(tmp, path)?;
+        }
         Ok((
             cert_path.to_string_lossy().to_string(),
             key_path.to_string_lossy().to_string(),
@@ -1521,20 +1619,12 @@ impl SystemBackend for LinuxSystemBackend {
         let mut child = Command::new("crontab")
             .args(["-u", &site.site_user, "-"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(content.as_bytes())?;
         }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(BackendError::CommandFailed(if err_msg.is_empty() {
-                format!("crontab sync failed for '{}'", site.site_user)
-            } else {
-                format!("crontab sync failed for '{}': {}", site.site_user, err_msg)
-            }));
+        if !child.wait()?.success() {
+            return Err(BackendError::CommandFailed("Failed to install crontab".into()));
         }
         Ok(())
     }

@@ -35,7 +35,7 @@ async fn main() {
 
     #[cfg(unix)]
     let backend: Arc<dyn SystemBackend> = if std::env::var("NUVRA_MODE").as_deref() == Ok("linux") {
-        Arc::new(nuvra_core::linux_backend::LinuxSystemBackend::new(data_dir.clone()))
+        Arc::new(nuvra_core::linux_backend::LinuxSystemBackend::new(data_dir.clone()).with_directory(Arc::new(db.clone())))
     } else {
         create_backend(data_dir.clone())
     };
@@ -93,7 +93,6 @@ async fn main() {
         db: db.clone(),
         backend,
         metrics_tx,
-        data_dir,
         server_settings: Arc::new(tokio::sync::RwLock::new(cached_settings)),
         login_limiter: Arc::new(auth::LoginRateLimiter::new()),
         download_tickets: Arc::new(auth::DownloadTicketStore::new()),
@@ -113,9 +112,9 @@ async fn main() {
     });
 
     // Background scheduled backup queue + NTP-aligned tick runner (checks every 15s, never blocks on upload)
+    #[derive(serde::Serialize, serde::Deserialize)]
     enum ScheduledJob {
         Site {
-            job_id: String,
             site_id: String,
             domain: String,
             remote_ids: Vec<String>,
@@ -125,27 +124,28 @@ async fn main() {
         },
         LegacyFull,
     }
-    let (backup_tx, mut backup_rx) = tokio::sync::mpsc::unbounded_channel::<ScheduledJob>();
-    if let Ok(pending) = app_state.db.list_pending_backups() {
-        for p in pending {
-            tracing::info!("Recovering pending scheduled backup for {} ({})", p.domain, p.job_id);
-            let _ = backup_tx.send(ScheduledJob::Site {
-                job_id: p.job_id,
-                site_id: p.site_id,
-                domain: p.domain,
-                remote_ids: p.remote_ids,
-                include_databases: p.include_databases,
-                retention_count: p.retention_count,
-                folder: p.folder,
-            });
-        }
-    }
     let worker_state = app_state.clone();
     tokio::spawn(async move {
-        while let Some(job) = backup_rx.recv().await {
+        loop {
+            let (key, payload) = match worker_state.db.next_backup() {
+                Ok(Some(job)) => job,
+                other => {
+                    if let Err(e) = other { tracing::error!("Backup queue: {e}"); }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+            };
+            let _permit = routes::admin::BACKUP_LOCK.lock().await;
+            let job = match serde_json::from_str::<ScheduledJob>(&payload) {
+                Ok(job) => job,
+                Err(e) => {
+                    tracing::error!("Invalid scheduled job {key}: {e}");
+                    if let Err(e) = worker_state.db.finish_backup(&key) { tracing::error!("{e}"); }
+                    continue;
+                }
+            };
             match job {
                 ScheduledJob::Site {
-                    job_id,
                     site_id,
                     domain,
                     remote_ids,
@@ -168,12 +168,17 @@ async fn main() {
                         Ok(run) => tracing::info!("Scheduled backup finished for {}: {}", domain, run.message),
                         Err(e) => tracing::error!("Scheduled backup failed for {}: {}", domain, e),
                     }
-                    let _ = worker_state.db.remove_pending_backup(&job_id);
                 }
                 ScheduledJob::LegacyFull => {
                     tracing::info!("Scheduled legacy full backup starting");
-                    let _ = routes::admin::execute_full_backup_job(&worker_state).await;
+                    if let Err(e) = routes::admin::execute_full_backup_job(&worker_state).await {
+                        tracing::error!("Scheduled full backup failed: {e}");
+                    }
                 }
+            }
+            while let Err(e) = worker_state.db.finish_backup(&key) {
+                tracing::error!("Cannot finish backup job {key}: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
     });
@@ -219,33 +224,25 @@ async fn main() {
                         _ => false,
                     };
                     if day_matches {
-                        last_ran_per_site.insert(sched.site_id.clone(), cur_key);
                         let folder = if sched.folder_name.trim().is_empty() {
                             None
                         } else {
                             Some(sched.folder_name.clone())
                         };
-                        let job_id = uuid::Uuid::new_v4().to_string();
-                        let pending_rec = nuvra_core::models::PendingBackupJob {
-                            job_id: job_id.clone(),
-                            site_id: sched.site_id.clone(),
-                            domain: sched.domain.clone(),
-                            remote_ids: sched.remote_ids.clone(),
-                            include_databases: sched.include_databases,
-                            retention_count: sched.retention_count,
-                            folder: folder.clone(),
-                            queued_at: chrono::Utc::now().to_rfc3339(),
-                        };
-                        let _ = sched_state.db.enqueue_pending_backup(&pending_rec);
-                        let _ = backup_tx.send(ScheduledJob::Site {
-                            job_id,
+                        let job = ScheduledJob::Site {
                             site_id: sched.site_id.clone(),
                             domain: sched.domain.clone(),
                             remote_ids: sched.remote_ids.clone(),
                             include_databases: sched.include_databases,
                             retention_count: sched.retention_count,
                             folder,
-                        });
+                        };
+                        let key = format!("{}:{cur_key:?}", sched.site_id);
+                        match serde_json::to_string(&job).map_err(nuvra_db::DbError::from)
+                            .and_then(|payload| sched_state.db.enqueue_backup(&key, &payload)) {
+                            Ok(()) => { last_ran_per_site.insert(sched.site_id.clone(), cur_key); }
+                            Err(e) => tracing::error!("Cannot enqueue {key}: {e}"),
+                        }
                     }
                 }
                 continue;
@@ -279,8 +276,12 @@ async fn main() {
                 && field_matches(parts[3], now.month())
                 && (field_matches(parts[4], dow) || (dow == 0 && field_matches(parts[4], 7)))
             {
-                last_ran_legacy = Some(cur_key);
-                let _ = backup_tx.send(ScheduledJob::LegacyFull);
+                let key = format!("full:{cur_key:?}");
+                match serde_json::to_string(&ScheduledJob::LegacyFull).map_err(nuvra_db::DbError::from)
+                    .and_then(|payload| sched_state.db.enqueue_backup(&key, &payload)) {
+                    Ok(()) => last_ran_legacy = Some(cur_key),
+                    Err(e) => tracing::error!("Cannot enqueue {key}: {e}"),
+                }
             }
         }
     });

@@ -621,7 +621,7 @@
   }
 </script>
 
-<svelte:window onclick={() => (showUserMenu = false)} />
+<svelte:window onclick={(e) => { if (!(e.target as Element)?.closest?.('[data-user-menu]')) showUserMenu = false; }} />
 
 <div class="min-h-screen bg-[#F4F7F8] text-slate-900 dark:bg-[#0A1014] dark:text-slate-100">
   {#if toast}
@@ -1035,7 +1035,7 @@
 
               {#if showUserMenu}
                 <div
-                  onclick={(e) => e.stopPropagation()}
+                  data-user-menu
                   class="absolute right-0 z-50 mt-2 w-64 overflow-hidden rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-2xl backdrop-blur-md dark:border-slate-700/80 dark:bg-[#11191D]/95"
                 >
                   <!-- Account Header -->
@@ -1468,6 +1468,7 @@
               {#key selectedSite.id}
                 <SiteDetail
                   site={selectedSite}
+                  isAdmin={user?.role === 'admin'}
                   tab={siteTab}
                   onTabChange={(t) => (siteTab = t)}
                   onBack={() => {

@@ -110,6 +110,13 @@ impl Db {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS scheduled_backups (
+                job_key TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                queued_at INTEGER NOT NULL,
+                finished_at INTEGER
+            );
+
             CREATE TABLE IF NOT EXISTS db_servers (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -252,7 +259,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
 
         let db_srv_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM db_servers", [], |r| r.get(0))?;
+            conn.query_row("SELECT COUNT(*) FROM db_servers WHERE is_local=1", [], |r| r.get(0))?;
         if db_srv_count == 0 {
             let random_master_pw = format!("Nvr!{}", Uuid::new_v4().simple());
             let enc_pw = self.crypto.encrypt(&random_master_pw)?;
@@ -263,6 +270,23 @@ impl Db {
             )?;
         }
 
+        // Older builds always executed SQL locally even when the UI recorded a remote ID.
+        // Preserve the original label for reconciliation; never redirect historical writes.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS legacy_database_targets (
+                database_id TEXT PRIMARY KEY, recorded_server_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS nuvra_migrations (name TEXT PRIMARY KEY);"
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO nuvra_migrations(name) VALUES ('sql-routing-v1')", [])? == 1 {
+            tx.execute("INSERT INTO legacy_database_targets(database_id,recorded_server_id)
+                SELECT id, db_server_id FROM databases WHERE db_server_id NOT IN
+                (SELECT id FROM db_servers WHERE is_local=1)", [])?;
+            tx.execute("UPDATE databases SET db_server_id=(SELECT id FROM db_servers WHERE is_local=1 LIMIT 1)
+                WHERE id IN (SELECT database_id FROM legacy_database_targets)", [])?;
+        }
+        tx.commit()?;
         let _ = conn.execute("ALTER TABLE sites ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1", []);
 
         let fw_count: i64 =
