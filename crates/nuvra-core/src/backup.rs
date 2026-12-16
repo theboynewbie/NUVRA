@@ -1788,8 +1788,10 @@ fn sync_wp_config_db(root_path: &Path, db_name: &str, db_user: &str, db_pass: &s
     }
     let updated = format!("{}\n", out_lines.join("\n"));
     if fs::write(&wp_cfg, updated).is_ok() {
+        let owner = format!("{}:{}", site_user, site_user);
+        let cfg_str = wp_cfg.to_string_lossy().to_string();
         let _ = Command::new("chown")
-            .args([&format!("{}:{}", site_user, site_user), &wp_cfg.to_string_lossy()])
+            .args([owner.as_str(), cfg_str.as_str()])
             .status();
     }
 }
