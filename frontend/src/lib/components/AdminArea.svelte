@@ -531,13 +531,9 @@
     clean.base_path = (clean.base_path || 'NUVRA').trim() || 'NUVRA';
     clean.ftp_port = Number(clean.ftp_port) || (clean.ftp_protocol === 'sftp' ? 22 : 21);
     const list: any[] = [...(backupCfg.remotes || [])];
-    if (isNew) {
-      list.push(clean);
-    } else {
-      const idx = list.findIndex((r) => r.id === clean.id);
-      if (idx >= 0) list[idx] = clean;
-      else list.push(clean);
-    }
+    const idx = list.findIndex((r) => r.id === clean.id);
+    if (idx >= 0) list[idx] = clean;
+    else list.push(clean);
     backupCfg.remotes = list;
     remoteModal = null;
     await saveBackupCfg();
@@ -638,6 +634,9 @@
         if (idx >= 0) list[idx] = clean;
         else list.push(clean);
         backupCfg.remotes = list;
+        if (remoteModal && remoteModal.id === clean.id) {
+          remoteModal.isNew = false;
+        }
         await api('/admin/backups/config', {
           method: 'PUT',
           body: JSON.stringify(buildBackupPayload()),
@@ -653,26 +652,42 @@
           remote_id: targetRemote ? targetRemote.id : null,
         }),
       });
-      const onMsg = async (ev: MessageEvent) => {
-        if (ev.data?.type === 'nuvra-gdrive-connected') {
-          window.removeEventListener('message', onMsg);
-          const refreshed = await api('/admin/backups/config');
-          backupCfg = {
-            ...refreshed,
-            remotes: refreshed.remotes || [],
-            site_schedules: refreshed.site_schedules || [],
-          };
-          syncSiteSchedulesWithSites();
-          if (remoteModal && targetRemote && remoteModal.id === targetRemote.id) {
-            const updated = (backupCfg.remotes || []).find((r: any) => r.id === targetRemote.id);
-            if (updated) remoteModal = { ...updated, isNew: false };
-          }
-          onNotify('Google Drive connected successfully!');
-          probeRemotes();
-          refreshSnapshots();
+      let handled = false;
+      const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('nuvra-gdrive-oauth') : null;
+      const finishOAuth = async () => {
+        if (handled) return;
+        handled = true;
+        window.removeEventListener('message', onMsg);
+        window.removeEventListener('storage', onStorage);
+        if (bc) bc.close();
+        const refreshed = await api('/admin/backups/config');
+        backupCfg = {
+          ...refreshed,
+          remotes: refreshed.remotes || [],
+          site_schedules: refreshed.site_schedules || [],
+        };
+        syncSiteSchedulesWithSites();
+        if (remoteModal && targetRemote && remoteModal.id === targetRemote.id) {
+          const updated = (backupCfg.remotes || []).find((r: any) => r.id === targetRemote.id);
+          if (updated) remoteModal = { ...updated, isNew: false };
         }
+        onNotify('Google Drive connected successfully!');
+        probeRemotes();
+        refreshSnapshots();
+      };
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.data?.type === 'nuvra-gdrive-connected') finishOAuth();
+      };
+      const onStorage = (ev: StorageEvent) => {
+        if (ev.key === 'nuvra-gdrive-connected') finishOAuth();
       };
       window.addEventListener('message', onMsg);
+      window.addEventListener('storage', onStorage);
+      if (bc) {
+        bc.onmessage = (ev: MessageEvent) => {
+          if (ev.data?.type === 'nuvra-gdrive-connected') finishOAuth();
+        };
+      }
       window.open(res.auth_url, 'nuvra-gdrive-oauth', 'width=540,height=680');
     } catch (e: any) {
       onNotify(e.message, true);

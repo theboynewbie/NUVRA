@@ -262,9 +262,12 @@ fn build_rclone_conf(rclone_bin: &str, config: &BackupConfig) -> BackendResult<T
         content.push('\n');
     }
 
+    let mut seen_sections = std::collections::HashSet::new();
     for remote in &effective_remotes(config) {
         let sec = rclone_section_name(&remote.id);
-        append_remote_ini(&mut content, rclone_bin, &sec, remote)?;
+        if seen_sections.insert(sec.clone()) {
+            append_remote_ini(&mut content, rclone_bin, &sec, remote)?;
+        }
     }
 
     fs::write(&conf_path, content)?;

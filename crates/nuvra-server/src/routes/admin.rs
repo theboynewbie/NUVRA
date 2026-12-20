@@ -325,9 +325,21 @@ fn merge_redacted_backup_secrets(incoming: &mut BackupConfig, existing: &BackupC
     if incoming.gdrive_client_secret == REDACTED_SECRET {
         incoming.gdrive_client_secret = existing.gdrive_client_secret.clone();
     }
-    if incoming.gdrive_token_json == REDACTED_SECRET {
+    if incoming.gdrive_token_json == REDACTED_SECRET
+        || (incoming.gdrive_auth_mode == "oauth" && incoming.gdrive_token_json.trim().is_empty())
+    {
         incoming.gdrive_token_json = existing.gdrive_token_json.clone();
     }
+    // Deduplicate incoming remotes by id (keeping the latest entry)
+    let mut deduped: Vec<BackupRemote> = Vec::with_capacity(incoming.remotes.len());
+    for r in incoming.remotes.drain(..) {
+        if let Some(pos) = deduped.iter().position(|x| x.id == r.id) {
+            deduped[pos] = r;
+        } else {
+            deduped.push(r);
+        }
+    }
+    incoming.remotes = deduped;
     for r in &mut incoming.remotes {
         if let Some(prev) = existing.remotes.iter().find(|e| e.id == r.id) {
             if r.ftp_password == REDACTED_SECRET {
@@ -336,7 +348,9 @@ fn merge_redacted_backup_secrets(incoming: &mut BackupConfig, existing: &BackupC
             if r.gdrive_client_secret == REDACTED_SECRET {
                 r.gdrive_client_secret = prev.gdrive_client_secret.clone();
             }
-            if r.gdrive_token_json == REDACTED_SECRET {
+            if r.gdrive_token_json == REDACTED_SECRET
+                || (r.gdrive_auth_mode == "oauth" && r.gdrive_token_json.trim().is_empty())
+            {
                 r.gdrive_token_json = prev.gdrive_token_json.clone();
             }
         }
@@ -1027,7 +1041,12 @@ pub async fn gdrive_oauth_callback(
                 "<html><body style='font-family:sans-serif;padding:24px;text-align:center'>\
                  <h2>Google Drive Connected!</h2>\
                  <p>You can close this window and return to NUVRA.</p>\
-                 <script>if(window.opener){window.opener.postMessage({type:'nuvra-gdrive-connected'},window.location.origin);}setTimeout(()=>window.close(),1000);</script>\
+                 <script>\
+                 try{if(window.opener){window.opener.postMessage({type:'nuvra-gdrive-connected'},window.location.origin);}}catch(e){}\
+                 try{new BroadcastChannel('nuvra-gdrive-oauth').postMessage({type:'nuvra-gdrive-connected'});}catch(e){}\
+                 try{localStorage.setItem('nuvra-gdrive-connected',String(Date.now()));}catch(e){}\
+                 setTimeout(()=>window.close(),1000);\
+                 </script>\
                  </body></html>".into(),
             )
         }
