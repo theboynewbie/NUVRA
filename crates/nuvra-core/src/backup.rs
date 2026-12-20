@@ -753,6 +753,57 @@ fn verify_upload(bin: &str, conf: &Path, dst: &str, size: u64) -> BackendResult<
     Ok(())
 }
 
+fn append_site_files_to_tar(
+    raw_tar_path: &Path,
+    domain: &str,
+    htdocs: &Path,
+    excludes: &[String],
+) -> BackendResult<()> {
+    let mut tar_args: Vec<String> = vec![
+        "-rf".into(),
+        raw_tar_path.to_string_lossy().to_string(),
+        "--warning=no-file-changed".into(),
+        "--warning=no-file-removed".into(),
+    ];
+    for excl in excludes {
+        let e = excl.trim();
+        if !e.is_empty() {
+            tar_args.push(format!("--exclude={}", e));
+        }
+    }
+    tar_args.push(format!("--transform=s,^\\.,sites/{}/files,", domain));
+    tar_args.push("-C".into());
+    tar_args.push(htdocs.to_string_lossy().to_string());
+    tar_args.push(".".into());
+    let out = Command::new("tar").args(&tar_args).output()?;
+    let code = out.status.code();
+    // GNU tar exit code 1 means non-fatal "file changed/removed as we read it" on live websites;
+    // exit code 2 (or any other failure) is a fatal archive/IO/permission/disk-full error.
+    if out.status.success() || code == Some(1) {
+        if code == Some(1) {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            if !msg.trim().is_empty() {
+                eprintln!("[nuvra-backup] tar live-file warning for {}: {}", domain, msg.trim());
+            }
+        }
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(BackendError::Archive(format!(
+            "Failed to append website files (tar exit {:?})",
+            code
+        )))
+    } else {
+        let short: String = detail.chars().take(300).collect();
+        Err(BackendError::Archive(format!(
+            "Failed to append website files (tar exit {:?}): {}",
+            code, short
+        )))
+    }
+}
+
 pub fn run_site_backup_with_progress(
     backend: &dyn SystemBackend,
     config: &BackupConfig,
@@ -827,36 +878,31 @@ pub fn run_site_backup_with_progress(
             &staging.to_string_lossy(),
             ".",
         ])
-        .status()?;
-    if !init_tar.success() {
-        return Err(BackendError::CommandFailed("Failed to initialize site backup archive".into()));
+        .output()?;
+    if !init_tar.status.success() {
+        let detail = String::from_utf8_lossy(&init_tar.stderr);
+        return Err(BackendError::CommandFailed(format!(
+            "Failed to initialize site backup archive: {}",
+            detail.trim()
+        )));
     }
     drop(_staging_guard);
 
     if has_files {
-        let mut tar_args: Vec<String> = vec!["-rf".into(), raw_tar_path.to_string_lossy().to_string()];
-        for excl in &config.excludes {
-            let e = excl.trim();
-            if !e.is_empty() {
-                tar_args.push(format!("--exclude={}", e));
-            }
-        }
-        tar_args.push(format!("--transform=s,^\\.,sites/{}/files,", site.domain));
-        tar_args.push("-C".into());
-        tar_args.push(htdocs.to_string_lossy().to_string());
-        tar_args.push(".".into());
-        if !Command::new("tar").args(&tar_args).status()?.success() {
-            return Err(BackendError::Archive("Failed to append website files".into()));
-        }
+        append_site_files_to_tar(&raw_tar_path, &site.domain, htdocs, &config.excludes)?;
     }
 
     let comp_bin = resolve_parallel_gzip();
     report(58, &format!("[{}] Compressing ({})...", site.domain, comp_bin));
-    let gzip_status = Command::new(comp_bin)
+    let gzip_out = Command::new(comp_bin)
         .args(["-f", &raw_tar_path.to_string_lossy()])
-        .status()?;
-    if !gzip_status.success() {
-        return Err(BackendError::CommandFailed("Failed to compress site backup archive".into()));
+        .output()?;
+    if !gzip_out.status.success() {
+        let detail = String::from_utf8_lossy(&gzip_out.stderr);
+        return Err(BackendError::CommandFailed(format!(
+            "Failed to compress site backup archive: {}",
+            detail.trim()
+        )));
     }
     let size_bytes = fs::metadata(&archive_path)?.len();
     if !Command::new("tar").arg("-tzf").arg(&archive_path).stdout(Stdio::null()).status()?.success() {
@@ -1006,11 +1052,13 @@ pub fn run_full_backup_with_progress(
             &staging.to_string_lossy(),
             ".",
         ])
-        .status()?;
-    if !init_tar.success() {
-        return Err(BackendError::CommandFailed(
-            "Failed to initialize backup archive".into(),
-        ));
+        .output()?;
+    if !init_tar.status.success() {
+        let detail = String::from_utf8_lossy(&init_tar.stderr);
+        return Err(BackendError::CommandFailed(format!(
+            "Failed to initialize backup archive: {}",
+            detail.trim()
+        )));
     }
     drop(_staging_guard);
 
@@ -1019,37 +1067,20 @@ pub fn run_full_backup_with_progress(
             continue;
         }
         let htdocs = Path::new(&entry.site.root_dir);
-        let mut tar_args: Vec<String> = vec![
-            "-rf".into(),
-            raw_tar_path.to_string_lossy().to_string(),
-        ];
-        for excl in &config.excludes {
-            let e = excl.trim();
-            if !e.is_empty() {
-                tar_args.push(format!("--exclude={}", e));
-            }
-        }
-        tar_args.push(format!(
-            "--transform=s,^\\.,sites/{}/files,",
-            entry.site.domain
-        ));
-        tar_args.push("-C".into());
-        tar_args.push(htdocs.to_string_lossy().to_string());
-        tar_args.push(".".into());
-        if !Command::new("tar").args(&tar_args).status()?.success() {
-            return Err(BackendError::Archive("Failed to append website files".into()));
-        }
+        append_site_files_to_tar(&raw_tar_path, &entry.site.domain, htdocs, &config.excludes)?;
     }
 
     let comp_bin = resolve_parallel_gzip();
     report(60, &format!("Compressing archive ({})...", comp_bin));
-    let gzip_status = Command::new(comp_bin)
+    let gzip_out = Command::new(comp_bin)
         .args(["-f", &raw_tar_path.to_string_lossy()])
-        .status()?;
-    if !gzip_status.success() {
-        return Err(BackendError::CommandFailed(
-            "Failed to compress backup archive".into(),
-        ));
+        .output()?;
+    if !gzip_out.status.success() {
+        let detail = String::from_utf8_lossy(&gzip_out.stderr);
+        return Err(BackendError::CommandFailed(format!(
+            "Failed to compress backup archive: {}",
+            detail.trim()
+        )));
     }
     let size_bytes = fs::metadata(&archive_path)?.len();
     if !Command::new("tar").arg("-tzf").arg(&archive_path).stdout(Stdio::null()).status()?.success() {

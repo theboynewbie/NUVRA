@@ -326,7 +326,9 @@ fn merge_redacted_backup_secrets(incoming: &mut BackupConfig, existing: &BackupC
         incoming.gdrive_client_secret = existing.gdrive_client_secret.clone();
     }
     if incoming.gdrive_token_json == REDACTED_SECRET
-        || (incoming.gdrive_auth_mode == "oauth" && incoming.gdrive_token_json.trim().is_empty())
+        || (incoming.gdrive_enabled
+            && incoming.gdrive_auth_mode == "oauth"
+            && incoming.gdrive_token_json.trim().is_empty())
     {
         incoming.gdrive_token_json = existing.gdrive_token_json.clone();
     }
@@ -371,6 +373,28 @@ pub async fn update_backup_config(
     require_admin(&auth)?;
     let existing = state.db.get_backup_config().unwrap_or_default();
     merge_redacted_backup_secrets(&mut cfg, &existing);
+    // If legacy-gdrive or legacy-ftp was deleted (or all remotes of that kind were removed),
+    // clear top-level legacy fields so get_backup_config() does not resurrect them on next read.
+    let had_legacy_gdrive = existing.remotes.iter().any(|r| r.id == "legacy-gdrive");
+    let has_legacy_gdrive = cfg.remotes.iter().any(|r| r.id == "legacy-gdrive");
+    if (had_legacy_gdrive && !has_legacy_gdrive)
+        || (!cfg.gdrive_enabled && !has_legacy_gdrive && cfg.remotes.is_empty())
+    {
+        cfg.gdrive_enabled = false;
+        cfg.gdrive_client_id.clear();
+        cfg.gdrive_client_secret.clear();
+        cfg.gdrive_token_json.clear();
+    }
+    let had_legacy_ftp = existing.remotes.iter().any(|r| r.id == "legacy-ftp");
+    let has_legacy_ftp = cfg.remotes.iter().any(|r| r.id == "legacy-ftp");
+    if (had_legacy_ftp && !has_legacy_ftp)
+        || (!cfg.ftp_enabled && !has_legacy_ftp && cfg.remotes.is_empty())
+    {
+        cfg.ftp_enabled = false;
+        cfg.ftp_host.clear();
+        cfg.ftp_user.clear();
+        cfg.ftp_password.clear();
+    }
     cfg.updated_at = Utc::now().to_rfc3339();
     state.db.set_backup_config(&cfg).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.db.log_event(Some(&auth.user.id), &auth.user.username, "admin.backup.config", "backup_config", "Updated backup configuration", &auth.ip);

@@ -543,7 +543,21 @@
 
   async function deleteRemote(remoteId: string) {
     if (!confirm('Remove this remote storage account?')) return;
-    backupCfg.remotes = (backupCfg.remotes || []).filter((r: any) => r.id !== remoteId);
+    const remaining = (backupCfg.remotes || []).filter((r: any) => r.id !== remoteId);
+    backupCfg.remotes = remaining;
+    if (remoteId === 'legacy-gdrive' || !remaining.some((r: any) => r.kind === 'gdrive')) {
+      backupCfg.gdrive_enabled = false;
+      backupCfg.gdrive_auth_mode = 'rclone_token';
+      backupCfg.gdrive_client_id = '';
+      backupCfg.gdrive_client_secret = '';
+      backupCfg.gdrive_token_json = '';
+    }
+    if (remoteId === 'legacy-ftp' || !remaining.some((r: any) => r.kind === 'ftp')) {
+      backupCfg.ftp_enabled = false;
+      backupCfg.ftp_host = '';
+      backupCfg.ftp_user = '';
+      backupCfg.ftp_password = '';
+    }
     backupCfg.site_schedules = (backupCfg.site_schedules || []).map((s: any) => ({
       ...s,
       remote_ids: (s.remote_ids || []).filter((id: string) => id !== remoteId),
