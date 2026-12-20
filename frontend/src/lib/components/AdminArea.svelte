@@ -819,8 +819,8 @@
     restoringName = snap.name;
     backupError = '';
     backupBusy = true;
-    backupProgress = 15;
-    backupStatusMsg = `Downloading & restoring ${snap.name}...`;
+    backupProgress = 2;
+    backupStatusMsg = `Preparing download for ${snap.name}...`;
     try {
       await api('/admin/backups/restore', {
         method: 'POST',

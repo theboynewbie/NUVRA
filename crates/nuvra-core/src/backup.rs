@@ -4,9 +4,10 @@ use crate::models::{
     BackupSnapshotInfo, Database, Site, SiteType,
 };
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
@@ -445,6 +446,203 @@ fn run_rclone_upload_with_progress(
         };
         Err(BackendError::CommandFailed(err_msg))
     }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn run_rclone_download_with_progress(
+    rclone_bin: &str,
+    conf_path: &Path,
+    src_spec: &str,
+    dst_path: &str,
+    on_stats: &dyn Fn(Option<u8>, &str),
+) -> BackendResult<()> {
+    let conf_str = conf_path.to_string_lossy().to_string();
+    let args: Vec<&str> = vec![
+        "--config",
+        &conf_str,
+        "copyto",
+        src_spec,
+        dst_path,
+        "--retries",
+        "10",
+        "--low-level-retries",
+        "20",
+        "--retries-sleep",
+        "10s",
+        "--timeout",
+        "10m",
+        "--contimeout",
+        "60s",
+        "--multi-thread-streams",
+        "4",
+        "--stats",
+        "1s",
+        "--stats-one-line",
+        "--stats-log-level",
+        "NOTICE",
+    ];
+
+    let mut child = Command::new(rclone_bin)
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut last_errors: Vec<String> = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('%') && (trimmed.contains("ETA") || trimmed.contains("/s")) {
+                let pct = parse_rclone_stats_percent(trimmed);
+                let clean = trimmed
+                    .split("NOTICE:")
+                    .last()
+                    .unwrap_or(trimmed)
+                    .trim();
+                on_stats(pct, clean);
+            } else {
+                if last_errors.len() >= 8 {
+                    last_errors.remove(0);
+                }
+                last_errors.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        let err_msg = if last_errors.is_empty() {
+            format!("rclone download failed with exit code {:?}", status.code())
+        } else {
+            last_errors.join(" | ")
+        };
+        Err(BackendError::CommandFailed(err_msg))
+    }
+}
+
+fn extract_tar_gz_with_progress(
+    archive_path: &Path,
+    extract_dir: &Path,
+    on_progress: &dyn Fn(u8, &str),
+) -> BackendResult<()> {
+    let total_bytes = fs::metadata(archive_path)?.len().max(1);
+    let mut file = fs::File::open(archive_path)?;
+    let mut child = Command::new("tar")
+        .args([
+            "-xzf",
+            "-",
+            "-C",
+            &extract_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    on_progress(
+        50,
+        &format!("Extracting archive — 0 B / {} (0%)", format_bytes_human(total_bytes)),
+    );
+
+    let mut bytes_read: u64 = 0;
+    let mut last_report = Instant::now();
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut write_err: Option<std::io::Error> = None;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = stdin.write_all(&buf[..n]) {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            write_err = Some(e);
+                        }
+                        break;
+                    }
+                    bytes_read = bytes_read.saturating_add(n as u64);
+                    if last_report.elapsed() >= Duration::from_millis(350) {
+                        let raw_pct = ((bytes_read.saturating_mul(100)) / total_bytes).min(100) as u8;
+                        let mapped = 50 + (((raw_pct as u16) * 18) / 100) as u8;
+                        on_progress(
+                            mapped.min(68),
+                            &format!(
+                                "Extracting archive — {} / {} ({}%)",
+                                format_bytes_human(bytes_read),
+                                format_bytes_human(total_bytes),
+                                raw_pct
+                            ),
+                        );
+                        last_report = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(stdin);
+    }
+
+    let status = child.wait()?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(e) = write_err {
+        return Err(BackendError::Io(e));
+    }
+    if !status.success() {
+        let detail = stderr_text.trim();
+        let msg = if detail.is_empty() {
+            "Failed to extract backup snapshot archive".to_string()
+        } else {
+            let short: String = detail.chars().take(300).collect();
+            format!("Failed to extract backup snapshot archive: {}", short)
+        };
+        return Err(BackendError::CommandFailed(msg));
+    }
+
+    on_progress(
+        68,
+        &format!(
+            "Extracting archive — {} / {} (100%)",
+            format_bytes_human(total_bytes),
+            format_bytes_human(total_bytes)
+        ),
+    );
+    Ok(())
 }
 
 fn run_rclone(rclone_bin: &str, conf_path: &Path, args: &[&str]) -> BackendResult<String> {
@@ -1261,6 +1459,35 @@ pub fn restore_backup_snapshot(
     existing: &[Site],
     databases: &[Database],
 ) -> BackendResult<Vec<BackupSiteManifestEntry>> {
+    restore_backup_snapshot_with_progress(
+        backend,
+        config,
+        source,
+        snapshot_name,
+        target_domains,
+        existing,
+        databases,
+        None,
+    )
+}
+
+pub fn restore_backup_snapshot_with_progress(
+    backend: &dyn SystemBackend,
+    config: &BackupConfig,
+    source: &str,
+    snapshot_name: &str,
+    target_domains: Option<&[String]>,
+    existing: &[Site],
+    databases: &[Database],
+    on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+) -> BackendResult<Vec<BackupSiteManifestEntry>> {
+    let report = |pct: u8, msg: &str| {
+        if let Some(cb) = on_progress {
+            cb(pct, msg);
+        }
+    };
+
+    report(3, &format!("Preparing download for {}...", snapshot_name));
     let rclone_bin = ensure_rclone()?;
     let conf = build_rclone_conf(&rclone_bin, config)?;
 
@@ -1269,30 +1496,32 @@ pub fn restore_backup_snapshot(
     let tmp_archive = PathBuf::from(format!("/tmp/nuvra-restore-{}.tar.gz", uuid::Uuid::new_v4()));
     let _arch_guard = TempFileGuard(tmp_archive.clone());
     let src_spec = remote_spec(&remote_name, &remote_path, Some(snapshot_name));
-    run_rclone(
+    report(5, &format!("Downloading {}...", snapshot_name));
+    run_rclone_download_with_progress(
         &rclone_bin,
         &conf.0,
-        &["copyto", &src_spec, &tmp_archive.to_string_lossy()],
+        &src_spec,
+        &tmp_archive.to_string_lossy(),
+        &|dl_pct, stats_line| {
+            let mapped = if let Some(dp) = dl_pct {
+                5 + (((dp as u16) * 45) / 100) as u8
+            } else {
+                5
+            };
+            report(
+                mapped.min(50),
+                &format!("Downloading {} — {}", snapshot_name, stats_line),
+            );
+        },
     )?;
 
     let extract_dir = PathBuf::from(format!("/tmp/nuvra-restore-dir-{}", uuid::Uuid::new_v4()));
     let _dir_guard = TempDirGuard(extract_dir.clone());
     fs::create_dir_all(&extract_dir)?;
 
-    let st = Command::new("tar")
-        .args([
-            "-xzf",
-            &tmp_archive.to_string_lossy(),
-            "-C",
-            &extract_dir.to_string_lossy(),
-        ])
-        .status()?;
-    if !st.success() {
-        return Err(BackendError::CommandFailed(
-            "Failed to extract backup snapshot archive".into(),
-        ));
-    }
+    extract_tar_gz_with_progress(&tmp_archive, &extract_dir, &|p, m| report(p, m))?;
 
+    report(69, "Reading manifest.json & validating snapshot...");
     let manifest_raw = fs::read_to_string(extract_dir.join("manifest.json"))?;
     let manifest: BackupManifest = serde_json::from_str(&manifest_raw)
         .map_err(|e| BackendError::CommandFailed(format!("Invalid manifest.json: {}", e)))?;
@@ -1354,13 +1583,17 @@ pub fn restore_backup_snapshot(
                 return Err(BackendError::Archive(format!("Database conflict for {}", dump.name)));
             }
         }
+        report(72, &format!("[{}] Verifying database checksums...", entry.site.domain));
         check_dumps(&dir, &entry.dumps)?;
     }
     let mut undo: Vec<Box<dyn FnOnce() -> BackendResult<()> + '_>> = Vec::new();
     let mut old_roots = Vec::new();
     let mut users = Vec::new();
+    let total_sites = selected.len().max(1);
     let result = (|| -> BackendResult<()> {
-        for entry in &mut selected {
+        for (site_idx, entry) in selected.iter_mut().enumerate() {
+            let site_start = 74 + ((site_idx * 20) / total_sites) as u8;
+            let site_span = (20 / total_sites).max(1) as u8;
             let known = existing.iter().any(|s| s.id == entry.site.id);
             let root = backend.site_root(&entry.site.site_user, &entry.site.domain);
             entry.site.root_dir = root.to_string_lossy().into_owned();
@@ -1375,13 +1608,20 @@ pub fn restore_backup_snapshot(
             let staging = root.with_file_name(format!(".restore-{}", uuid::Uuid::new_v4()));
             let _cleanup = TempDirGuard(staging.clone());
             if entry.has_files {
+                report(site_start.min(94), &format!("[{}] Staging & merging website files...", entry.site.domain));
                 stage_files(&dir, &root, &staging, known)?;
             }
+            let total_dbs = entry.dumps.len().max(1);
             for (index, db) in entry.dumps.iter().enumerate() {
+                let db_pct = site_start + (((index + 1) as u16 * (site_span as u16 * 6 / 10)) / total_dbs as u16) as u8;
                 let scoped = db.remote_server.as_ref().map(|s| backend.on_database_server(s)).transpose()?;
                 let sql = scoped.as_deref().unwrap_or(backend);
                 let name = db.name.clone();
                 if databases.iter().any(|d| d.name == name) {
+                    report(
+                        site_start.saturating_add(1).min(94),
+                        &format!("[{}] Backing up current DB '{}' before import...", entry.site.domain, name),
+                    );
                     let path = extract_dir.join(format!("before-{}.sql", uuid::Uuid::new_v4()));
                     sql.dump_database(&name, &path)?;
                     digest(&path)?;
@@ -1391,7 +1631,20 @@ pub fn restore_backup_snapshot(
                     let target = scoped.clone();
                     undo.push(Box::new(move || target.as_deref().unwrap_or(backend).drop_db(&name).map(|_| ())));
                 }
-                sql.load_dump(&db.name, &dump_path(&dir, index))?;
+                let dump_file = dump_path(&dir, index);
+                let dump_size = fs::metadata(&dump_file).map(|m| m.len()).unwrap_or(0);
+                report(
+                    db_pct.min(94),
+                    &format!(
+                        "[{}] Importing database '{}' ({}/{}, {})...",
+                        entry.site.domain,
+                        db.name,
+                        index + 1,
+                        entry.dumps.len(),
+                        format_bytes_human(dump_size)
+                    ),
+                );
+                sql.load_dump(&db.name, &dump_file)?;
                 if !databases.iter().any(|d| d.name == db.name) {
                     for account in &db.accounts {
                         let user = crate::backend::RestoredUser {
@@ -1409,6 +1662,11 @@ pub fn restore_backup_snapshot(
                 }
             }
             if entry.has_files {
+                let fin_pct = (site_start + (site_span * 8 / 10)).min(95);
+                report(
+                    fin_pct,
+                    &format!("[{}] Applying permissions & finalizing website files...", entry.site.domain),
+                );
                 configure_restored_app(backend, entry, &users, &staging, &root)?;
                 if !Command::new("chown").arg("-R")
                     .arg(format!("{}:{}", entry.site.site_user, entry.site.site_user))
@@ -1436,6 +1694,7 @@ pub fn restore_backup_snapshot(
                 }
             }
         }
+        report(96, "Saving restored site & database metadata...");
         backend.commit_restore(&selected, &users)
     })();
     if let Err(error) = result {

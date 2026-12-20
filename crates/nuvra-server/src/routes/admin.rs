@@ -859,7 +859,7 @@ pub async fn restore_backup_snapshot(
     let permit = BACKUP_LOCK.try_lock()
         .map_err(|_| err(StatusCode::CONFLICT, "A backup or restore job is already running"))?;
     let cfg = state.db.get_backup_config().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    set_backup_progress(true, 20, &format!("Downloading & restoring {}...", req.snapshot_name), None);
+    set_backup_progress(true, 2, &format!("Starting restore for {}...", req.snapshot_name), None);
 
     let bg_state = state.clone();
     let source = req.source.clone();
@@ -883,8 +883,15 @@ pub async fn restore_backup_snapshot(
             for site in &existing {
                 records.extend(db.list_site_databases(&site.id).map_err(|e| e.to_string())?);
             }
-            let restored = backend.restore_backup_snapshot(&cfg, &source, &snap_clone,
-                domains_filter.as_deref(), &existing, &records)
+            let restored = backend.restore_backup_snapshot_with_progress(
+                &cfg,
+                &source,
+                &snap_clone,
+                domains_filter.as_deref(),
+                &existing,
+                &records,
+                Some(&|pct, msg| set_backup_progress(true, pct, msg, None)),
+            )
                 .map_err(|e| e.to_string())?;
             let new_dbs: Vec<_> = restored.iter().flat_map(|entry| entry.dumps.iter())
                 .filter(|dump| !records.iter().any(|d| d.name == dump.name))

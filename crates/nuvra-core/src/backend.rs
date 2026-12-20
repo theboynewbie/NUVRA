@@ -192,6 +192,18 @@ pub trait SystemBackend: Send + Sync {
             source, snapshot_name
         )))
     }
+    fn restore_backup_snapshot_with_progress(
+        &self,
+        config: &BackupConfig,
+        source: &str,
+        snapshot_name: &str,
+        target_domains: Option<&[String]>,
+        existing: &[Site],
+        databases: &[crate::models::Database],
+        _on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
+        self.restore_backup_snapshot(config, source, snapshot_name, target_domains, existing, databases)
+    }
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>>;
     fn reset_permissions(&self, path: &Path, dir_mode: u32, file_mode: u32) -> BackendResult<String>;
     fn apply_panel_settings(&self, settings: &ServerSettings) -> BackendResult<String>;

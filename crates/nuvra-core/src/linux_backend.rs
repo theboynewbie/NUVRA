@@ -938,6 +938,28 @@ impl SystemBackend for LinuxSystemBackend {
         crate::backup::restore_backup_snapshot(self, config, source, snapshot_name, target_domains, existing, databases)
     }
 
+    fn restore_backup_snapshot_with_progress(
+        &self,
+        config: &BackupConfig,
+        source: &str,
+        snapshot_name: &str,
+        target_domains: Option<&[String]>,
+        existing: &[Site],
+        databases: &[crate::models::Database],
+        on_progress: Option<&(dyn Fn(u8, &str) + Send + Sync)>,
+    ) -> BackendResult<Vec<crate::models::BackupSiteManifestEntry>> {
+        crate::backup::restore_backup_snapshot_with_progress(
+            self,
+            config,
+            source,
+            snapshot_name,
+            target_domains,
+            existing,
+            databases,
+            on_progress,
+        )
+    }
+
     fn sync_cloudflare_ips(&self) -> BackendResult<Vec<String>> {
         let ips = fetch_cloudflare_ips_live(Path::new("/etc/nginx/conf.d"))?;
         let _ = Self::run_cmd("systemctl", &["reload", "nginx"]);
