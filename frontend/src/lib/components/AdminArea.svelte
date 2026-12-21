@@ -108,6 +108,7 @@
   let backupProgress = $state(0);
   let backupStatusMsg = $state('');
   let backupError = $state('');
+  let backupSuccess = $state('');
   let testingTarget = $state<string | null>(null);
   let loadingSnapshots = $state(false);
   let restoringName = $state<string | null>(null);
@@ -202,6 +203,14 @@
             backupProgress = p.percent || 10;
             backupStatusMsg = p.message || 'Running...';
             startBackupProgressPoll();
+          } else if (
+            !p?.running &&
+            p?.percent === 100 &&
+            p?.message &&
+            !p?.error &&
+            p.message.toLowerCase().includes('restore')
+          ) {
+            backupSuccess = p.message;
           }
         } catch {}
       } else if (sec === 'security') {
@@ -742,9 +751,11 @@
           restoringName = null;
           if (p.error) {
             backupError = p.error;
+            backupSuccess = '';
             onNotify(p.error, true);
           } else {
             backupError = '';
+            backupSuccess = p.message || 'Operation completed successfully';
             onNotify(p.message || 'Operation completed');
           }
           backupRuns = await api('/admin/backups/runs').catch(() => backupRuns);
@@ -758,6 +769,7 @@
 
   async function runBackupNow(siteId?: string, remoteIds?: string[]) {
     backupError = '';
+    backupSuccess = '';
     backupBusy = true;
     backupProgress = 5;
     backupStatusMsg = siteId ? 'Starting per-site backup...' : 'Starting batch per-site backup...';
@@ -818,6 +830,7 @@
     restoreModalSnap = null;
     restoringName = snap.name;
     backupError = '';
+    backupSuccess = '';
     backupBusy = true;
     backupProgress = 2;
     backupStatusMsg = `Preparing download for ${snap.name}...`;
@@ -1290,6 +1303,13 @@
         {#if backupError}
           <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300">
             {backupError}
+          </div>
+        {/if}
+
+        {#if backupSuccess}
+          <div class="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+            <span>✓ {backupSuccess}</span>
+            <button type="button" onclick={() => (backupSuccess = '')} class="shrink-0 rounded px-1.5 py-0.5 text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/50" aria-label="Tutup pesan sukses">✕</button>
           </div>
         {/if}
 

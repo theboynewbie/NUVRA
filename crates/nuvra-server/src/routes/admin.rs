@@ -871,6 +871,7 @@ pub async fn restore_backup_snapshot(
     let uid = auth.user.id.clone();
     let uname = auth.user.username.clone();
     let uip = auth.ip.clone();
+    let started_at = Utc::now().to_rfc3339();
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -893,19 +894,34 @@ pub async fn restore_backup_snapshot(
                 Some(&|pct, msg| set_backup_progress(true, pct, msg, None)),
             )
                 .map_err(|e| e.to_string())?;
+            let restored_domains: Vec<String> = restored.iter().map(|entry| entry.site.domain.clone()).collect();
             let new_dbs: Vec<_> = restored.iter().flat_map(|entry| entry.dumps.iter())
                 .filter(|dump| !records.iter().any(|d| d.name == dump.name))
                 .map(|dump| dump.name.clone()).collect();
-            Ok((restored.len(), new_dbs))
+            Ok((restored.len(), restored_domains, new_dbs))
         }).await;
 
         match res {
-            Ok(Ok((count, new_dbs))) => {
-                let mut msg = format!("Restored data for {count} site(s) from {snapshot_name}");
+            Ok(Ok((count, restored_domains, new_dbs))) => {
+                let mut msg = format!(
+                    "Restore berhasil untuk {} site ({}) dari {}",
+                    count,
+                    restored_domains.join(", "),
+                    snapshot_name
+                );
                 if !new_dbs.is_empty() {
                     msg.push_str(&format!(". Check application connections for: {}", new_dbs.join(", ")));
                 }
                 set_backup_progress(false, 100, &msg, None);
+                let _ = bg_state.db.insert_backup_run(&BackupRun {
+                    id: Uuid::new_v4().to_string(),
+                    provider: format!("Restore: {}", restored_domains.join(", ")),
+                    status: "success".into(),
+                    size_bytes: 0,
+                    message: msg.clone(),
+                    started_at: started_at.clone(),
+                    finished_at: Utc::now().to_rfc3339(),
+                });
                 let _ = bg_state.db.log_event(
                     Some(&uid),
                     &uname,
@@ -916,10 +932,30 @@ pub async fn restore_backup_snapshot(
                 );
             }
             Ok(Err(e)) => {
-                set_backup_progress(false, 0, "Restore failed", Some(e.to_string()));
+                let err_msg = e.to_string();
+                set_backup_progress(false, 0, "Restore failed", Some(err_msg.clone()));
+                let _ = bg_state.db.insert_backup_run(&BackupRun {
+                    id: Uuid::new_v4().to_string(),
+                    provider: format!("Restore: {}", snapshot_name),
+                    status: "failed".into(),
+                    size_bytes: 0,
+                    message: err_msg,
+                    started_at: started_at.clone(),
+                    finished_at: Utc::now().to_rfc3339(),
+                });
             }
             Err(e) => {
-                set_backup_progress(false, 0, "Restore failed", Some(e.to_string()));
+                let err_msg = e.to_string();
+                set_backup_progress(false, 0, "Restore failed", Some(err_msg.clone()));
+                let _ = bg_state.db.insert_backup_run(&BackupRun {
+                    id: Uuid::new_v4().to_string(),
+                    provider: format!("Restore: {}", snapshot_name),
+                    status: "failed".into(),
+                    size_bytes: 0,
+                    message: err_msg,
+                    started_at: started_at.clone(),
+                    finished_at: Utc::now().to_rfc3339(),
+                });
             }
         }
     });
